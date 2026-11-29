@@ -11263,50 +11263,22 @@ body.auth-login-visible #auth-page.active ~ footer.footer{
 
 
 /* Match the requested Deposit method-list reference without changing behavior. */
-#dep-page .dep-shell{background:#292f3e!important;min-height:100%;padding-bottom:24px!important;}
-#dep-page .dep-category-tabs{background:#292f3e!important;border-bottom:1px dashed rgba(255,255,255,.16)!important;padding:18px 16px 20px!important;gap:8px!important;}
-#dep-page .dep-category-tab{background:#343a49!important;border:1px solid #454c5c!important;border-radius:13px!important;min-height:64px!important;color:#fff!important;box-shadow:none!important;}
+#dep-page .dep-shell{background:#282e3d!important;min-height:100%;padding-bottom:28px!important;}
+#dep-page #dep-content{background:#282e3d!important;}
+#dep-page .dep-category-tabs{display:grid!important;grid-template-columns:repeat(4,minmax(0,1fr))!important;background:#282e3d!important;border-bottom:1px dashed rgba(255,255,255,.16)!important;padding:14px 14px 16px!important;gap:7px!important;}
+#dep-page .dep-category-tab{background:#343a49!important;border:1px solid #454c5c!important;border-radius:10px!important;min-height:58px!important;height:58px!important;padding:6px 4px!important;color:#fff!important;box-shadow:none!important;font-size:11px!important;font-weight:700!important;letter-spacing:.2px!important;gap:4px!important;min-width:0!important;white-space:nowrap!important;}
+#dep-page .dep-category-tab svg{width:19px!important;height:19px!important;flex:0 0 auto!important;}
 #dep-page .dep-category-tab.on{background:#12ad62!important;border-color:#159d5a!important;color:#fff!important;box-shadow:none!important;}
-#dep-page .dep-choose{color:#f6f7fa!important;font-size:20px!important;font-weight:800!important;margin:22px 17px 18px!important;letter-spacing:-.3px!important;}
-#dep-page .dep-method-list{padding:0 17px!important;gap:8px!important;}
-#dep-page .dep-method-card{background:#fff!important;border:1px solid #e5e7eb!important;border-radius:6px!important;min-height:88px!important;padding:12px 16px!important;gap:15px!important;box-shadow:none!important;}
-#dep-page .dep-method-logo{width:44px!important;height:44px!important;min-width:44px!important;box-shadow:none!important;border-radius:4px!important;}
-#dep-page .dep-method-name{color:#3b404b!important;font-size:16px!important;font-weight:500!important;}
-#dep-page .dep-method-sub{margin-top:3px!important;gap:4px!important;}
-#dep-page .dep-min-label{display:none!important;}
-#dep-page .dep-min-value{color:#9a9da5!important;font-size:12px!important;font-weight:400!important;}
-#dep-page .dep-method-arr{color:#c6c9cf!important;font-size:28px!important;}
-
-
-
-/* Compact Deposit boxes to match the reference while preserving the original page background. */
-#dep-page .dep-shell,
-#dep-page .dep-category-tabs,
-#dep-page #dep-content,
-#dep-page .dep-category-tabs{background:#1c1f2e!important;}
-#dep-page .dep-category-tabs{padding:14px 16px 16px!important;gap:8px!important;border-bottom:1px dashed rgba(255,255,255,.14)!important;}
-#dep-page .dep-category-tab{min-height:56px!important;height:56px!important;border-radius:9px!important;font-size:12px!important;gap:3px!important;}
-#dep-page .dep-category-tab span{font-size:19px!important;}
-#dep-page .dep-choose{font-size:18px!important;margin:16px 17px 12px!important;letter-spacing:-.2px!important;}
-#dep-page .dep-method-list{padding:0 17px!important;gap:7px!important;}
-#dep-page .dep-method-card{min-height:70px!important;padding:9px 12px!important;gap:11px!important;border-radius:8px!important;}
-#dep-page .dep-method-logo{width:36px!important;height:36px!important;min-width:36px!important;border-radius:5px!important;}
-#dep-page .dep-method-name{font-size:15px!important;line-height:1.2!important;}
-#dep-page .dep-method-sub{margin-top:3px!important;}
-#dep-page .dep-min-value{font-size:11px!important;}
-#dep-page .dep-method-arr{font-size:24px!important;}
-
-
-
-/* Further slim Deposit method rows; keep the existing Deposit background. */
-#dep-page .dep-method-list{gap:6px!important;}
-#dep-page .dep-method-card{min-height:60px!important;padding:7px 10px!important;gap:10px!important;border-radius:5px!important;}
-#dep-page .dep-method-logo{width:34px!important;height:34px!important;min-width:34px!important;border-radius:4px!important;background:#fff!important;overflow:hidden!important;}
+#dep-page .dep-choose{color:#f6f7fa!important;font-size:17px!important;font-weight:800!important;margin:16px 15px 10px!important;letter-spacing:-.2px!important;}
+#dep-page .dep-method-list{padding:0 15px!important;gap:7px!important;}
+#dep-page .dep-method-card{background:#fff!important;border:1px solid #e5e7eb!important;border-radius:6px!important;min-height:62px!important;padding:8px 12px!important;gap:12px!important;box-shadow:none!important;}
+#dep-page .dep-method-logo{width:34px!important;height:34px!important;min-width:34px!important;box-shadow:none!important;border-radius:6px!important;background:#fff!important;overflow:hidden!important;}
 #dep-page .dep-method-logo img{width:100%!important;height:100%!important;object-fit:contain!important;border-radius:0!important;background:transparent!important;display:block!important;}
-#dep-page .dep-method-name{font-size:14px!important;line-height:1.15!important;}
-#dep-page .dep-method-sub{margin-top:2px!important;line-height:1.1!important;}
-#dep-page .dep-min-value{font-size:10px!important;}
-#dep-page .dep-method-arr{font-size:22px!important;}
+#dep-page .dep-method-name{color:#3b404b!important;font-size:14.5px!important;font-weight:500!important;line-height:1.2!important;}
+#dep-page .dep-method-sub{margin-top:2px!important;gap:3px!important;line-height:1.15!important;display:flex!important;align-items:center!important;}
+#dep-page .dep-min-label{display:inline!important;color:#9a9da5!important;font-size:11px!important;font-weight:400!important;}
+#dep-page .dep-min-value{color:#9a9da5!important;font-size:11px!important;font-weight:400!important;}
+#dep-page .dep-method-arr{color:#c6c9cf!important;font-size:22px!important;}
 
 
 
@@ -12651,3 +12623,524 @@ body:has(#top-page.open) #top-page > .lb-body #top-list .t-profit{
   background:#ffffff!important;
   color:#232837!important;
 }
+
+/* === Exact Dashboard Match Override (image_705e058a.png) === */
+html #main,
+html #main > .chart-wrap,
+html #main #chart-cont{
+  background:#1b1f2c!important;
+  background-color:#1b1f2c!important;
+}
+html #main > .bonus + .chart-wrap{
+  box-shadow:none!important;
+}
+html #main > .topbar{
+  height:48px!important;
+  min-height:48px!important;
+  padding:0 8px!important;
+  gap:6px!important;
+  background:#1b1f2c!important;
+  background-color:#1b1f2c!important;
+  border-bottom:none!important;
+  box-sizing:border-box!important;
+}
+html #main > .topbar .acc-badge{
+  order:1!important;
+  height:32px!important;
+  min-height:32px!important;
+  max-height:32px!important;
+  padding:0 9px!important;
+  gap:6px!important;
+  border-radius:7px!important;
+  background:#2b3141!important;
+  border:1px solid rgba(255,255,255,.06)!important;
+  box-sizing:border-box!important;
+  flex:0 0 auto!important;
+}
+html #main > .topbar .acc-badge .account-logo svg{
+  width:17px!important;
+  height:17px!important;
+  color:#f8fafc!important;
+}
+html #main > .topbar .live-tag{
+  font-family:var(--font)!important;
+  font-size:11px!important;
+  font-weight:700!important;
+  letter-spacing:.3px!important;
+}
+html #main > .topbar .top-bal{
+  font-family:var(--font)!important;
+  font-size:14px!important;
+  font-weight:700!important;
+  color:#f8fafc!important;
+  font-variant-numeric:tabular-nums!important;
+}
+html #main > .topbar .top-arr{
+  color:#cbd5e1!important;
+  margin-left:1px!important;
+}
+html #main > .topbar .notif-btn{
+  order:2!important;
+  width:auto!important;
+  min-width:56px!important;
+  max-width:none!important;
+  flex:0 0 auto!important;
+  height:32px!important;
+  min-height:32px!important;
+  max-height:32px!important;
+  padding:0 9px!important;
+  gap:6px!important;
+  margin:0!important;
+  border-radius:7px!important;
+  background:#2b3141!important;
+  border:1px solid rgba(255,255,255,.06)!important;
+  display:inline-flex!important;
+  align-items:center!important;
+  justify-content:center!important;
+  box-sizing:border-box!important;
+  top:0!important;
+  bottom:auto!important;
+  transform:none!important;
+}
+html #main > .topbar .notif-btn::before{
+  display:none!important;
+  content:none!important;
+}
+html #main > .topbar .notif-btn .notification-bell-svg{
+  width:16px!important;
+  height:16px!important;
+  color:#e2e8f0!important;
+  flex:0 0 16px!important;
+  display:block!important;
+}
+html #main > .topbar .notif-btn .nb-dot{
+  position:static!important;
+  top:auto!important;
+  right:auto!important;
+  bottom:auto!important;
+  left:auto!important;
+  transform:none!important;
+  min-width:22px!important;
+  width:auto!important;
+  height:17px!important;
+  line-height:17px!important;
+  padding:0 5px!important;
+  border-radius:999px!important;
+  background:#ef4444!important;
+  color:#ffffff!important;
+  border:none!important;
+  font-family:var(--font)!important;
+  font-size:10px!important;
+  font-weight:700!important;
+  display:inline-flex!important;
+  align-items:center!important;
+  justify-content:center!important;
+  box-sizing:border-box!important;
+}
+html body.withdrawal-topbar-visible #main > .topbar .notif-btn{
+  display:none!important;
+}
+html #main > .topbar .tb-space{
+  order:3!important;
+  flex:1 1 auto!important;
+  min-width:6px!important;
+}
+html #main > .topbar .dep-btn{
+  order:4!important;
+  height:32px!important;
+  min-height:32px!important;
+  padding:0 14px!important;
+  border-radius:7px!important;
+  background:#14b862!important;
+  color:#ffffff!important;
+  font-family:var(--font)!important;
+  font-size:13px!important;
+  font-weight:700!important;
+  flex:0 0 auto!important;
+  line-height:32px!important;
+}
+html #main > #bonus-bar{
+  height:30px!important;
+  min-height:30px!important;
+  width:calc(100% - 16px)!important;
+  margin:0 8px 6px!important;
+  padding:0 12px!important;
+  border-radius:999px!important;
+  background:linear-gradient(90deg,#0fa352 0%,#15b55d 55%,#1dc167 100%)!important;
+  border:none!important;
+  box-sizing:border-box!important;
+  display:flex!important;
+  align-items:center!important;
+  justify-content:center!important;
+  position:relative!important;
+}
+html body.payments-open #main > #bonus-bar{
+  width:calc(100% - 16px)!important;
+  margin:0 8px!important;
+  top:48px!important;
+}
+html #main > #bonus-bar .bonus-content{
+  display:inline-flex!important;
+  align-items:center!important;
+  justify-content:center!important;
+  gap:6px!important;
+  min-width:0!important;
+}
+html #main > #bonus-bar .bonus-txt{
+  flex:0 1 auto!important;
+  font-size:12px!important;
+  color:#ffffff!important;
+  font-weight:500!important;
+}
+html #main > #bonus-bar .bonus-txt b{
+  color:#ffffff!important;
+  font-weight:700!important;
+}
+html #main > #bonus-bar .bonus-pct{
+  background:#2f3848!important;
+  color:#ffffff!important;
+  border-radius:999px!important;
+  padding:2px 8px!important;
+  font-size:11px!important;
+  font-weight:700!important;
+  line-height:15px!important;
+}
+html #main > #bonus-bar .bonus-close{
+  position:absolute!important;
+  right:10px!important;
+  top:50%!important;
+  transform:translateY(-50%)!important;
+  color:rgba(255,255,255,.78)!important;
+  font-size:19px!important;
+  background:transparent!important;
+  border:0!important;
+  padding:0 2px!important;
+}
+html #main .left-col{
+  top:8px!important;
+  left:8px!important;
+  gap:6px!important;
+}
+html #main .lb,
+html #main #active-trade-box{
+  width:36px!important;
+  height:36px!important;
+  border-radius:8px!important;
+  background:#2c3344!important;
+  border:1px solid rgba(255,255,255,.06)!important;
+  color:#f8fafc!important;
+  box-shadow:none!important;
+  backdrop-filter:none!important;
+  -webkit-backdrop-filter:none!important;
+}
+html #main #active-trade-box{
+  top:52px!important;
+  left:8px!important;
+}
+html #main .active-trade-count{
+  top:-4px!important;
+  right:-4px!important;
+  min-width:17px!important;
+  height:17px!important;
+  border-radius:999px!important;
+  background:#1e88e5!important;
+  color:#ffffff!important;
+  border:2px solid #1b1f2c!important;
+  font-family:var(--font)!important;
+  font-size:10px!important;
+  font-weight:700!important;
+  box-shadow:none!important;
+}
+html #main > .trade-bot{
+  position:relative!important;
+  transform:none!important;
+  margin-bottom:0!important;
+  background:#262b38!important;
+  border-top:1px solid rgba(255,255,255,.05)!important;
+  padding:10px 10px 10px!important;
+}
+html #main > .trade-bot::after{
+  display:none!important;
+  content:none!important;
+}
+html #main > .trade-bot.active-trades-open{
+  display:none!important;
+}
+html #main > .trade-bot > .asset-row{
+  position:static!important;
+  top:auto!important;
+  margin-bottom:10px!important;
+  padding:0!important;
+  display:flex!important;
+  align-items:center!important;
+  justify-content:space-between!important;
+}
+html #main > .trade-bot .asset-pill{
+  padding:0!important;
+  gap:7px!important;
+  background:transparent!important;
+}
+html #main > .trade-bot .a-name{
+  font-size:13px!important;
+  font-weight:700!important;
+  color:#f8fafc!important;
+}
+html #main > .trade-bot .a-pay{
+  font-size:13px!important;
+  font-weight:700!important;
+  color:#f0a90b!important;
+}
+html #main > .trade-bot .pend-lbl{
+  font-size:10.5px!important;
+  font-weight:700!important;
+  color:#2491ff!important;
+  letter-spacing:.3px!important;
+}
+html #main > .trade-bot .tog{
+  width:34px!important;
+  height:19px!important;
+  border-radius:999px!important;
+  background:#0e76d6!important;
+}
+html #main > .trade-bot .tog.off{
+  background:rgba(255,255,255,.14)!important;
+}
+html #main > .trade-bot .tog::after{
+  top:2px!important;
+  left:17px!important;
+  width:15px!important;
+  height:15px!important;
+}
+html #main > .trade-bot .tog.off::after{
+  left:2px!important;
+}
+html #main > .trade-bot > .inp-row{
+  display:grid!important;
+  grid-template-columns:1fr 1fr!important;
+  gap:10px!important;
+  margin-bottom:12px!important;
+  padding:0!important;
+}
+html #main > .trade-bot .qx-field-wrap{
+  margin-top:4px!important;
+  padding-bottom:0!important;
+  position:relative!important;
+}
+html #main > .trade-bot .qx-field-box{
+  height:44px!important;
+  min-height:44px!important;
+  max-height:44px!important;
+  padding:0 12px!important;
+  border-radius:6px!important;
+  border:1px solid rgba(255,255,255,.20)!important;
+  background:#262b38!important;
+  box-sizing:border-box!important;
+  display:flex!important;
+  align-items:center!important;
+}
+html #main > .trade-bot .qx-field-label{
+  top:-8px!important;
+  left:10px!important;
+  padding:0 5px!important;
+  background:#262b38!important;
+  color:#8c95a6!important;
+  font-family:var(--font)!important;
+  font-size:10.5px!important;
+  font-weight:500!important;
+  text-transform:none!important;
+  letter-spacing:0!important;
+  line-height:15px!important;
+}
+html #main > .trade-bot #timer-inp{
+  font-family:var(--font)!important;
+  font-size:14px!important;
+  font-weight:600!important;
+  color:#f8fafc!important;
+  font-variant-numeric:tabular-nums!important;
+  text-align:left!important;
+  padding:0!important;
+}
+html #main > .trade-bot .qx-field-box .amt-btn{
+  width:24px!important;
+  height:24px!important;
+  min-width:24px!important;
+  min-height:24px!important;
+  border-radius:50%!important;
+  background:#3d4354!important;
+  color:#f1f5f9!important;
+  font-size:15px!important;
+  font-weight:500!important;
+  line-height:1!important;
+  padding:0!important;
+  top:50%!important;
+  transform:translateY(-50%)!important;
+  display:flex!important;
+  align-items:center!important;
+  justify-content:center!important;
+}
+html #main > .trade-bot .qx-field-box .amt-btn:first-of-type{
+  left:8px!important;
+  right:auto!important;
+}
+html #main > .trade-bot .qx-field-box .amt-btn:last-of-type{
+  right:8px!important;
+  left:auto!important;
+}
+html #main > .trade-bot .qx-field-wrap:has(#invest-inp) .invest-amount-inline{
+  left:42px!important;
+  font-family:var(--font)!important;
+  font-size:14px!important;
+  font-weight:600!important;
+  color:#f8fafc!important;
+  font-variant-numeric:tabular-nums!important;
+}
+html #main > .trade-bot .qx-field-wrap:has(#invest-inp) .invest-amount-inline #invest-inp,
+html #main > .trade-bot .qx-field-wrap:has(#invest-inp) .invest-amount-inline #invest-unit{
+  color:#f8fafc!important;
+  font-family:var(--font)!important;
+  font-size:14px!important;
+  font-weight:600!important;
+}
+html #main > .trade-bot .qx-field-wrap:has(#invest-switch) .switch-row{
+  position:absolute!important;
+  left:50%!important;
+  bottom:-6px!important;
+  top:auto!important;
+  transform:translateX(-50%)!important;
+  width:auto!important;
+  height:12px!important;
+  line-height:12px!important;
+  padding:0 7px!important;
+  margin:0!important;
+  background:#262b38!important;
+  color:#2491ff!important;
+  font-size:10px!important;
+  font-weight:700!important;
+  letter-spacing:.3px!important;
+  z-index:12!important;
+}
+html #main > .trade-bot .pay-row{
+  position:static!important;
+  top:auto!important;
+  margin-bottom:10px!important;
+  padding:0!important;
+  display:flex!important;
+  align-items:center!important;
+}
+html #main > .trade-bot .pay-row.investment-summary-row{
+  display:none!important;
+}
+html #main > .trade-bot.percent-investment-open .pay-row.investment-summary-row{
+  display:grid!important;
+}
+html #main > .trade-bot .pay-lbl{
+  position:static!important;
+  top:auto!important;
+  transform:none!important;
+  font-size:12px!important;
+  color:#8c95a6!important;
+  font-weight:500!important;
+}
+html #main > .trade-bot .pay-line{
+  position:static!important;
+  top:auto!important;
+  transform:none!important;
+  border-top:1px dotted rgba(255,255,255,.22)!important;
+  margin:0 8px!important;
+}
+html #main > .trade-bot .pay-val{
+  position:static!important;
+  top:auto!important;
+  transform:none!important;
+  font-family:var(--font)!important;
+  font-size:13.5px!important;
+  font-weight:700!important;
+  color:#f8fafc!important;
+  font-variant-numeric:tabular-nums!important;
+}
+html #main > .trade-bot .trade-btns{
+  display:grid!important;
+  grid-template-columns:1fr 1fr!important;
+  gap:10px!important;
+}
+html #main > .trade-bot .btn-up,
+html #main > .trade-bot .btn-dn{
+  height:44px!important;
+  min-height:44px!important;
+  padding:0 12px 0 14px!important;
+  border-radius:6px!important;
+  font-family:var(--font)!important;
+  font-size:15px!important;
+  font-weight:700!important;
+  color:#ffffff!important;
+  display:flex!important;
+  align-items:center!important;
+  justify-content:space-between!important;
+  border:none!important;
+}
+html #main > .trade-bot .btn-up{
+  background:#12b75e!important;
+}
+html #main > .trade-bot .btn-dn{
+  background:#e64a33!important;
+}
+html #main > .trade-bot .trade-btn-ico{
+  width:24px!important;
+  height:24px!important;
+  border-radius:50%!important;
+  background:rgba(255,255,255,.22)!important;
+  display:inline-flex!important;
+  align-items:center!important;
+  justify-content:center!important;
+  flex:0 0 24px!important;
+}
+html #main > .trade-bot .trade-btn-ico svg{
+  width:14px!important;
+  height:14px!important;
+  color:#ffffff!important;
+}
+html #main > .bnav{
+  height:50px!important;
+  min-height:50px!important;
+  background:#1b1f2c!important;
+  border-top:1px solid rgba(255,255,255,.06)!important;
+  border-radius:0!important;
+  box-shadow:none!important;
+  padding:0!important;
+  display:flex!important;
+  align-items:center!important;
+}
+html #main > .bnav > .bnav-item{
+  height:50px!important;
+  min-height:50px!important;
+  color:#656e7f!important;
+}
+html #main > .bnav > .bnav-item.on,
+html #main > .bnav > .bnav-item.on svg{
+  color:#f8fafc!important;
+}
+html #main > .bnav > .bnav-item svg{
+  width:20px!important;
+  height:20px!important;
+}
+html #main > .bnav > .bnav-item .bnav-badge{
+  top:6px!important;
+  right:calc(50% - 19px)!important;
+  min-width:17px!important;
+  width:auto!important;
+  height:17px!important;
+  line-height:17px!important;
+  padding:0 4px!important;
+  border-radius:999px!important;
+  background:#1e88e5!important;
+  color:#ffffff!important;
+  font-family:var(--font)!important;
+  font-size:10px!important;
+  font-weight:700!important;
+  border:none!important;
+}
+html #help-page,
+html #more-page{
+  bottom:50px!important;
+}
+

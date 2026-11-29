@@ -905,8 +905,9 @@ function _refreshOpenPaymentViews(){
     const dep=document.getElementById('dep-page');
     if(dep && dep.classList.contains('open')){
       const activeTab=document.querySelector('.dep-category-tab.on');
+      const dataTab=activeTab?.getAttribute('data-tab');
       const tabTxt=String(activeTab?.textContent||'').toLowerCase();
-      const tab=tabTxt.includes('e-pay')?'epay':(tabTxt.includes('crypto')?'crypto':'popular');
+      const tab=dataTab||(tabTxt.includes('e-pay')?'epay':(tabTxt.includes('bank')?'banks':(tabTxt.includes('crypto')?'crypto':'popular')));
       initDepContent(tab);
     }
   }catch(_e){}
@@ -3686,7 +3687,7 @@ function _drawChartCore(){
   // Keep the chart width unchanged. The timer is only a small overlay; it must
   // not create a dark/empty lane or reduce the candle drawing area.
   const candlePlotW = W; // candles may pass underneath timer and round-number overlays
-  ctx.fillStyle = '#1c1f2e';
+  ctx.fillStyle = '#1b1f2c';
   ctx.fillRect(0, 0, W, H);
   // Draw the user-selected persistent background before candles/grid so the
   // chart remains fully interactive while the image sits underneath it.
@@ -3699,6 +3700,16 @@ function _drawChartCore(){
       ctx.restore();
     }
   }catch(_bgDrawErr){}
+  if(typeof S!=='undefined' && S && S.acc==='demo'){
+    ctx.save();
+    ctx.fillStyle='rgba(255,255,255,0.032)';
+    const wmSize=Math.round(Math.min(plotW*0.30,126));
+    ctx.font='800 '+wmSize+'px Inter, Arial, sans-serif';
+    ctx.textAlign='center';
+    ctx.textBaseline='middle';
+    ctx.fillText('DEMO',plotW*0.5,TH+plotH*0.43);
+    ctx.restore();
+  }
   const all = candles.length && live && candles[candles.length-1].t===live.t ? [...candles.slice(0,-1),live] : [...candles,live];
   const displayData = currentChartType==='heikin' ? toHeikin(all) : all;
   const maxVis = Math.max(5, Math.floor(candlePlotW / STEP));
@@ -3811,17 +3822,15 @@ function _drawChartCore(){
   for(let p=firstP; p<=mx; p+=step){ priceTicksArr.push(+p.toFixed(10)); }
   ctx.lineWidth = 1; ctx.setLineDash([]);
   priceTicksArr.forEach(function(gp){
-    // Keep the round-number label at its price level, with its horizontal
-    // guide slightly below it, matching the reference chart.
-    const labelY = Math.max(TH+10, Math.min(TH+plotH-24, py(gp)+4));
-    const lineY = labelY + 20;
-    if(lineY < TH || lineY > TH+plotH) return;
-    ctx.strokeStyle = 'rgba(255,255,255,'+(0.05*(gridOpacity/8))+')';
-    ctx.beginPath(); ctx.moveTo(0, lineY); ctx.lineTo(W-2, lineY); ctx.stroke();
-    ctx.fillStyle = '#ffffff';
-    ctx.font = '10px monospace';
+    const yPos = py(gp);
+    if(yPos < TH+16 || yPos > TH+plotH-28) return;
+    ctx.strokeStyle = 'rgba(255,255,255,'+(0.04*(gridOpacity/8))+')';
+    ctx.beginPath(); ctx.moveTo(0, Math.round(yPos)+0.5); ctx.lineTo(W, Math.round(yPos)+0.5); ctx.stroke();
+    ctx.fillStyle = '#cbd5e1';
+    ctx.font = '600 11px Inter, Arial, sans-serif';
     ctx.textAlign = 'right';
-    ctx.fillText(formatPrice(gp), W-6, labelY);
+    ctx.textBaseline = 'bottom';
+    ctx.fillText(formatPrice(gp), W-7, yPos-4);
   });
   // Subtle mid-price guide keeps the candles visually centered like common broker charts.
   const midPrice = (Math.max(...vis.map(c=>c.h)) + Math.min(...vis.map(c=>c.l))) / 2;
@@ -3849,23 +3858,23 @@ function _drawChartCore(){
   const axisMinT=Math.min(axisStartT,axisEndT), axisMaxT=Math.max(axisStartT,axisEndT);
   const timeStep=_niceTimeStep(axisMaxT-axisMinT);
   const firstTick=Math.ceil(axisMinT/timeStep)*timeStep;
-  ctx.font='10px monospace';
+  ctx.font='500 10.5px Inter, Arial, sans-serif';
   ctx.textAlign='center';
   ctx.textBaseline='alphabetic';
-  ctx.fillStyle='#ffffff';
+  ctx.fillStyle='#d1d5db';
   ctx.strokeStyle='rgba(255,255,255,'+(0.04*(gridOpacity/8))+')';
   ctx.lineWidth=1;
   ctx.setLineDash([]);
   for(let t=firstTick, guard=0; t<=axisMaxT+timeStep && guard<80; t+=timeStep,guard++){
     const x=LIVE_X + panOffset*STEP + dragX + ((t-live.t)/axisCandleSec)*STEP;
     if(x < -30 || x > plotW+30) continue;
-    ctx.beginPath(); ctx.moveTo(Math.round(x),0); ctx.lineTo(Math.round(x),TH+plotH); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(Math.round(x)+0.5,0); ctx.lineTo(Math.round(x)+0.5,TH+plotH-22); ctx.stroke();
     const d=new Date(t*1000);
     const hh=String(d.getHours()).padStart(2,'0');
     const mm=String(d.getMinutes()).padStart(2,'0');
     let label=hh+':'+mm;
     if(timeStep < 60) label=hh+':'+mm+':'+String(d.getSeconds()).padStart(2,'0');
-    ctx.fillText(label, x, TH+plotH-18);
+    ctx.fillText(label, x, TH+plotH-10);
   }
 
 
@@ -3876,7 +3885,7 @@ function _drawChartCore(){
   ctx.beginPath();
   ctx.rect(0, TH, W, plotH);
   ctx.clip();
-  const _gc=window.getGraphCandleColors?window.getGraphCandleColors():{up:'#00c2ff',down:'#ff6052'};
+  const _gc=window.getGraphCandleColors?window.getGraphCandleColors():{up:'#18c948',down:'#ee4b3b'};
   const UP_BODY=_gc.up, DN_BODY=_gc.down;
   const UP_WICK=_gc.up, DN_WICK=_gc.down;
   if(currentChartType === 'area'){
@@ -3938,13 +3947,42 @@ function _drawChartCore(){
   }
   ctx.restore();
 
-  // ── Running Candle Countdown (transparent overlay) ──
-  // Transparent overlay: the timer never masks the candle underneath.
+  // ── Visible High / Low Price Badges ──
+  if(currentChartType==='candles' || currentChartType==='heikin' || currentChartType==='bars'){
+    let maxHi=-Infinity, maxX=0, minLo=Infinity, minX=0;
+    vis.forEach((c,i)=>{
+      const x=cx(i);
+      if(x<10 || x>plotW-10) return;
+      if(Number(c.h)>maxHi){ maxHi=Number(c.h); maxX=x; }
+      if(Number(c.l)<minLo){ minLo=Number(c.l); minX=x; }
+    });
+    if(Number.isFinite(maxHi) && Number.isFinite(minLo) && maxHi>minLo){
+      ctx.save();
+      ctx.font='600 10px Inter, Arial, sans-serif';
+      ctx.textAlign='center';
+      ctx.textBaseline='middle';
+      const drawExtrema=(price, xPos, isHigh)=>{
+        const txt=formatPrice(price);
+        const pw=Math.ceil(ctx.measureText(txt).width)+12;
+        const ph=17;
+        const bx=Math.max(4, Math.min(plotW-pw-4, Math.round(xPos-pw/2)));
+        let by=isHigh ? Math.round(py(price)-ph-4) : Math.round(py(price)+4);
+        by=Math.max(TH+26, Math.min(TH+plotH-ph-28, by));
+        ctx.fillStyle='rgba(255,255,255,0.08)';
+        roundRect(ctx, bx, by, pw, ph, 4);
+        ctx.fill();
+        ctx.fillStyle='#94a3b8';
+        ctx.fillText(txt, bx+pw/2, by+ph/2+0.5);
+      };
+      drawExtrema(maxHi, maxX, true);
+      drawExtrema(minLo, minX, false);
+      ctx.restore();
+    }
+  }
+
+  // ── Running Candle Countdown & Trade Window Guides ──
   const candleSec = TF_SECS[S.tf] || 60;
   const candleNow = Math.floor(Date.now()/1000);
-  // Countdown is anchored to the real market clock, never to a stale
-  // page/local snapshot. This guarantees it rolls 00:01 -> 00:00 -> 00:59
-  // (or the correct next value) continuously after refresh/backgrounding.
   const candleEnd = (Math.floor(candleNow / candleSec) + 1) * candleSec;
   const rem = Math.max(0, candleEnd - candleNow);
   const tmm = String(Math.floor(rem/60)).padStart(2,'0');
@@ -3953,15 +3991,43 @@ function _drawChartCore(){
   const liveIdx2 = vis.length-1;
   const liveX2 = cx(liveIdx2);
   const liveY2 = py(live.c);
-  // Running-panel countdown: compact box, countdown only.
-  // It is painted AFTER the running price line below so the line is hidden
-  // only inside the box and remains visible cleanly on both sides.
-  const tW2 = 36;
-  const tH2 = 18;
-  const tGap2 = Math.max(14, CW/2 + 12);
-  const tX2 = liveX2 + tGap2;
+  const endTradeX = Math.round(liveX2 + Math.max(9, CW/2 + 6));
+  const beginTradeX = Math.round(liveX2 - Math.max(10, CW/2 + 6));
+  if(beginTradeX > 80 && beginTradeX < plotW - 10){
+    ctx.save();
+    ctx.strokeStyle='rgba(255,255,255,0.09)';
+    ctx.lineWidth=1;
+    ctx.setLineDash([]);
+    ctx.beginPath(); ctx.moveTo(beginTradeX+0.5, TH); ctx.lineTo(beginTradeX+0.5, TH+plotH-24); ctx.stroke();
+    ctx.restore();
+  }
+  if(endTradeX > 40 && endTradeX < plotW - 4){
+    ctx.save();
+    ctx.strokeStyle='rgba(255,255,255,0.78)';
+    ctx.lineWidth=1.1;
+    ctx.setLineDash([4,4]);
+    ctx.beginPath(); ctx.moveTo(endTradeX+0.5, TH); ctx.lineTo(endTradeX+0.5, TH+plotH-24); ctx.stroke();
+    ctx.setLineDash([]);
+    if(endTradeX + 76 < plotW){
+      ctx.fillStyle='rgba(148,163,184,0.58)';
+      ctx.beginPath();
+      ctx.moveTo(endTradeX+12, TH+6);
+      ctx.lineTo(endTradeX+16, TH+3);
+      ctx.lineTo(endTradeX+16, TH+9);
+      ctx.closePath();
+      ctx.fill();
+      ctx.font='500 10.5px Inter, Arial, sans-serif';
+      ctx.textAlign='left';
+      ctx.textBaseline='top';
+      ctx.fillText('End of trade', endTradeX+12, TH+12);
+    }
+    ctx.restore();
+  }
+  const tW2 = 42;
+  const tH2 = 19;
+  const tX2 = Math.min(plotW - tW2 - 6, Math.max(liveX2 + CW/2 + 12, endTradeX + 26));
   let tY2 = liveY2 - tH2/2;
-  tY2 = Math.max(TH+3, Math.min(TH+plotH-tH2-3, tY2));
+  tY2 = Math.max(TH+3, Math.min(TH+plotH-tH2-26, tY2));
 
   // ── Trade Markers: compact, exact entry-candle markers ──
   const currentMarkerAsset = _marketKey(S.asset);
@@ -4117,70 +4183,78 @@ function _drawChartCore(){
 
   // Timer is a transparent overlay; candles remain visible even underneath the box.
 
-  // ── Current Price / Round Number (fully transparent overlay) ──
-  // The box has no fill, so the last/running candle and its wick remain visible
-  // underneath it even when the chart is dragged fully to the right.
+  // ── Current Price Line & Pill ──
   const liveY = py(live.c);
-  const isUpLive = live.c >= live.o;
-  const liveCol = isUpLive ? '#22c55e' : '#ef4444';
-  ctx.strokeStyle = liveCol; ctx.lineWidth=1;
-  ctx.setLineDash([3,3]);
+  ctx.save();
+  ctx.strokeStyle = 'rgba(255,255,255,0.74)';
+  ctx.lineWidth = 1.1;
+  ctx.setLineDash([4,4]);
   ctx.beginPath(); ctx.moveTo(0, liveY); ctx.lineTo(plotW, liveY); ctx.stroke();
   ctx.setLineDash([]);
+  if(liveX2 >= 0 && liveX2 <= plotW){
+    ctx.fillStyle='#ffffff';
+    ctx.beginPath(); ctx.arc(liveX2, liveY, 3, 0, Math.PI*2); ctx.fill();
+  }
   const ptStr=formatPrice(live.c);
-  const ptH=22, ptW=Math.max(46,PW-2);
-  const ptY=Math.max(TH+2, Math.min(TH+plotH-ptH-2, liveY-ptH/2));
-  ctx.fillStyle='rgba(0,0,0,0)';
-  ctx.strokeStyle=liveCol;
-  ctx.lineWidth=1;
-  roundRect(ctx, plotW+1, ptY, ptW, ptH, 4);
-  ctx.fill(); ctx.stroke();
-  ctx.fillStyle='#ffffff';
-  ctx.font='bold 11px monospace';
-  ctx.textAlign='center';
-  ctx.fillText(ptStr, plotW+PW/2, ptY+ptH*0.68);
-  ctx.fillStyle=liveCol;
-  ctx.beginPath();
-  ctx.moveTo(plotW+1, ptY+ptH/2-5);
-  ctx.lineTo(plotW+1, ptY+ptH/2+5);
-  ctx.lineTo(plotW-4, ptY+ptH/2);
-  ctx.closePath();
+  const ptH=22, ptW=Math.max(48, PW-6);
+  const ptX=plotW+2;
+  const ptY=Math.max(TH+2, Math.min(TH+plotH-ptH-24, liveY-ptH/2));
+  ctx.fillStyle='#1e88e5';
+  roundRect(ctx, ptX, ptY, ptW, ptH, 5);
   ctx.fill();
-
-  // Repaint only the small running countdown after the price line/price label.
-  // No line or other content is allowed inside the countdown box.
-  ctx.save();
-  ctx.fillStyle='#2a3040';
-  ctx.strokeStyle='rgba(255,255,255,0.18)';
-  ctx.lineWidth=1;
-  roundRect(ctx,tX2,tY2,tW2,tH2,3);
-  ctx.fill(); ctx.stroke();
-  ctx.fillStyle='#f4f6fa';
-  ctx.font='700 9px monospace';
+  ctx.fillStyle='#ffffff';
+  ctx.font='700 11px Inter, Arial, sans-serif';
   ctx.textAlign='center';
   ctx.textBaseline='middle';
-  ctx.fillText(tStr,tX2+tW2/2,tY2+tH2/2+0.2);
+  ctx.fillText(ptStr, ptX+ptW/2, ptY+ptH/2+0.5);
   ctx.restore();
 
-  // ── Time Axis ──
-  // Bottom labels are rendered above. Keep only the top divider/background;
-  // no duplicate time numbers are drawn at the top.
-  /* Keep the chart's top area transparent so the existing vertical grid lines remain visible all the way to the top edge, immediately under the bonus banner. */
+  // Repaint only the small running countdown after the price line/price label.
+  ctx.save();
+  ctx.fillStyle='#2d3446';
+  ctx.strokeStyle='rgba(255,255,255,0.12)';
+  ctx.lineWidth=1;
+  roundRect(ctx,tX2,tY2,tW2,tH2,4);
+  ctx.fill(); ctx.stroke();
+  ctx.fillStyle='#f1f5f9';
+  ctx.font='600 10.5px Inter, Arial, sans-serif';
+  ctx.textAlign='center';
+  ctx.textBaseline='middle';
+  ctx.fillText(tStr,tX2+tW2/2,tY2+tH2/2+0.5);
+  ctx.restore();
 
-
-  // ── Fixed UTC+6 clock ──
-  // Small, transparent and fixed inside the marked top chart area.
+  // ── Fixed Clock & Beginning of Trade Info ──
   const now2=new Date();
   const utc6=new Date(now2.getTime()+6*3600000);
   const utcStr=[utc6.getUTCHours(),utc6.getUTCMinutes(),utc6.getUTCSeconds()].map(v=>String(v).padStart(2,'0')).join(':');
-  const ux=60, uy=TIME_H-9;
-  // No dark box/background or border: only the clock content is visible.
-  ctx.fillStyle='#22c55e';
-  ctx.beginPath(); ctx.arc(ux+9, uy+8, 3.5, 0, Math.PI*2); ctx.fill();
-  ctx.fillStyle='#eaecef'; ctx.font='bold 11px monospace'; ctx.textAlign='left';
-  ctx.fillText(utcStr, ux+18, uy+12);
-  ctx.fillStyle='#7d8796'; ctx.font='8px monospace';
-  ctx.fillText('UTC+6', ux+18, uy+24);
+  const ux=56, uy=TIME_H-9;
+  ctx.save();
+  ctx.fillStyle='#16c76c';
+  ctx.beginPath(); ctx.arc(ux+6, uy+7, 3.2, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle='#f1f5f9';
+  ctx.font='600 11px Inter, Arial, sans-serif';
+  ctx.textAlign='left';
+  ctx.textBaseline='alphabetic';
+  ctx.fillText(utcStr, ux+14, uy+11);
+  ctx.fillStyle='#7d879c';
+  ctx.font='500 10px Inter, Arial, sans-serif';
+  ctx.fillText('UTC', ux+14, uy+23);
+  const infoX=ux+74, infoY=uy+10;
+  ctx.fillStyle='#1e88e5';
+  ctx.beginPath(); ctx.arc(infoX, infoY, 7.5, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle='#ffffff';
+  ctx.font='700 10px Inter, Arial, sans-serif';
+  ctx.textAlign='center';
+  ctx.textBaseline='middle';
+  ctx.fillText('i', infoX, infoY+0.5);
+  if(beginTradeX > infoX + 20 && beginTradeX < plotW - 70){
+    ctx.fillStyle='rgba(148,163,184,0.58)';
+    ctx.font='500 10.5px Inter, Arial, sans-serif';
+    ctx.textAlign='right';
+    ctx.textBaseline='top';
+    ctx.fillText('Beginning of trade', beginTradeX-6, TH+12);
+  }
+  ctx.restore();
   drawIndicatorOverlays(ctx, vis, py, plotW, plotH, TH, STEP, CW);
 }
 
@@ -6730,33 +6804,161 @@ function getDepositMethods(){
   const order=Array.isArray(S.adm.payments?.paymentOrder)?S.adm.payments.paymentOrder:[]; const rank={}; order.forEach((id,i)=>rank[id]=i);
   const removed=Array.isArray(S.adm.payments?.removedMethods)?S.adm.payments.removedMethods:[]; return base.filter(m=>!removed.includes(m.id) && S.adm.payments[m.id]!==false).sort((a,b)=>(rank[a.id]??9999)-(rank[b.id]??9999));
 }
-function depLogo(m){ const src=(m.logo && String(m.logo).trim()) || defaultPaymentLogo(m.id); return src ? `<img src="${src}" alt="${m.name||'Payment'}" style="width:100%;height:100%;object-fit:contain;border-radius:0;background:transparent">` : `<span style="color:${m.clr||'#fff'}">${m.txt||'PAY'}</span>`; }
+function _showcaseSvgUri(svg){
+  return 'data:image/svg+xml;charset=UTF-8,'+encodeURIComponent(svg);
+}
+function _showcaseDualIcon(leftSvg, rightSvg){
+  return _showcaseSvgUri(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">${leftSvg}${rightSvg}</svg>`);
+}
+const SHOWCASE_LOGOS = {
+  visa_mastercard: _showcaseSvgUri('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="24" cy="32" r="15" fill="#EB001B"/><circle cx="40" cy="32" r="15" fill="#F79E1B"/><path d="M32 19.8a15 15 0 0 0 0 24.4 15 15 0 0 0 0-24.4z" fill="#FF5F00"/></svg>'),
+  bybit_pay: _showcaseSvgUri('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect x="4" y="4" width="56" height="56" rx="12" fill="#121417"/><text x="11" y="38" font-family="Arial,Helvetica,sans-serif" font-size="14" font-weight="800" fill="#fff">BYB</text><rect x="41.5" y="23.5" width="3" height="3" rx="0.8" fill="#F7A600"/><rect x="41.5" y="28" width="3" height="10" rx="0.8" fill="#F7A600"/><text x="46" y="38" font-family="Arial,Helvetica,sans-serif" font-size="14" font-weight="800" fill="#fff">T</text></svg>'),
+  kucoin_pay: _showcaseSvgUri('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect x="4" y="4" width="56" height="56" rx="12" fill="#00B87A"/><path d="M22 18v28M23 32l14-14 7 7-7 7 7 7-7 7-14-14" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/><circle cx="38" cy="32" r="3.2" fill="#fff"/></svg>'),
+  usdt_erc: _showcaseDualIcon(
+    '<circle cx="23" cy="32" r="16" fill="#26A17B"/><path d="M16 24h14v3.2h-5.3v2.5c3.8.2 6.6.9 6.6 1.8s-2.8 1.6-6.6 1.8v7.7h-3.4v-7.7c-3.8-.2-6.6-.9-6.6-1.8s2.8-1.6 6.6-1.8v-2.5H16V24z" fill="#fff"/>',
+    '<circle cx="45" cy="32" r="12" fill="#EDF0F4" stroke="#fff" stroke-width="2"/><polygon points="45,23 39.5,32 45,35.2 50.5,32" fill="#3C3C3B"/><polygon points="45,36.4 39.5,33.2 45,41 50.5,33.2" fill="#62688F"/>'
+  ),
+  usdt_poly: _showcaseDualIcon(
+    '<circle cx="23" cy="32" r="16" fill="#26A17B"/><path d="M16 24h14v3.2h-5.3v2.5c3.8.2 6.6.9 6.6 1.8s-2.8 1.6-6.6 1.8v7.7h-3.4v-7.7c-3.8-.2-6.6-.9-6.6-1.8s2.8-1.6 6.6-1.8v-2.5H16V24z" fill="#fff"/>',
+    '<circle cx="45" cy="32" r="12" fill="#8247E5" stroke="#fff" stroke-width="2"/><circle cx="41" cy="32" r="3.2" fill="none" stroke="#fff" stroke-width="2.1"/><circle cx="49" cy="32" r="3.2" fill="none" stroke="#fff" stroke-width="2.1"/>'
+  ),
+  usdc_erc: _showcaseDualIcon(
+    '<circle cx="23" cy="32" r="16" fill="#2775CA"/><circle cx="23" cy="32" r="10.5" fill="none" stroke="#fff" stroke-width="2" stroke-dasharray="12 5"/><text x="23" y="36.5" text-anchor="middle" font-family="Arial,sans-serif" font-size="14" font-weight="700" fill="#fff">$</text>',
+    '<circle cx="45" cy="32" r="12" fill="#EDF0F4" stroke="#fff" stroke-width="2"/><polygon points="45,23 39.5,32 45,35.2 50.5,32" fill="#3C3C3B"/><polygon points="45,36.4 39.5,33.2 45,41 50.5,33.2" fill="#62688F"/>'
+  ),
+  usdc_poly: _showcaseDualIcon(
+    '<circle cx="23" cy="32" r="16" fill="#2775CA"/><circle cx="23" cy="32" r="10.5" fill="none" stroke="#fff" stroke-width="2" stroke-dasharray="12 5"/><text x="23" y="36.5" text-anchor="middle" font-family="Arial,sans-serif" font-size="14" font-weight="700" fill="#fff">$</text>',
+    '<circle cx="45" cy="32" r="12" fill="#8247E5" stroke="#fff" stroke-width="2"/><circle cx="41" cy="32" r="3.2" fill="none" stroke="#fff" stroke-width="2.1"/><circle cx="49" cy="32" r="3.2" fill="none" stroke="#fff" stroke-width="2.1"/>'
+  ),
+  usdc_bep: _showcaseSvgUri('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="24" fill="#2775CA"/><circle cx="32" cy="32" r="16" fill="none" stroke="#fff" stroke-width="2.8" stroke-dasharray="18 7"/><text x="32" y="39" text-anchor="middle" font-family="Arial,sans-serif" font-size="22" font-weight="800" fill="#fff">$</text></svg>'),
+  btc: _showcaseSvgUri('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="24" fill="#F7931A"/><text x="32" y="41" text-anchor="middle" font-family="Arial,sans-serif" font-size="28" font-weight="800" fill="#fff" transform="rotate(12 32 32)">₿</text></svg>'),
+  eth: _showcaseSvgUri('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="24" fill="#ECEFF4"/><polygon points="32,12 20,32.5 32,39.5 44,32.5" fill="#343434"/><polygon points="32,12 32,39.5 44,32.5" fill="#181818"/><polygon points="32,42 20,35 32,52 44,35" fill="#4E535C"/><polygon points="32,42 32,52 44,35" fill="#2B2E33"/></svg>'),
+  ltc: _showcaseSvgUri('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="24" fill="#345D9D"/><path d="M27 18h7l-3.5 14 5.5-2-1 4-5.5 2-1.5 6h14l-1.5 6H20l3-12-3.5 1.3 1-4 3.5-1.3z" fill="#fff"/></svg>'),
+  bch: _showcaseSvgUri('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="24" fill="#8DC351"/><text x="32" y="41" text-anchor="middle" font-family="Arial,sans-serif" font-size="27" font-weight="800" fill="#fff" transform="rotate(-14 32 32)">₿</text></svg>'),
+  trx: _showcaseSvgUri('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><polygon points="12,16 52,24 30,52" fill="none" stroke="#EF0027" stroke-width="3.2" stroke-linejoin="round"/><polyline points="12,16 32,29 52,24" fill="none" stroke="#EF0027" stroke-width="2.6"/><line x1="32" y1="29" x2="30" y2="52" stroke="#EF0027" stroke-width="2.6"/><line x1="42" y1="22" x2="32" y2="29" stroke="#EF0027" stroke-width="2.6"/></svg>'),
+  dash: _showcaseSvgUri('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="24" fill="#008CE7"/><path d="M21 22h18c6 0 9 3.6 7.5 10l-1.3 5c-1.5 5.6-5.5 9-12 9H16l2.2-6.5h14.3c3 0 4.6-1.4 5.3-4l.9-3.4c.6-2.4-.5-3.6-3.4-3.6H19L21 22z" fill="#fff"/><path d="M15 31h11l-1.6 5H13.4z" fill="#fff"/></svg>'),
+  matic: _showcaseSvgUri('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><path d="M42.5 23.5l-5.5 3.2v6.4l-5 2.9-5-2.9v-6.4l5-2.9 3.5 2 4.5-2.6-8-4.6-12.5 7.2v14.4l12.5 7.2 9.5-5.5v-6.4l5-2.9 5 2.9v6.4l-5 2.9-3.5-2-4.5 2.6 8 4.6 12.5-7.2V27.6l-12.5-7.2z" fill="#8247E5"/></svg>'),
+  dai: _showcaseSvgUri('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="24" fill="#F5AC37"/><path d="M22 20h10.5c7.5 0 13 4.8 13 12s-5.5 12-13 12H22V20zm5 4.2v15.6h5.3c5 0 8.2-3 8.2-7.8s-3.2-7.8-8.2-7.8H27z" fill="#fff"/><rect x="17" y="27" width="29" height="3.2" fill="#fff"/><rect x="17" y="33.8" width="29" height="3.2" fill="#fff"/></svg>'),
+  sol: _showcaseSvgUri('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="sg" x1="0%" y1="100%" x2="100%" y2="0%"><stop offset="0%" stop-color="#00FFA3"/><stop offset="50%" stop-color="#03E1FF"/><stop offset="100%" stop-color="#DC1FFF"/></linearGradient></defs><path d="M16 22l5-5h28l-5 5H16zm0 12.5l5-5h28l-5 5H16zM44 47l5-5H21l-5 5h28z" fill="url(#sg)"/></svg>'),
+  dot: _showcaseSvgUri('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><ellipse cx="32" cy="14" rx="8" ry="5.5" fill="#E6007A"/><ellipse cx="32" cy="50" rx="8" ry="5.5" fill="#E6007A"/><ellipse cx="16.5" cy="23" rx="5.5" ry="7.8" transform="rotate(-30 16.5 23)" fill="#E6007A"/><ellipse cx="47.5" cy="41" rx="5.5" ry="7.8" transform="rotate(-30 47.5 41)" fill="#E6007A"/><ellipse cx="16.5" cy="41" rx="5.5" ry="7.8" transform="rotate(30 16.5 41)" fill="#E6007A"/><ellipse cx="47.5" cy="23" rx="5.5" ry="7.8" transform="rotate(30 47.5 23)" fill="#E6007A"/></svg>'),
+  shib: _showcaseDualIcon(
+    '<circle cx="23" cy="32" r="16" fill="#FFA409"/><circle cx="23" cy="33" r="11.5" fill="#FFE7C2"/><polygon points="14,22 20,25 16,30" fill="#D9531E"/><polygon points="32,22 26,25 30,30" fill="#D9531E"/><circle cx="19.5" cy="31" r="1.6" fill="#1F2937"/><circle cx="26.5" cy="31" r="1.6" fill="#1F2937"/><polygon points="23,33.5 21,36 25,36" fill="#1F2937"/>',
+    '<circle cx="45" cy="32" r="12" fill="#EDF0F4" stroke="#fff" stroke-width="2"/><polygon points="45,23 39.5,32 45,35.2 50.5,32" fill="#3C3C3B"/><polygon points="45,36.4 39.5,33.2 45,41 50.5,33.2" fill="#62688F"/>'
+  ),
+  zec: _showcaseSvgUri('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="24" fill="#111"/><circle cx="32" cy="32" r="19" fill="#F4B728"/><path d="M29.5 17h5v4h5.5v4.2L29.5 38.8H40V43h-5.5v4h-5v-4H24v-4.2L34.5 25.2H24V21h5.5v-4z" fill="#111"/></svg>'),
+  doge: _showcaseSvgUri('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="24" fill="#C2A633"/><text x="32" y="41" text-anchor="middle" font-family="Arial,sans-serif" font-size="28" font-weight="800" fill="#fff">Ð</text></svg>'),
+  xrp: _showcaseSvgUri('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><path d="M14 16h7.5l10.5 10.6L42.5 16H50L35.6 30.4c-2 2-5.2 2-7.2 0L14 16zm36 32h-7.5L32 37.4 21.5 48H14l14.4-14.4c2-2 5.2-2 7.2 0L50 48z" fill="#181A20"/></svg>'),
+  ton: _showcaseSvgUri('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="24" fill="#0098EA"/><path d="M20 22h24c2.4 0 3.9 2.6 2.7 4.7L34 48.2c-.9 1.5-3.1 1.5-4 0L17.3 26.7C16.1 24.6 17.6 22 20 22z" fill="none" stroke="#fff" stroke-width="3.4"/><line x1="32" y1="22" x2="32" y2="48" stroke="#fff" stroke-width="3.2"/></svg>'),
+  ape: _showcaseSvgUri('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="24" fill="#0054FA"/><circle cx="32" cy="32" r="19" fill="none" stroke="#fff" stroke-width="1.6" stroke-dasharray="3 2"/><path d="M23 30c0-6 4-10 9-10s9 4 9 10v6c0 5-4 8-9 8s-9-3-9-8v-6z" fill="none" stroke="#fff" stroke-width="2.4"/><circle cx="28" cy="30" r="2" fill="#fff"/><circle cx="36" cy="30" r="2" fill="#fff"/><path d="M27 37h10" stroke="#fff" stroke-width="2.2" stroke-linecap="round"/></svg>'),
+  uni: _showcaseSvgUri('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><path d="M46 14l-9 10c4 2.5 7 6.5 7.5 11.5L48 39l-6 1c-1.5 3.5-5 6-9.5 6-5.5 0-9.5-3-11-7-2.5-.5-4.5-2.5-4.5-5 0-2.5 1.8-4.5 4.2-4.8C22.5 23 27 19 33 19c1.5 0 2.8.2 4 .6L46 14z" fill="#FF007A"/></svg>'),
+  avax: _showcaseSvgUri('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="24" fill="#E84142"/><path d="M32 17l-13 24h8.5l4.5-8.5 4.5 8.5H45L32 17zm10.5 15l-4.5 9h9l-4.5-9z" fill="#fff"/></svg>')
+};
+
+const SHOWCASE_BANKS_METHODS = [
+  {id:'visa_mastercard', name:'VISA/Mastercard', min:'$11.00', logo:SHOWCASE_LOGOS.visa_mastercard, showcaseOnly:true}
+];
+
+const SHOWCASE_POPULAR_ORDER = [
+  {refId:'binance', fallbackName:'Binance Pay', min:'$10.00'},
+  {refId:'bkash', fallbackName:'Bkash (P2C)', min:'$10.00'},
+  {refId:'nagad', fallbackName:'Nagad (P2C)', min:'$10.00'},
+  {refId:'usdt_bep', fallbackName:'USDT (BEP-20)', min:'$10.00'},
+  {id:'bybit_pay', name:'Bybit Pay', min:'$10.00', logo:SHOWCASE_LOGOS.bybit_pay, showcaseOnly:true},
+  {refId:'usdt_trc', fallbackName:'USDT (TRC-20)', min:'$10.00'},
+  {id:'kucoin_pay', name:'Kucoin Pay', min:'$10.00', logo:SHOWCASE_LOGOS.kucoin_pay, showcaseOnly:true}
+];
+
+const SHOWCASE_CRYPTO_CATALOG = [
+  {id:'bybit_pay', name:'Bybit Pay', min:'$10.00', logo:SHOWCASE_LOGOS.bybit_pay, showcaseOnly:true},
+  {refId:'binance', fallbackName:'Binance Pay', min:'$10.00'},
+  {refId:'usdt_trc', fallbackName:'USDT (TRC-20)', min:'$10.00'},
+  {id:'usdt_erc', name:'USDT (ERC-20)', min:'$10.00', logo:SHOWCASE_LOGOS.usdt_erc, showcaseOnly:true},
+  {id:'usdt_poly', name:'USDT (Polygon)', min:'$10.00', logo:SHOWCASE_LOGOS.usdt_poly, showcaseOnly:true},
+  {id:'usdc_erc', name:'USDC (ERC-20)', min:'$10.00', logo:SHOWCASE_LOGOS.usdc_erc, showcaseOnly:true},
+  {id:'usdc_poly', name:'USDC (Polygon)', min:'$10.00', logo:SHOWCASE_LOGOS.usdc_poly, showcaseOnly:true},
+  {id:'usdc_bep', name:'USDC (BEP-20)', min:'$10.00', logo:SHOWCASE_LOGOS.usdc_bep, showcaseOnly:true},
+  {refId:'usdt_bep', fallbackName:'USDT (BEP-20)', min:'$10.00'},
+  {id:'kucoin_pay', name:'Kucoin Pay', min:'$10.00', logo:SHOWCASE_LOGOS.kucoin_pay, showcaseOnly:true},
+  {id:'btc_show', name:'Bitcoin (BTC)', min:'$50.00', logo:SHOWCASE_LOGOS.btc, showcaseOnly:true},
+  {id:'eth_show', name:'Ethereum (ETH)', min:'$50.00', logo:SHOWCASE_LOGOS.eth, showcaseOnly:true},
+  {id:'ltc_show', name:'Litecoin (LTC)', min:'$15.00', logo:SHOWCASE_LOGOS.ltc, showcaseOnly:true},
+  {id:'bch_show', name:'Bitcoin Cash', min:'$15.00', logo:SHOWCASE_LOGOS.bch, showcaseOnly:true},
+  {id:'trx_show', name:'Tron (TRX)', min:'$15.00', logo:SHOWCASE_LOGOS.trx, showcaseOnly:true},
+  {id:'dash_show', name:'Dash', min:'$15.00', logo:SHOWCASE_LOGOS.dash, showcaseOnly:true},
+  {id:'matic_show', name:'Polygon (MATIC)', min:'$15.00', logo:SHOWCASE_LOGOS.matic, showcaseOnly:true},
+  {id:'dai_show', name:'Dai', min:'$15.00', logo:SHOWCASE_LOGOS.dai, showcaseOnly:true},
+  {id:'sol_show', name:'Solana', min:'$15.00', logo:SHOWCASE_LOGOS.sol, showcaseOnly:true},
+  {id:'dot_show', name:'Polkadot', min:'$15.00', logo:SHOWCASE_LOGOS.dot, showcaseOnly:true},
+  {id:'shib_show', name:'Shiba Inu (ERC-20)', min:'$100.00', logo:SHOWCASE_LOGOS.shib, showcaseOnly:true},
+  {id:'zec_show', name:'Zcash (ZEC)', min:'$15.00', logo:SHOWCASE_LOGOS.zec, showcaseOnly:true},
+  {id:'doge_show', name:'Dogecoin', min:'$15.00', logo:SHOWCASE_LOGOS.doge, showcaseOnly:true},
+  {id:'xrp_show', name:'Ripple', min:'$15.00', logo:SHOWCASE_LOGOS.xrp, showcaseOnly:true},
+  {id:'ton_show', name:'The Open Network (TON)', min:'$15.00', logo:SHOWCASE_LOGOS.ton, showcaseOnly:true},
+  {id:'ape_show', name:'ApeCoin (APE)', min:'$15.00', logo:SHOWCASE_LOGOS.ape, showcaseOnly:true},
+  {id:'uni_show', name:'Uniswap (UNI)', min:'$15.00', logo:SHOWCASE_LOGOS.uni, showcaseOnly:true},
+  {id:'avax_show', name:'Avalanche (AVAX)', min:'$15.00', logo:SHOWCASE_LOGOS.avax, showcaseOnly:true}
+];
+
+function openUnavailableDepMethod(name){
+  toast((name ? name + ' is ' : 'This payment method is ') + 'not available', 'error');
+}
+
+function depLogo(m){
+  const src=(m.logo && String(m.logo).trim()) || defaultPaymentLogo(m.id);
+  return src ? `<img src="${src}" alt="${m.name||'Payment'}" style="width:100%;height:100%;object-fit:contain;border-radius:0;background:transparent">` : `<span style="color:${m.clr||'#fff'}">${m.txt||'PAY'}</span>`;
+}
 function initDepContent(tab){
   const el=document.getElementById('dep-content'); if(!el)return;
-  // Open the Deposit page immediately without displaying a loading screen.
-  // Render the currently available settings first; the Firebase listener will
-  // refresh this same page automatically when the latest admin snapshot arrives.
-  // This keeps the interaction instant while preserving live synchronization.
+  const activeTab=(tab==='epay'||tab==='banks'||tab==='crypto')?tab:'popular';
   const enabled=getDepositMethods();
-  const p=S.adm.payments||{};
-  const recommendedIds=Array.isArray(p.recommendedIds)&&p.recommendedIds.length?p.recommendedIds:(p.recommendedId?[p.recommendedId]:['usdt_trc','usdt_bep','binance']);
-  const popular=enabled.filter(m=>m.category==='popular');
+  const byId={};
+  enabled.forEach(m=>{ byId[String(m.id)]=m; });
+  const resolveEntry=(entry)=>{
+    if(entry.refId){
+      const live=byId[entry.refId];
+      if(live) return Object.assign({}, live, {showcaseOnly:false});
+      return {id:entry.refId, name:entry.fallbackName, min:entry.min||'$10.00', logo:defaultPaymentLogo(entry.refId), bg:'#fff', showcaseOnly:true};
+    }
+    return entry;
+  };
   const epay=enabled.filter(m=>m.category==='epay');
-  // Crypto tab must show the three configured crypto payment methods,
-  // including Binance Pay, even though those methods are also listed in Popular.
-  const crypto=(ALL_METHODS.crypto||[]).map(def=>enabled.find(m=>m.id===def.id)).filter(Boolean);
+  const banks=SHOWCASE_BANKS_METHODS.slice();
+  const resolvedPopular=SHOWCASE_POPULAR_ORDER.map(resolveEntry);
+  const popUsed={};
+  resolvedPopular.forEach(m=>{ popUsed[String(m.id)]=1; });
+  const extraPopular=enabled.filter(m=>m.category==='popular' && !popUsed[String(m.id)]);
+  const popularList=resolvedPopular.concat(extraPopular);
+
+  const resolvedCrypto=SHOWCASE_CRYPTO_CATALOG.map(resolveEntry);
+  const cryptoUsed={};
+  resolvedCrypto.forEach(m=>{ cryptoUsed[String(m.id)]=1; });
+  const extraCrypto=enabled.filter(m=>m.category==='crypto' && !cryptoUsed[String(m.id)]);
+  const cryptoList=resolvedCrypto.concat(extraCrypto);
+
   const esc=x=>String(x||'').replace(/'/g,"&#39;");
-  const card=(m)=>`<div class="dep-method-card" onclick="openDepForm('${esc(m.id)}','${esc(m.name)}')"><div class="dep-method-logo" style="background:${m.bg||'#f3f4f6'};overflow:hidden">${depLogo(m)}</div><div class="dep-method-info"><div class="dep-method-name">${m.name}</div><div class="dep-method-sub"><span class="dep-min-label">Min.</span> <span class="dep-min-value">${m.min||'$10.00'}</span></div></div><div class="dep-method-arr">›</div></div>`;
-  const tabs=`<div class="dep-category-tabs"><div class="dep-category-tab ${tab==='popular'?'on':''}" onclick="depTab('popular',this)"><span style="font-size:23px">♨</span>POPULAR</div><div class="dep-category-tab ${tab==='epay'?'on':''}" onclick="depTab('epay',this)"><span style="font-size:21px">▣</span>E-PAY</div><div class="dep-category-tab ${tab==='crypto'?'on':''}" onclick="depTab('crypto',this)"><span style="font-size:22px">⬡</span>CRYPTO</div></div>`;
+  const card=(m)=>{
+    const clickAttr=m.showcaseOnly
+      ? `openUnavailableDepMethod('${esc(m.name)}')`
+      : `openDepForm('${esc(m.id)}','${esc(m.name)}')`;
+    const minTxt=String(m.min||'$10.00').trim();
+    const displayMin=minTxt.startsWith('$')?minTxt:('$'+minTxt);
+    return `<div class="dep-method-card${m.showcaseOnly?' is-showcase':''}" onclick="${clickAttr}"><div class="dep-method-logo" style="background:${m.bg||'#fff'};overflow:hidden">${depLogo(m)}</div><div class="dep-method-info"><div class="dep-method-name">${m.name}</div><div class="dep-method-sub"><span class="dep-min-label">Min.</span> <span class="dep-min-value">${displayMin}</span></div></div><div class="dep-method-arr">›</div></div>`;
+  };
+  const tabs=`<div class="dep-category-tabs">
+    <div class="dep-category-tab ${activeTab==='popular'?'on':''}" data-tab="popular" onclick="depTab('popular',this)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13.5 2.5c.4 2.7-.8 4.9-2.4 6.7-1.4 1.5-2.1 2.9-2.1 4.6 0 2 1.4 3.6 3.2 3.9-.6-1-.5-2.2.3-3.2.6-.7 1.3-1.4 1.7-2.4 1.3 1.4 2.3 3.2 2.3 5.2 0 3.7-2.9 6.7-6.8 6.7C5.8 24 3 20.9 3 16.9c0-3.4 2-6.1 4.4-8.3 2.5-2.3 4.8-4.1 6.1-6.1zm3.8 5.2c1.8 1.9 3.2 4.4 3.2 7.5 0 4.8-3.8 8.8-8.8 8.8h-.5c3.4-.5 6.1-3.3 6.1-7 0-2.9-1.4-5.2-3-7 .8-.7 2-1.5 3-2.3z" fill="currentColor"/></svg>POPULAR</div>
+    <div class="dep-category-tab ${activeTab==='epay'?'on':''}" data-tab="epay" onclick="depTab('epay',this)"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="5" width="19" height="14" rx="2.5" fill="currentColor"/><rect x="14" y="9.5" width="8.5" height="5" rx="1.4" fill="#343a49"/><circle cx="17" cy="12" r="1.2" fill="#fff"/></svg>E-PAY</div>
+    <div class="dep-category-tab ${activeTab==='banks'?'on':''}" data-tab="banks" onclick="depTab('banks',this)"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="4" width="15" height="10" rx="2" fill="currentColor" opacity=".65"/><rect x="3" y="8" width="16" height="11" rx="2" fill="currentColor"/><rect x="5.5" y="12" width="11" height="2" fill="#343a49"/></svg>BANKS</div>
+    <div class="dep-category-tab ${activeTab==='crypto'?'on':''}" data-tab="crypto" onclick="depTab('crypto',this)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.5l8.2 4.75v9.5L12 21.5l-8.2-4.75v-9.5L12 2.5z" fill="currentColor"/></svg>CRYPTO</div>
+  </div>`;
   let content='';
-  if(tab==='epay'){
+  if(activeTab==='epay'){
     content=`<div class="dep-choose" style="margin-top:16px">E-Pay (${epay.length})</div><div class="dep-method-list">${epay.map(card).join('')}</div>`;
-  } else if(tab==='crypto'){
-    content=`<div class="dep-choose" style="margin-top:16px">Crypto (${crypto.length})</div><div class="dep-method-list">${crypto.map(card).join('')}</div>`;
+  } else if(activeTab==='banks'){
+    content=`<div class="dep-choose" style="margin-top:16px">Banks (${banks.length})</div><div class="dep-method-list">${banks.map(card).join('')}</div>`;
+  } else if(activeTab==='crypto'){
+    content=`<div class="dep-choose" style="margin-top:16px">Crypto (${cryptoList.length})</div><div class="dep-method-list">${cryptoList.map(card).join('')}</div>`;
   } else {
-    const rec=enabled.filter(m=>recommendedIds.includes(m.id));
-    const all=enabled.filter(m=>m.category==='popular');
-    content=`<div class="dep-choose" style="margin-top:2px">Popular in your region (${all.length})</div><div class="dep-method-list">${all.map(card).join('')}</div>${epay.length?`<div class="dep-choose" style="margin-top:20px">E-PAY (${epay.length})</div><div class="dep-method-list">${epay.map(card).join('')}</div>`:''}`;
+    content=`<div class="dep-choose" style="margin-top:2px">Popular in your region (${popularList.length})</div><div class="dep-method-list">${popularList.map(card).join('')}</div>${epay.length?`<div class="dep-choose" style="margin-top:20px">E-Pay (${epay.length})</div><div class="dep-method-list">${epay.map(card).join('')}</div>`:''}<div class="dep-choose" style="margin-top:20px">Banks (${banks.length})</div><div class="dep-method-list">${banks.map(card).join('')}</div><div class="dep-choose" style="margin-top:20px">Crypto (${cryptoList.length})</div><div class="dep-method-list">${cryptoList.map(card).join('')}</div>`;
   }
   el.innerHTML=`<div class="dep-shell">${tabs}${content}</div>`;
 }
@@ -13717,7 +13919,7 @@ document.addEventListener('keydown',function(e){if(e.key==='Escape'){try{closeDe
 (function(){
   // Keep chart colors on this device, separately for each account.
   // A new account starts with defaults; logging back into an existing account restores its own colors.
-  var DEFAULTS={up:'#0eae58',down:'#ff6052'};
+  var DEFAULTS={up:'#18c948',down:'#ee4b3b'};
   var COLORS=null;
   var loadedOwner='';
   function norm(v,f){
@@ -14224,8 +14426,8 @@ document.addEventListener('click', function(event) {
       const digits=Math.max(1,value.length);
       inp.style.setProperty('width',(digits+0.08)+'ch','important');
       inp.style.setProperty('min-width',(digits+0.08)+'ch','important');
-      unit.style.setProperty('margin-left','0px','important');
-      wrap.style.setProperty('left','34px','important');
+      unit.style.setProperty('margin-left','3px','important');
+      wrap.style.setProperty('left','42px','important');
       wrap.style.setProperty('top','50%','important');
       wrap.style.setProperty('transform','translateY(-50%)','important');
     }
