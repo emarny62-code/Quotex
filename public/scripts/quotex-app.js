@@ -3687,7 +3687,7 @@ function _drawChartCore(){
   // Keep the chart width unchanged. The timer is only a small overlay; it must
   // not create a dark/empty lane or reduce the candle drawing area.
   const candlePlotW = W; // candles may pass underneath timer and round-number overlays
-  ctx.fillStyle = '#1b1f2c';
+  ctx.fillStyle = '#1c1f2b';
   ctx.fillRect(0, 0, W, H);
   // Draw the user-selected persistent background before candles/grid so the
   // chart remains fully interactive while the image sits underneath it.
@@ -3702,7 +3702,7 @@ function _drawChartCore(){
   }catch(_bgDrawErr){}
   if(typeof S!=='undefined' && S && S.acc==='demo'){
     ctx.save();
-    ctx.fillStyle='rgba(255,255,255,0.032)';
+    ctx.fillStyle='rgba(255,255,255,0.028)';
     const wmSize=Math.round(Math.min(plotW*0.30,126));
     ctx.font='800 '+wmSize+'px Inter, Arial, sans-serif';
     ctx.textAlign='center';
@@ -3824,9 +3824,9 @@ function _drawChartCore(){
   priceTicksArr.forEach(function(gp){
     const yPos = py(gp);
     if(yPos < TH+16 || yPos > TH+plotH-28) return;
-    ctx.strokeStyle = 'rgba(255,255,255,'+(0.04*(gridOpacity/8))+')';
+    ctx.strokeStyle = 'rgba(255,255,255,'+(0.030*(gridOpacity/8))+')';
     ctx.beginPath(); ctx.moveTo(0, Math.round(yPos)+0.5); ctx.lineTo(W, Math.round(yPos)+0.5); ctx.stroke();
-    ctx.fillStyle = '#cbd5e1';
+    ctx.fillStyle = '#9aa3b2';
     ctx.font = '600 11px Inter, Arial, sans-serif';
     ctx.textAlign = 'right';
     ctx.textBaseline = 'bottom';
@@ -3861,8 +3861,8 @@ function _drawChartCore(){
   ctx.font='500 10.5px Inter, Arial, sans-serif';
   ctx.textAlign='center';
   ctx.textBaseline='alphabetic';
-  ctx.fillStyle='#d1d5db';
-  ctx.strokeStyle='rgba(255,255,255,'+(0.04*(gridOpacity/8))+')';
+  ctx.fillStyle='#9aa3b2';
+  ctx.strokeStyle='rgba(255,255,255,'+(0.030*(gridOpacity/8))+')';
   ctx.lineWidth=1;
   ctx.setLineDash([]);
   for(let t=firstTick, guard=0; t<=axisMaxT+timeStep && guard<80; t+=timeStep,guard++){
@@ -3885,7 +3885,7 @@ function _drawChartCore(){
   ctx.beginPath();
   ctx.rect(0, TH, W, plotH);
   ctx.clip();
-  const _gc=window.getGraphCandleColors?window.getGraphCandleColors():{up:'#18c948',down:'#ee4b3b'};
+  const _gc=window.getGraphCandleColors?window.getGraphCandleColors():{up:'#16b353',down:'#e24832'};
   const UP_BODY=_gc.up, DN_BODY=_gc.down;
   const UP_WICK=_gc.up, DN_WICK=_gc.down;
   if(currentChartType === 'area'){
@@ -3968,10 +3968,10 @@ function _drawChartCore(){
         const bx=Math.max(4, Math.min(plotW-pw-4, Math.round(xPos-pw/2)));
         let by=isHigh ? Math.round(py(price)-ph-4) : Math.round(py(price)+4);
         by=Math.max(TH+26, Math.min(TH+plotH-ph-28, by));
-        ctx.fillStyle='rgba(255,255,255,0.08)';
+        ctx.fillStyle='#282e3b';
         roundRect(ctx, bx, by, pw, ph, 4);
         ctx.fill();
-        ctx.fillStyle='#94a3b8';
+        ctx.fillStyle='#8992a3';
         ctx.fillText(txt, bx+pw/2, by+ph/2+0.5);
       };
       drawExtrema(maxHi, maxX, true);
@@ -4186,20 +4186,20 @@ function _drawChartCore(){
   // ── Current Price Line & Pill ──
   const liveY = py(live.c);
   ctx.save();
-  ctx.strokeStyle = 'rgba(255,255,255,0.74)';
+  ctx.strokeStyle = 'rgba(255,255,255,0.58)';
   ctx.lineWidth = 1.1;
   ctx.setLineDash([4,4]);
   ctx.beginPath(); ctx.moveTo(0, liveY); ctx.lineTo(plotW, liveY); ctx.stroke();
   ctx.setLineDash([]);
   if(liveX2 >= 0 && liveX2 <= plotW){
-    ctx.fillStyle='#ffffff';
-    ctx.beginPath(); ctx.arc(liveX2, liveY, 3, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle='#e2e8f0';
+    ctx.beginPath(); ctx.arc(liveX2, liveY, 2.8, 0, Math.PI*2); ctx.fill();
   }
   const ptStr=formatPrice(live.c);
   const ptH=22, ptW=Math.max(48, PW-6);
   const ptX=plotW+2;
   const ptY=Math.max(TH+2, Math.min(TH+plotH-ptH-24, liveY-ptH/2));
-  ctx.fillStyle='#1e88e5';
+  ctx.fillStyle='#1d85df';
   roundRect(ctx, ptX, ptY, ptW, ptH, 5);
   ctx.fill();
   ctx.fillStyle='#ffffff';
@@ -4211,12 +4211,12 @@ function _drawChartCore(){
 
   // Repaint only the small running countdown after the price line/price label.
   ctx.save();
-  ctx.fillStyle='#2d3446';
-  ctx.strokeStyle='rgba(255,255,255,0.12)';
+  ctx.fillStyle='#272c3a';
+  ctx.strokeStyle='rgba(255,255,255,0.08)';
   ctx.lineWidth=1;
   roundRect(ctx,tX2,tY2,tW2,tH2,4);
   ctx.fill(); ctx.stroke();
-  ctx.fillStyle='#f1f5f9';
+  ctx.fillStyle='#cbd5e1';
   ctx.font='600 10.5px Inter, Arial, sans-serif';
   ctx.textAlign='center';
   ctx.textBaseline='middle';
@@ -13919,7 +13919,7 @@ document.addEventListener('keydown',function(e){if(e.key==='Escape'){try{closeDe
 (function(){
   // Keep chart colors on this device, separately for each account.
   // A new account starts with defaults; logging back into an existing account restores its own colors.
-  var DEFAULTS={up:'#18c948',down:'#ee4b3b'};
+  var DEFAULTS={up:'#16b353',down:'#e24832'};
   var COLORS=null;
   var loadedOwner='';
   function norm(v,f){
