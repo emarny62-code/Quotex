@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 36" fill="none">
+  <g>
+    <path d="M18 4L30 11V25L18 32L6 25V11L18 4Z" stroke="#0ecb81" stroke-width="2.4" fill="rgba(14,203,129,0.12)"/>
+    <rect x="11.5" y="13" width="3" height="10" rx="1.2" fill="#0ecb81"/>
+    <rect x="16.5" y="10" width="3" height="14" rx="1.2" fill="#ffffff"/>
+    <rect x="21.5" y="14" width="3" height="9" rx="1.2" fill="#0ecb81"/>
+  </g>
+  <text x="40" y="25" fill="#ffffff" font-family="Inter, Arial, sans-serif" font-size="21" font-weight="800" letter-spacing="1.2">QUOTEX</text>
+</svg>

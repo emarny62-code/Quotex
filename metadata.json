@@ -1,0 +1,6 @@
+{
+  "name": "Quotex Online Trading Platform",
+  "description": "Mobile-first online trading platform featuring real-time interactive multi-type candlestick charts, technical indicators, drawing tools, live and demo accounts, deposit and withdrawal flows, leaderboard, signals, tournaments, and admin controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
