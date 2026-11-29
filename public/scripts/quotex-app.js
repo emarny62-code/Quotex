@@ -1859,6 +1859,7 @@ function switchAcc(t){
   // account-filtered and must refresh at the same moment.
   try{ updateActiveTradesWidget(); }catch(e){}
   try{ drawChart(); }catch(e){}
+  try{ if(typeof window._qxRefreshLeaderboardFromLocalTrade==='function') window._qxRefreshLeaderboardFromLocalTrade(); }catch(e){}
   // On Withdrawal, switching Demo/Live must never auto-open the balance selector.
   // The selector opens only when the top balance box is explicitly clicked.
   if(document.body.classList.contains('withdrawal-topbar-visible')){
@@ -7783,12 +7784,19 @@ function initTopTraders(){
         // The initial value event is important: a refreshed User Panel must
         // immediately rebuild the names from the latest Admin reset seed.
         applyLeaderboardControl(snap.exists()?snap.val():null);
+      },function(err){
+        console.warn('[LB] control listener error:',err&&err.message||err);
+        leaderboardControlReady=true;
+        render();
       });
     }catch(e){
       leaderboardControlOff=null;
+      leaderboardControlReady=true;
+      render();
       console.warn('[LB] control listener:',e.message);
     }
   }
+  window._qxAttachLeaderboardControlListener=attachLeaderboardControlListener;
   // Reset the board exactly at Bangladesh midnight, even if this page stays open.
   setInterval(function(){
     var current=bdDayKey();
@@ -7805,40 +7813,92 @@ function initTopTraders(){
     var map={'BD':'Bangladesh','IN':'India','PK':'Pakistan','US':'United States','GB':'United Kingdom','UK':'United Kingdom','DE':'Germany','CA':'Canada','AU':'Australia','FR':'France','AE':'UAE','JP':'Japan','SG':'Singapore','MY':'Malaysia','ID':'Indonesia','NG':'Nigeria','BR':'Brazil'};
     return map[c]||c;
   }
+  function bdCycleStartMs(){
+    var bdNow=new Date(Date.now()+6*60*60*1000);
+    return Date.UTC(bdNow.getUTCFullYear(),bdNow.getUTCMonth(),bdNow.getUTCDate())-6*60*60*1000;
+  }
+  function parseTradeTimestamp(t){
+    if(!t) return 0;
+    var ts=Number(t.closedAtMs||t.closed_at_ms||0)||0;
+    if(!ts && t.closed_at){ var parsed=Date.parse(t.closed_at); if(Number.isFinite(parsed)) ts=parsed; }
+    if(!ts && t.closedAt){ var parsed2=Date.parse(t.closedAt); if(Number.isFinite(parsed2)) ts=parsed2; }
+    if(!ts) ts=Number(t.openedAtMs||t.opened_at_ms||t.updated_at_ms||0)||0;
+    return ts;
+  }
+  function computeTradePL(t){
+    if(!t) return null;
+    var st=String(t.status||'').toLowerCase();
+    if(st==='open' || st==='settling') return null;
+    var pl=Number(t.profit);
+    if(!Number.isFinite(pl)) pl=Number(t.profit_loss);
+    if(!Number.isFinite(pl)){
+      var amount=Number(t.amount)||0;
+      if(st==='loss') pl=-Math.abs(amount);
+      else if(st==='win'){
+        var ret=Number(t.payoutReturn||0);
+        if(ret>0) pl=ret-amount;
+        else pl=amount*(Number(t.pay||t.payout||80)/100);
+      }else if(st==='cancelled'){
+        pl=(Number(t.refundAmount||t.refund_amount||0)||0)-amount;
+      }else return null;
+    }
+    return Number.isFinite(pl)?pl:null;
+  }
+  function computeLocalTodayStats(accMode, emailFilter){
+    var targetAcc=(String(accMode||'live').toLowerCase()==='demo')?'demo':'live';
+    var me=String(emailFilter||STORE.currentUserEmail||STORE.loggedIn||'').toLowerCase();
+    var cycleStart=bdCycleStartMs();
+    var list=(Array.isArray(S&&S.closedTrades)?S.closedTrades:[]).slice();
+    if(targetAcc==='live' && me){
+      try{
+        var lk='dolby_closed_history_'+me.replace(/[^a-z0-9]/gi,'_');
+        var lr=JSON.parse(localStorage.getItem(lk)||'[]');
+        if(Array.isArray(lr)) list=list.concat(lr);
+      }catch(_e){}
+    }
+    var seen={}, net=0, entries=0, wins=0, profitTotal=0, lossTotal=0, minAmt=0, maxAmt=0;
+    list.forEach(function(t){
+      if(!t) return;
+      var tAcc=String(t.acc||(t.isDemo===true?'demo':'live')).toLowerCase();
+      if(tAcc!==targetAcc) return;
+      var em=String(t.userEmail||t.user_email||me).toLowerCase();
+      if(me && em && em!==me) return;
+      var idKey=t.id!=null?String(t.id):(String(t.openedAtMs||t.opened_at_ms||'')+'_'+String(t.asset||'')+'_'+String(t.amount||''));
+      if(seen[idKey]) return;
+      seen[idKey]=1;
+      var ts=parseTradeTimestamp(t);
+      if(!ts || ts<cycleStart) return;
+      var pl=computeTradePL(t);
+      if(pl===null) return;
+      var amt=Number(t.amount)||0;
+      net+=pl; entries++;
+      if(pl>0){ profitTotal+=pl; wins++; }
+      else if(pl<0){ lossTotal+=Math.abs(pl); }
+      if(amt>0){ minAmt=minAmt?Math.min(minAmt,amt):amt; maxAmt=Math.max(maxAmt,amt); }
+    });
+    net=Math.round(net*100)/100;
+    profitTotal=Math.round(profitTotal*100)/100;
+    lossTotal=Math.round(lossTotal*100)/100;
+    return {
+      net:net, profitTotal:profitTotal, lossTotal:lossTotal, entryCount:entries,
+      analysis:{trades:entries,wins:wins,profit:net,avg:wins?net/wins:0,min:minAmt,max:maxAmt}
+    };
+  }
   // Instant local leaderboard sync for the currently logged-in user.
-  // Firebase remains authoritative, but the just-settled trade is already known
-  // locally, so the self P/L/rank can be repainted without waiting for a network round-trip.
+  // Firebase remains authoritative for global live users, while local trades
+  // repaint immediately without waiting for a network round-trip.
   function refreshLeaderboardFromLocalTrade(tr){
     try{
-      if(!tr || String(tr.acc||'live').toLowerCase()!=='live') return;
       var me=String(STORE.currentUserEmail||STORE.loggedIn||'').toLowerCase();
-      if(!me) return;
-      var bdNow=new Date(Date.now()+6*60*60*1000);
-      var cycleStart=Date.UTC(bdNow.getUTCFullYear(),bdNow.getUTCMonth(),bdNow.getUTCDate())-6*60*60*1000;
-      var net=0, entries=0, profitTotal=0, lossTotal=0;
-      (S.closedTrades||[]).forEach(function(t){
-        if(!t || String(t.acc||'live').toLowerCase()!=='live') return;
-        var em=String(t.userEmail||me).toLowerCase();
-        if(em!==me) return;
-        var ts=Number(t.closedAtMs||t.closed_at_ms||0)||0;
-        if(!ts || ts<cycleStart) return;
-        var pl=Number(t.profit);
-        if(!Number.isFinite(pl)){
-          var amount=Number(t.amount)||0;
-          if(String(t.status||'').toLowerCase()==='loss') pl=-Math.abs(amount);
-          else if(String(t.status||'').toLowerCase()==='win') pl=Math.max(0,Number(t.payoutReturn||0))-amount;
-          else return;
+      if(me && (!tr || String(tr.acc||'live').toLowerCase()==='live')){
+        var liveStats=computeLocalTodayStats('live',me);
+        var row=state.real.find(function(x){return x.real&&x.email===me;});
+        if(!row && liveStats.entryCount>0){
+          row={id:'real_'+me,n:realName({},me),c:normalizeCountry(STORE.profileCountry||STORE.country||'Bangladesh'),avatar:STORE.profileAvatar||'',value:liveStats.net,base:liveStats.net,profitTotal:liveStats.profitTotal,lossTotal:liveStats.lossTotal,entryCount:liveStats.entryCount,analysis:liveStats.analysis,real:true,email:me};
+          state.real.push(row);
+        }else if(row && liveStats.entryCount>=Number(row.entryCount||0)){
+          row.value=liveStats.net; row.base=liveStats.net; row.profitTotal=liveStats.profitTotal; row.lossTotal=liveStats.lossTotal; row.entryCount=liveStats.entryCount; row.analysis=liveStats.analysis;
         }
-        net+=pl; entries++;
-        if(pl>0) profitTotal+=pl; else if(pl<0) lossTotal+=Math.abs(pl);
-      });
-      net=Math.round(net*100)/100;
-      var row=state.real.find(function(x){return x.real&&x.email===me;});
-      if(!row){
-        row={id:'real_'+me,n:realName({},me),c:normalizeCountry(STORE.profileCountry||STORE.country||'Bangladesh'),value:net,base:net,profitTotal:Math.round(profitTotal*100)/100,lossTotal:Math.round(lossTotal*100)/100,entryCount:entries,real:true,email:me};
-        state.real.push(row);
-      }else{
-        row.value=net; row.base=net; row.profitTotal=Math.round(profitTotal*100)/100; row.lossTotal=Math.round(lossTotal*100)/100; row.entryCount=entries;
       }
       render();
     }catch(e){ console.warn('[LB] instant local trade sync:',e&&e.message||e); }
@@ -7861,59 +7921,89 @@ function initTopTraders(){
     }catch(e){ console.warn('[LB] trade realtime listener:',e.message); }
   }
   async function loadRealUsers(){
-    if(!fbDb) return;
+    if(!fbDb){ refreshLeaderboardFromLocalTrade(); return; }
     try{
-      var usersSnap=await fbDb.ref('qx_users').get();
       var users={};
-      if(usersSnap.exists()) usersSnap.forEach(function(ch){
-        var u=ch.val()||{}, em=String(u.email||'').toLowerCase();
-        if(em) users[em]=u;
-      });
+      try{
+        var usersSnap=await fbDb.ref('qx_users').get();
+        if(usersSnap.exists()) usersSnap.forEach(function(ch){
+          var u=ch.val()||{}, em=String(u.email||'').toLowerCase();
+          if(em) users[em]=u;
+        });
+      }catch(eUsers){ console.warn('[LB] users read:',eUsers.message); }
       // Signed LIVE-account P/L for the rolling 24-hour leaderboard cycle.
-      // Both wins and losses are retained; losses stay negative.
-      var plBy={}, now=Date.now(), bdNow=new Date(now+6*60*60*1000), cycleStart=Date.UTC(bdNow.getUTCFullYear(),bdNow.getUTCMonth(),bdNow.getUTCDate())-6*60*60*1000;
+      // Deduplicated by trade id across qx_trades and qx_trade_history for current user.
+      var plBy={}, analysisByEmail={}, seenTrades={}, cycleStart=bdCycleStartMs();
+      function absorbTrade(t, fallbackEmail){
+        if(!t) return;
+        var em=String(t.user_email||t.userEmail||fallbackEmail||'').toLowerCase();
+        if(!em || t.isDemo===true || String(t.acc||'live').toLowerCase()!=='live') return;
+        var tid=t.id!=null?String(t.id):'';
+        var dedupKey=tid?(em+'::'+tid):(em+'::'+String(t.closed_at_ms||t.closedAtMs||t.opened_at_ms||'')+'::'+String(t.asset||''));
+        if(seenTrades[dedupKey]) return;
+        seenTrades[dedupKey]=1;
+        var allTs=parseTradeTimestamp(t);
+        var allPl=computeTradePL(t);
+        if(allPl===null) return;
+        var aa2=Number(t.amount)||0;
+        if(!analysisByEmail[em]) analysisByEmail[em]={trades:0,wins:0,profit:0,min:0,max:0};
+        var ast=analysisByEmail[em];
+        ast.trades++; if(allPl>0) ast.wins++; ast.profit+=allPl;
+        if(aa2>0){ ast.min=ast.min?Math.min(ast.min,aa2):aa2; ast.max=Math.max(ast.max,aa2); }
+        if(!allTs || allTs<cycleStart) return;
+        if(!plBy[em]) plBy[em]={net:0,profit:0,loss:0,entries:0};
+        plBy[em].net+=allPl;
+        plBy[em].entries=(Number(plBy[em].entries)||0)+1;
+        if(allPl>0) plBy[em].profit+=allPl; else if(allPl<0) plBy[em].loss+=Math.abs(allPl);
+      }
       try{
         var trSnap=await fbDb.ref('qx_trades').limitToLast(1200).get();
-        var analysisByEmail={};
-        if(trSnap.exists()) trSnap.forEach(function(ch){
-          var t=ch.val()||{}, em=String(t.user_email||'').toLowerCase();
-          if(!em || String(t.acc||'live').toLowerCase()!=='live') return;
-          var allTs=Number(t.closed_at_ms||0); if(!allTs && t.closed_at) allTs=new Date(t.closed_at).getTime()||0;
-          var allPl=Number(t.profit_loss); if(!Number.isFinite(allPl)){var aa=Number(t.amount)||0;if(String(t.status||'').toLowerCase()==='loss')allPl=-Math.abs(aa);else if(String(t.status||'').toLowerCase()==='win')allPl=Math.max(0,Number(t.payout)||0)-aa;else return;}
-          var aa2=Number(t.amount)||0;if(!analysisByEmail[em])analysisByEmail[em]={trades:0,wins:0,profit:0,min:0,max:0};var ast=analysisByEmail[em];ast.trades++;if(allPl>0)ast.wins++;ast.profit+=allPl;if(aa2>0){ast.min=ast.min?Math.min(ast.min,aa2):aa2;ast.max=Math.max(ast.max,aa2);}
-          if(!allTs || allTs<cycleStart) return;
-          var pl=allPl;
-          if(!Number.isFinite(pl)){
-            var amount=Number(t.amount)||0;
-            if(String(t.status||'').toLowerCase()==='loss') pl=-Math.abs(amount);
-            else if(String(t.status||'').toLowerCase()==='win') pl=Math.max(0,Number(t.payout)||0)-amount;
-            else return;
-          }
-          if(!plBy[em]) plBy[em]={net:0,profit:0,loss:0,entries:0};
-          plBy[em].net+=pl;
-          plBy[em].entries=(Number(plBy[em].entries)||0)+1;
-          if(pl>0) plBy[em].profit+=pl; else if(pl<0) plBy[em].loss+=Math.abs(pl);
-        });
+        if(trSnap.exists()) trSnap.forEach(function(ch){ absorbTrade(ch.val()); });
       }catch(e){ console.warn('[LB] global real trade read:',e.message); }
+
+      var me=String(STORE.currentUserEmail||STORE.loggedIn||'').toLowerCase();
+      if(me && typeof uKey==='function'){
+        try{
+          var mySnap=await fbDb.ref('qx_trade_history/'+uKey(me)).get();
+          if(mySnap.exists()) mySnap.forEach(function(ch){ absorbTrade(ch.val(), me); });
+        }catch(eMyHist){}
+      }
 
       var real=[];
       Object.keys(plBy).forEach(function(em){
         var u=users[em]||{}, stats=plBy[em]||{net:0,profit:0,loss:0,entries:0}, pl=Math.round(Number(stats.net||0)*100)/100;
-        var an=analysisByEmail[em]||{trades:0,wins:0,profit:0,min:0,max:0}; an.avg=an.wins?an.profit/an.wins:0; real.push({id:'real_'+em,n:realName(u,em),c:normalizeCountry(u.profileCountry||u.country||u.countryCode||'Bangladesh'),avatar:u.profileAvatar||'',value:pl,base:pl,profitTotal:Math.round(Number(stats.profit||0)*100)/100,lossTotal:Math.round(Number(stats.loss||0)*100)/100,entryCount:Number(stats.entries||0),analysis:an,real:true,email:em});
+        var an=analysisByEmail[em]||{trades:0,wins:0,profit:0,min:0,max:0}; an.avg=an.wins?an.profit/an.wins:0;
+        real.push({id:'real_'+em,n:realName(u,em),c:normalizeCountry(u.profileCountry||u.country||u.countryCode||'Bangladesh'),avatar:u.profileAvatar||'',value:pl,base:pl,profitTotal:Math.round(Number(stats.profit||0)*100)/100,lossTotal:Math.round(Number(stats.loss||0)*100)/100,entryCount:Number(stats.entries||0),analysis:an,real:true,email:em});
       });
 
-      // Keep the currently active real user visible while a live trade is open.
-      var me=String(STORE.currentUserEmail||STORE.loggedIn||'').toLowerCase();
-      if(me && !real.some(function(x){return x.email===me;})){
-        var hasLive=(S.openTrades||[]).some(function(t){return t&&String(t.acc||'live')==='live';});
-        if(hasLive){
-          var u=users[me]||{};
-          real.push({id:'real_'+me,n:realName(u,me),c:normalizeCountry(u.profileCountry||u.country||u.countryCode||'Bangladesh'),avatar:u.profileAvatar||'',value:0,base:0,entryCount:1,real:true,email:me});
+      // Merge local Live closed trades for the signed-in user so local settled
+      // trades are never erased while Firebase sync catches up.
+      if(me){
+        var localLive=computeLocalTodayStats('live',me);
+        var existingMe=real.find(function(x){return x.email===me;});
+        if(localLive.entryCount>0 && (!existingMe || localLive.entryCount>Number(existingMe.entryCount||0))){
+          var uMe=users[me]||{};
+          if(!existingMe){
+            real.push({id:'real_'+me,n:realName(uMe,me),c:normalizeCountry(STORE.profileCountry||uMe.profileCountry||STORE.country||'Bangladesh'),avatar:STORE.profileAvatar||uMe.profileAvatar||'',value:localLive.net,base:localLive.net,profitTotal:localLive.profitTotal,lossTotal:localLive.lossTotal,entryCount:localLive.entryCount,analysis:localLive.analysis,real:true,email:me});
+          }else{
+            existingMe.value=localLive.net; existingMe.base=localLive.net;
+            existingMe.profitTotal=localLive.profitTotal; existingMe.lossTotal=localLive.lossTotal;
+            existingMe.entryCount=localLive.entryCount; existingMe.analysis=localLive.analysis;
+          }
+        } else if(!existingMe){
+          var hasLive=(S.openTrades||[]).some(function(t){return t&&String(t.acc||'live')==='live';});
+          if(hasLive){
+            var uOpen=users[me]||{};
+            real.push({id:'real_'+me,n:realName(uOpen,me),c:normalizeCountry(uOpen.profileCountry||uOpen.country||uOpen.countryCode||'Bangladesh'),avatar:uOpen.profileAvatar||'',value:0,base:0,profitTotal:0,lossTotal:0,entryCount:1,real:true,email:me});
+          }
         }
       }
       state.real=real;
       render();
-    }catch(e){ console.warn('[LB] real user sync:',e.message); }
+    }catch(e){
+      console.warn('[LB] real user sync:',e.message);
+      refreshLeaderboardFromLocalTrade();
+    }
   }
   
   function evolve(arr,spread,min){arr.forEach(function(t){t.value=Math.max(min,t.value+(Math.random()*spread*2-spread)); var cents=Math.round(t.value*100)%100; if(cents===0){t.value=Math.round((t.value+(Math.floor(Math.random()*99)+1)/100)*100)/100;}});}
@@ -7929,19 +8019,19 @@ function initTopTraders(){
   function lbMoney(v){var n=Number(v)||0;return (n<0?'-$':'$')+Math.abs(n).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});}
   function lbSyntheticStats(row){var h=hashText(String(row.id||row.n||'demo'));var trades=18+(h%76), wins=Math.max(1,Math.round(trades*(.58+((h%19)/100)))), amountBase=40+(h%460);var profit=Number(row.value)||0;var avg=Math.abs(profit)/(Math.max(1,wins));return {trades:trades,wins:wins,profit:profit,avg:avg,min:amountBase,max:amountBase+(h%1800),demo:true};}
   function showLeaderboardAnalysis(row,avatarHtml){
-    if(!row)return;var st=row.real?(row.analysis||{trades:Number(row.entryCount||0),wins:0,profit:Number(row.profitTotal||0),avg:0,min:0,max:0,demo:false}):lbSyntheticStats(row);
+    if(!row)return;var st=row.real?(row.analysis||{trades:Number(row.entryCount||0),wins:0,profit:Number(row.value||0),avg:0,min:0,max:0,demo:false}):lbSyntheticStats(row);
     var label='';
     var winCount=Number(st.wins||0),tradeCount=Number(st.trades||0),profit=Number(st.profit||0);
-    var html=`<div class="lb-analysis-backdrop" onclick="if(event.target===this)closeLeaderboardAnalysis()"><div class="lb-analysis-card"><div class="lb-analysis-head"><div class="lb-analysis-avatar">${avatarHtml||'👤'}</div><div class="lb-analysis-title"><div class="lb-analysis-country">${String(row.c||'Bangladesh').replace(/[<>]/g,'')}</div>${String(row.n||'Trader').replace(/[<>]/g,'')}<div class="lb-analysis-sub">${row.real?label:''}</div></div><button class="lb-analysis-close" onclick="closeLeaderboardAnalysis()">×</button></div><div class="lb-analysis-grid"><div class="lb-analysis-stat"><div class="lb-analysis-value">${tradeCount}</div><div class="lb-analysis-label">Trades count</div></div><div class="lb-analysis-stat"><div class="lb-analysis-value">${winCount}</div><div class="lb-analysis-label">Profitable trades</div></div><div class="lb-analysis-stat"><div class="lb-analysis-value">${lbMoney(profit)}</div><div class="lb-analysis-label">Trades profit</div></div><div class="lb-analysis-stat"><div class="lb-analysis-value">${lbMoney(st.avg||0)}</div><div class="lb-analysis-label">Average profit</div></div><div class="lb-analysis-stat"><div class="lb-analysis-value">${lbMoney(st.min||0)}</div><div class="lb-analysis-label">Min trade amount</div></div><div class="lb-analysis-stat"><div class="lb-analysis-value">${lbMoney(st.max||0)}</div><div class="lb-analysis-label">Max trade amount</div></div></div></div></div>`;
+    var profitTotalVal=row.real?Number(row.profitTotal||0):Math.max(0,profit);
+    var lossTotalVal=row.real?Number(row.lossTotal||0):0;
+    var extraLossCard=row.real?`<div class="lb-analysis-stat"><div class="lb-analysis-value" style="color:#16c784">+${lbMoney(profitTotalVal)}</div><div class="lb-analysis-label">Total profit</div></div><div class="lb-analysis-stat"><div class="lb-analysis-value" style="color:#f6465d">-${lbMoney(lossTotalVal)}</div><div class="lb-analysis-label">Total loss</div></div>`:`<div class="lb-analysis-stat"><div class="lb-analysis-value">${lbMoney(st.avg||0)}</div><div class="lb-analysis-label">Average profit</div></div>`;
+    var html=`<div class="lb-analysis-backdrop" onclick="if(event.target===this)closeLeaderboardAnalysis()"><div class="lb-analysis-card"><div class="lb-analysis-head"><div class="lb-analysis-avatar">${avatarHtml||'👤'}</div><div class="lb-analysis-title"><div class="lb-analysis-country">${String(row.c||'Bangladesh').replace(/[<>]/g,'')}</div>${String(row.n||'Trader').replace(/[<>]/g,'')}<div class="lb-analysis-sub">${row.real?label:''}</div></div><button class="lb-analysis-close" onclick="closeLeaderboardAnalysis()">×</button></div><div class="lb-analysis-grid"><div class="lb-analysis-stat"><div class="lb-analysis-value">${tradeCount}</div><div class="lb-analysis-label">Trades count</div></div><div class="lb-analysis-stat"><div class="lb-analysis-value">${winCount}</div><div class="lb-analysis-label">Profitable trades</div></div><div class="lb-analysis-stat"><div class="lb-analysis-value" style="color:${profit<0?'#f6465d':'#16c784'}">${lbMoney(profit)}</div><div class="lb-analysis-label">Net profit / loss</div></div>${extraLossCard}<div class="lb-analysis-stat"><div class="lb-analysis-value">${lbMoney(st.min||0)}</div><div class="lb-analysis-label">Min trade amount</div></div><div class="lb-analysis-stat"><div class="lb-analysis-value">${lbMoney(st.max||0)}</div><div class="lb-analysis-label">Max trade amount</div></div></div></div></div>`;
     var host=document.getElementById('leaderboard-user-analysis-modal');if(host){host.innerHTML=html;host.style.display='block';}
   }
   function closeLeaderboardAnalysis(){var host=document.getElementById('leaderboard-user-analysis-modal');if(host){host.style.display='none';host.innerHTML='';}}
   window.closeLeaderboardAnalysis=closeLeaderboardAnalysis;
   document.addEventListener('click',function(ev){var row=ev.target&&ev.target.closest?ev.target.closest('#top-list .trader-row'):null;if(!row)return;var id=row.getAttribute('data-lb-id');document.querySelectorAll('#top-list .trader-row.lb-selected-user').forEach(function(x){x.classList.remove('lb-selected-user');});row.classList.add('lb-selected-user');var list=state.top.concat(state.mid,state.bottom,state.real);var trader=list.find(function(x){return String(x.id)===String(id);});if(trader){var host=document.getElementById('leaderboard-user-analysis-modal');if(host){host.innerHTML='<div class="lb-analysis-backdrop"><div class="lb-analysis-card lb-analysis-loading-card">Loading analysis…</div></div>';host.style.display='block';}var avatar=row.querySelector('.t-ava');var avatarHtml=avatar?avatar.innerHTML:'👤';setTimeout(function(){showLeaderboardAnalysis(trader,avatarHtml);},1000);}});
   function render(){
-    // Never paint the generated fallback names before the authoritative
-    // leaderboardControl snapshot has been received after a page refresh.
-    // This prevents the old names from being visible even briefly.
     if(!leaderboardControlReady) return;
     var top=state.top.slice(), mid=state.mid.slice(), bottom=state.bottom.slice();
     var real=state.real.slice(), all=top.concat(mid,bottom);
@@ -7966,48 +8056,86 @@ function initTopTraders(){
       var code=countryCodes[t.c]||'bd',src=countryFlagData(code),flag=src?`<img class="t-country-flag" src="${src}" alt="${t.c}" draggable="false">`:'',isReal=!!t.real;
       var userAvatarMarkup=isReal&&t.avatar?`<img class="lb-profile-photo" src="${t.avatar}" alt="Profile photo" draggable="false">`:defaultUserAvatarSvg;
       var v=Number(t.value)||0;
-      // Leaderboard list: cap amounts above $30,000 at $30,000.00+.
-      // The user's self card below keeps the complete real daily profit.
-      var amountText=v>30000 ? '$30,000.00+' : money(v,false);
+      var amountText='';
       var amountClass='';
-      return `<div class="trader-row ${isReal?'real-trader-row':''}" data-lb-id="${String(t.id||'').replace(/&/g,'&amp;').replace(/"/g,'&quot;')}" data-lb-value="${Number(t.value)||0}"><div class="t-rank ${i===0?'top-rank-gold':i===1?'top-rank-silver':i===2?'top-rank-bronze':''}">${i+1}</div><div class="t-ava-pair"><span class="t-flag-circle">${flag}</span><div class="t-ava t-user-ava">${userAvatarMarkup}</div></div><div class="t-info"><div class="t-name">${t.n}</div><div class="t-loc">${t.c}</div></div><div class="t-profit ${amountClass}">${amountText}</div></div>`;
+      if(isReal){
+        if(v>30000){ amountText='$30,000.00+'; amountClass='real-profit'; }
+        else if(v<0){ amountText='-$'+Math.abs(v).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}); amountClass='real-loss'; }
+        else if(v===0){ amountText='$0.00'; amountClass='real-neutral'; }
+        else { amountText='+$'+v.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}); amountClass='real-profit'; }
+      }else{
+        amountText=v>30000 ? '$30,000.00+' : money(v,false);
+      }
+      var breakdownHtml=(isReal && (Number(t.profitTotal||0)>0 || Number(t.lossTotal||0)>0))
+        ? `<div class="lb-pl-breakdown"><span class="lb-row-win">+${lbMoney(t.profitTotal||0)}</span> / <span class="lb-row-loss">-${lbMoney(t.lossTotal||0)}</span></div>`
+        : '';
+      return `<div class="trader-row ${isReal?'real-trader-row':''}" data-lb-id="${String(t.id||'').replace(/&/g,'&amp;').replace(/"/g,'&quot;')}" data-lb-value="${Number(t.value)||0}"><div class="t-rank ${i===0?'top-rank-gold':i===1?'top-rank-silver':i===2?'top-rank-bronze':''}">${i+1}</div><div class="t-ava-pair"><span class="t-flag-circle">${flag}</span><div class="t-ava t-user-ava">${userAvatarMarkup}</div></div><div class="t-info"><div class="t-name">${t.n}</div>${breakdownHtml}<div class="t-loc">${t.c}</div></div><div class="t-profit ${amountClass}">${amountText}</div></div>`;
     }).join('');
     // Avoid tearing down/recreating every leaderboard row on each Firebase poll.
     // Replacing identical markup caused visible flicker and horizontal amount jitter.
     if(el.innerHTML!==nextHtml) el.innerHTML=nextHtml;
     var me=String(STORE.currentUserEmail||STORE.loggedIn||'').toLowerCase();
+    var activeAcc=(typeof S!=='undefined' && S && String(S.acc||'live').toLowerCase()==='demo')?'demo':'live';
     var meRow=ordered.findIndex(function(x){return x.real&&x.email===me;});
-    var pos=document.querySelector('#top-page .lb-position span');
-    if(pos) pos.textContent=meRow>=0 ? String(meRow+1) : '-';
-    var selfProfit=document.querySelector('#top-page .lb-self-profit');
     var meReal=state.real.find(function(x){return x.email===me;});
+    var selfStats;
+    if(activeAcc==='demo'){
+      selfStats=computeLocalTodayStats('demo',me);
+    }else{
+      var localLive=computeLocalTodayStats('live',me);
+      if(meReal && Number(meReal.entryCount||0)>=localLive.entryCount){
+        selfStats={net:Number(meReal.value)||0, profitTotal:Number(meReal.profitTotal)||0, lossTotal:Number(meReal.lossTotal)||0, entryCount:Number(meReal.entryCount)||0};
+      }else{
+        selfStats=localLive;
+      }
+    }
+    var pos=document.querySelector('#top-page .lb-position span');
+    if(pos) pos.textContent=(activeAcc==='live' && meRow>=0) ? String(meRow+1) : '-';
+    var selfProfit=document.querySelector('#top-page .lb-self-profit');
     if(selfProfit){
-      var mv=meReal?Number(meReal.value)||0:0;
-      selfProfit.textContent=(mv<0?'-$':'$')+Math.abs(mv).toFixed(2);
-      selfProfit.style.color=mv<0?'#f6465d':(mv>0?'#16c784':'');
+      var mv=Number(selfStats.net)||0;
+      selfProfit.textContent=(mv>0?'+$':(mv<0?'-$':'$'))+Math.abs(mv).toFixed(2);
+      selfProfit.classList.toggle('is-loss', mv<0);
+      selfProfit.classList.toggle('is-neutral', mv===0);
+      selfProfit.style.color=mv<0?'#f6465d':(mv>0?'#16c784':'#e2e8f0');
+    }
+    var bdEl=document.getElementById('lb-self-pl-breakdown');
+    if(bdEl){
+      var pVal=Math.max(0,Number(selfStats.profitTotal)||0).toFixed(2);
+      var lVal=Math.max(0,Number(selfStats.lossTotal)||0).toFixed(2);
+      bdEl.innerHTML='<span class="lb-pl-win">Profit +$'+pVal+'</span><span class="lb-pl-sep">·</span><span class="lb-pl-loss">Loss -$'+lVal+'</span>';
     }
     var selfPoint=document.querySelector('#top-page .lb-position-points');
     if(selfPoint){
-      // No entry: leave the points area blank. Has an entry but is not yet in
-      // the leaderboard: show 100+. Once the real user enters the leaderboard,
-      // hide the extra points/class information completely.
-      var hasEntry=!!(meReal && Number(meReal.entryCount||0)>0);
-      if(!hasEntry) selfPoint.textContent='';
+      var hasEntry=Number(selfStats.entryCount||0)>0;
+      if(activeAcc==='demo') selfPoint.textContent='(DEMO)';
+      else if(!hasEntry) selfPoint.textContent='';
       else if(meRow<0) selfPoint.textContent='100+';
       else selfPoint.textContent='';
     }
   }
-  // Initial local board is immediate; real users arrive asynchronously from Firebase.
+  window._qxOpenLeaderboard=function(){
+    leaderboardControlReady=true;
+    updateLeaderboardSelfName();
+    refreshLeaderboardFromLocalTrade();
+    loadRealUsers();
+  };
+  // Never stay stuck blank if Firebase is offline or slow to emit leaderboardControl.
+  if(!fbDb){
+    leaderboardControlReady=true;
+  }else{
+    setTimeout(function(){
+      if(!leaderboardControlReady){
+        leaderboardControlReady=true;
+        render();
+      }
+    },350);
+  }
   render();
   if(!state.running){
     state.running=true;
-    // Keep generated leaderboard entries stable. Randomly changing their
-    // dollar amounts made every row appear to jump and reorder periodically.
-    // Real-user values still refresh from Firebase and update after trade changes.
     attachLeaderboardTradeListener();
     attachLeaderboardControlListener();
-    // If Firebase becomes ready after this function ran, attachLeaderboardControlListener()
-    // retries automatically and receives the current reset state immediately.
     state.realTimer=setInterval(loadRealUsers,3000);
   }
   loadRealUsers();
@@ -8963,6 +9091,12 @@ function openOv(id){
     if(typeof renderTrades==='function') renderTrades(_currentFilter);
   }
   if(id==='tournament-page') renderTournaments('active');
+  if(id==='top-page'){
+    try{
+      if(typeof window._qxOpenLeaderboard==='function') window._qxOpenLeaderboard();
+      else if(typeof initTopTraders==='function') initTopTraders();
+    }catch(_eTopOpen){}
+  }
 }
 function closeOv(id){
   if(id==='account-page' && typeof closePasswordChangeBox==='function') closePasswordChangeBox();
@@ -12118,7 +12252,7 @@ function sbConnect(cfg){
     // Leaderboard reset state is shared through Firebase. If the leaderboard was
     // initialized before Firebase finished loading, attach the listener now so
     // Admin resets propagate immediately without requiring a second login.
-    try{ if(typeof attachLeaderboardControlListener==='function') attachLeaderboardControlListener(); }catch(_eLBConnect){ console.warn('[LB] connect hook:',_eLBConnect); }
+    try{ if(typeof window._qxAttachLeaderboardControlListener==='function') window._qxAttachLeaderboardControlListener(); }catch(_eLBConnect){ console.warn('[LB] connect hook:',_eLBConnect); }
     // The chart uses Firebase as the single shared market clock for all users.
     try{ setTimeout(function(){ if(typeof S!=='undefined' && S.asset) _sharedStart(); }, 0); }catch(e){}
 
