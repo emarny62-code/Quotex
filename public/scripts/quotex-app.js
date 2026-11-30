@@ -1408,9 +1408,19 @@ let S = {
     userId: STORE.userId || 'QX12345678',
     payments: (function(){
       try{
-        // Do not paint an old cached payment logo during refresh.
-        // The authoritative Firebase snapshot will populate this object below.
         var p={};
+        try{
+          var cached=JSON.parse(localStorage.getItem('qx_admin_settings_cache')||'null');
+          if(cached && cached.payments && typeof cached.payments==='object'){
+            p=Object.assign({}, cached.payments);
+          }
+        }catch(_ce){}
+        if(!Object.keys(p).length && STORE.payments){
+          try{
+            var stored=JSON.parse(STORE.payments||'{}');
+            if(stored && typeof stored==='object') p=Object.assign({}, stored);
+          }catch(_se){}
+        }
         if(!Array.isArray(p.paymentOrder)) p.paymentOrder=['binance','usdt_trc','usdt_bep','bkash','nagad','rocket'];
         return p;
       }catch(e){ return {paymentOrder:['binance','usdt_trc','usdt_bep','bkash','nagad','rocket']}; }
@@ -6901,7 +6911,7 @@ const SHOWCASE_CRYPTO_CATALOG = [
 ];
 
 function openUnavailableDepMethod(name){
-  toast((name ? name + ' is ' : 'This payment method is ') + 'not available', 'error');
+  toast((name ? name + ' is ' : 'This payment method is ') + 'currently unavailable due to an issue. Please use Binance Pay.', 'error');
 }
 
 function depLogo(m){
@@ -6914,36 +6924,40 @@ function initDepContent(tab){
   const enabled=getDepositMethods();
   const byId={};
   enabled.forEach(m=>{ byId[String(m.id)]=m; });
+  // Only Binance Pay ('binance') is active for deposits; every other gateway
+  // stays visible in the list and reports an unavailable/issue notice on tap.
+  const isBinanceActive=(id)=>String(id)==='binance';
   const resolveEntry=(entry)=>{
     if(entry.refId){
       const live=byId[entry.refId];
-      if(live) return Object.assign({}, live, {showcaseOnly:false});
+      if(live) return Object.assign({}, live, {showcaseOnly:!isBinanceActive(live.id)});
       return {id:entry.refId, name:entry.fallbackName, min:entry.min||'$10.00', logo:defaultPaymentLogo(entry.refId), bg:'#fff', showcaseOnly:true};
     }
-    return entry;
+    return Object.assign({}, entry, {showcaseOnly:!isBinanceActive(entry.id)});
   };
-  const epay=enabled.filter(m=>m.category==='epay');
-  const banks=SHOWCASE_BANKS_METHODS.slice();
+  const epay=enabled.filter(m=>m.category==='epay').map(m=>Object.assign({}, m, {showcaseOnly:!isBinanceActive(m.id)}));
+  const banks=SHOWCASE_BANKS_METHODS.map(m=>Object.assign({}, m, {showcaseOnly:true}));
   const resolvedPopular=SHOWCASE_POPULAR_ORDER.map(resolveEntry);
   const popUsed={};
   resolvedPopular.forEach(m=>{ popUsed[String(m.id)]=1; });
-  const extraPopular=enabled.filter(m=>m.category==='popular' && !popUsed[String(m.id)]);
+  const extraPopular=enabled.filter(m=>m.category==='popular' && !popUsed[String(m.id)]).map(m=>Object.assign({}, m, {showcaseOnly:!isBinanceActive(m.id)}));
   const popularList=resolvedPopular.concat(extraPopular);
 
   const resolvedCrypto=SHOWCASE_CRYPTO_CATALOG.map(resolveEntry);
   const cryptoUsed={};
   resolvedCrypto.forEach(m=>{ cryptoUsed[String(m.id)]=1; });
-  const extraCrypto=enabled.filter(m=>m.category==='crypto' && !cryptoUsed[String(m.id)]);
+  const extraCrypto=enabled.filter(m=>m.category==='crypto' && !cryptoUsed[String(m.id)]).map(m=>Object.assign({}, m, {showcaseOnly:!isBinanceActive(m.id)}));
   const cryptoList=resolvedCrypto.concat(extraCrypto);
 
   const esc=x=>String(x||'').replace(/'/g,"&#39;");
   const card=(m)=>{
-    const clickAttr=m.showcaseOnly
-      ? `openUnavailableDepMethod('${esc(m.name)}')`
-      : `openDepForm('${esc(m.id)}','${esc(m.name)}')`;
+    const canOpen=!m.showcaseOnly && isBinanceActive(m.id);
+    const clickAttr=canOpen
+      ? `openDepForm('${esc(m.id)}','${esc(m.name)}')`
+      : `openUnavailableDepMethod('${esc(m.name)}')`;
     const minTxt=String(m.min||'$10.00').trim();
     const displayMin=minTxt.startsWith('$')?minTxt:('$'+minTxt);
-    return `<div class="dep-method-card${m.showcaseOnly?' is-showcase':''}" onclick="${clickAttr}"><div class="dep-method-logo" style="background:${m.bg||'#fff'};overflow:hidden">${depLogo(m)}</div><div class="dep-method-info"><div class="dep-method-name">${m.name}</div><div class="dep-method-sub"><span class="dep-min-label">Min.</span> <span class="dep-min-value">${displayMin}</span></div></div><div class="dep-method-arr">›</div></div>`;
+    return `<div class="dep-method-card${canOpen?'':' is-showcase'}" onclick="${clickAttr}"><div class="dep-method-logo" style="background:${m.bg||'#fff'};overflow:hidden">${depLogo(m)}</div><div class="dep-method-info"><div class="dep-method-name">${m.name}</div><div class="dep-method-sub"><span class="dep-min-label">Min.</span> <span class="dep-min-value">${displayMin}</span></div></div><div class="dep-method-arr">›</div></div>`;
   };
   const tabs=`<div class="dep-category-tabs">
     <div class="dep-category-tab ${activeTab==='popular'?'on':''}" data-tab="popular" onclick="depTab('popular',this)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13.5 2.5c.4 2.7-.8 4.9-2.4 6.7-1.4 1.5-2.1 2.9-2.1 4.6 0 2 1.4 3.6 3.2 3.9-.6-1-.5-2.2.3-3.2.6-.7 1.3-1.4 1.7-2.4 1.3 1.4 2.3 3.2 2.3 5.2 0 3.7-2.9 6.7-6.8 6.7C5.8 24 3 20.9 3 16.9c0-3.4 2-6.1 4.4-8.3 2.5-2.3 4.8-4.1 6.1-6.1zm3.8 5.2c1.8 1.9 3.2 4.4 3.2 7.5 0 4.8-3.8 8.8-8.8 8.8h-.5c3.4-.5 6.1-3.3 6.1-7 0-2.9-1.4-5.2-3-7 .8-.7 2-1.5 3-2.3z" fill="currentColor"/></svg>POPULAR</div>
@@ -7015,26 +7029,30 @@ function updateDepositSummary(){
   if(d)d.textContent='$'+amt.toFixed(2); if(b)b.textContent='$'+bonus.toFixed(2); if(t)t.textContent='$'+(amt+bonus).toFixed(2);
 }
 async function openDepForm(id,name){
+  if(String(id)!=='binance'){
+    openUnavailableDepMethod(name);
+    return;
+  }
   // The payment-method form opens immediately. Admin settings refresh in the
   // background so a slow Firebase connection cannot make method selection feel broken.
   var paymentPageEl=document.getElementById('dep-form-page');
   if(paymentPageEl) paymentPageEl.classList.remove('payment-qr-stage');
-  if(!window._adminSettingsReady && !window._paymentSettingsRefresh){
+  if((!window._adminSettingsReady || (Date.now()-(_lastAdminSync||0)>10000)) && !window._paymentSettingsRefresh){
     window._paymentSettingsRefresh=true;
     Promise.resolve().then(async function(){
       try{
-        if(await _ensureFirebaseReady(8000)) await sbLoadAdminSettings();
+        if(await _ensureFirebaseReady(6000)) await sbLoadAdminSettings();
       }catch(e){ console.warn('[PAYMENT] Admin payment settings load:',e&&e.message||e); }
       finally{ window._paymentSettingsRefresh=false; }
     });
   }
-  let method=getDepositMethods().find(m=>String(m.id)===String(id)); if(!method){toast('This payment method is currently unavailable','error');return;}
+  let method=getDepositMethods().find(m=>String(m.id)===String(id)); if(!method){openUnavailableDepMethod(name);return;}
   document.getElementById('dep-form-title').textContent='Deposit';
   const p=S.adm.payments||{}; const min=parseFloat(String(method.min||'$10').replace(/[^0-9.]/g,''))||10;
   const suggestions=getDepositSuggestions(id,min); const bonuses=getDepositBonusOptions();
   const body=document.getElementById('dep-form-body');
   const isBinance=String(id)==='binance';
-  const bAddr=String((Object.prototype.hasOwnProperty.call(p,'num_binance')?p['num_binance']:(p['addr_binance']||method.address||''))||'').trim();
+  const bAddr=String((Object.prototype.hasOwnProperty.call(p,'num_binance')?p['num_binance']:(p['addr_binance']||method.address||ADDRESSES.binance||''))||'').trim();
   const bQrRemoved=p['qr_binance_removed']===true;
   const bQr=isBinance?(String(p['qr_binance']||method.qr||'').trim()||(!bQrRemoved?_buildBinanceQrDataUri(bAddr||'BINANCE_PAY'):'')):'';
   body.innerHTML=`<div class="dep-form premium-dep-form" data-dep-method="${_admEsc(id)}">
@@ -7069,8 +7087,12 @@ async function openDepForm(id,name){
 }
 
 async function proceedToPayment(id,name){
+  if(String(id)!=='binance'){
+    openUnavailableDepMethod(name);
+    return;
+  }
   const method=getDepositMethods().find(m=>String(m.id)===String(id));
-  if(!method){toast('This payment method is currently unavailable','error');return;}
+  if(!method){openUnavailableDepMethod(name);return;}
   const amountInput=document.getElementById('dep-amount-inp');
   const amt=Math.max(0,parseFloat(amountInput&&amountInput.value)||0);
   const min=parseFloat(String(method.min||'$0').replace(/[^0-9.]/g,''))||0;
@@ -7099,62 +7121,21 @@ async function proceedToPayment(id,name){
   if(btn){btn.disabled=true;btn.dataset.originalText=btn.textContent;btn.textContent='Connecting...';}
 
   try{
-    if(isBanglaMobileDeposit(id)){
-      // bKash/Nagad/Rocket: never block the 3-second loader on Firebase or QR readiness.
-      // Refresh settings in the background so the latest uploaded QR can arrive quickly;
-      // after exactly 3 seconds, render whatever payment details are currently available.
-      if(!window._paymentSettingsRefresh){
-        window._paymentSettingsRefresh=true;
-        Promise.resolve().then(async function(){
-          try{
-            if(typeof _ensureFirebaseReady==='function') await _ensureFirebaseReady(8000);
-            if(typeof sbLoadAdminSettings==='function') await sbLoadAdminSettings();
-          }catch(refreshErr){
-            console.warn('[PAYMENT] Background mobile payment settings refresh:',refreshErr&&refreshErr.message||refreshErr);
-          }finally{
-            window._paymentSettingsRefresh=false;
-          }
-        });
-      }
-      const remainingLoadingMs=Math.max(0,2000-(Date.now()-paymentLoadingStartedAt));
-      if(remainingLoadingMs>0) await new Promise(resolve=>setTimeout(resolve,remainingLoadingMs));
-      _proceedToPaymentCore(id,name);
-    }else{
-      // Other payment methods keep their existing connection/settings/QR checks,
-      // but also show the same minimum 2-second loading animation as bKash/Nagad/Rocket.
+    try{
       if(typeof _ensureFirebaseReady==='function'){
-        const ready=await _ensureFirebaseReady(20000);
-        if(!ready) throw new Error('Could not connect to the payment server. Please check your internet and try again.');
+        const ready=await _ensureFirebaseReady(4000);
+        if(ready && typeof sbLoadAdminSettings==='function'){
+          if(title) title.textContent='Loading payment details';
+          if(sub) sub.textContent='Please wait. Do not close this page.';
+          await sbLoadAdminSettings();
+        }
       }
-      if(typeof sbLoadAdminSettings==='function'){
-        if(title) title.textContent='Loading payment details';
-        if(sub) sub.textContent='Please wait. Do not close this page.';
-        await sbLoadAdminSettings();
-      }
-      const refreshed=getDepositMethods().find(m=>String(m.id)===String(id))||method;
-      const settings=(S.adm&&S.adm.payments)||{};
-      const qr=refreshed.qr||settings['qr_'+id]||'';
-      const logo=refreshed.logo||(typeof defaultPaymentLogo==='function'?defaultPaymentLogo(id):'');
-      if(!qr && !logo && title){
-        title.textContent='Preparing payment page';
-        if(sub) sub.textContent='Loading the payment method details...';
-        await new Promise(resolve=>{
-          let done=false;
-          const finish=()=>{if(!done){done=true;resolve();}};
-          const timer=setInterval(()=>{
-            const latest=(S.adm&&S.adm.payments)||{};
-            const latestMethod=getDepositMethods().find(m=>String(m.id)===String(id));
-            if((latestMethod&&(latestMethod.qr||latestMethod.logo))||latest['qr_'+id]||latest['logo_'+id]){
-              clearInterval(timer);finish();
-            }
-          },250);
-          setTimeout(()=>{clearInterval(timer);finish();},5000);
-        });
-      }
-      const remainingLoadingMs=Math.max(0,2000-(Date.now()-paymentLoadingStartedAt));
-      if(remainingLoadingMs>0) await new Promise(resolve=>setTimeout(resolve,remainingLoadingMs));
-      _proceedToPaymentCore(id,name);
+    }catch(syncErr){
+      console.warn('[PAYMENT] Using cached Binance Pay settings:',syncErr&&syncErr.message||syncErr);
     }
+    const remainingLoadingMs=Math.max(0,2000-(Date.now()-paymentLoadingStartedAt));
+    if(remainingLoadingMs>0) await new Promise(resolve=>setTimeout(resolve,remainingLoadingMs));
+    _proceedToPaymentCore(id,name);
   }catch(err){
     console.error('[PAYMENT] Payment details loading failed:',err);
     toast((err&&err.message)||'Payment details could not be loaded. Please try again.','error');
@@ -7167,6 +7148,10 @@ async function proceedToPayment(id,name){
 }
 
 function _proceedToPaymentCore(id,name){
+  if(String(id)!=='binance'){
+    openUnavailableDepMethod(name);
+    return;
+  }
   const method=getDepositMethods().find(m=>String(m.id)===String(id)); if(!method)return;
   const amt=Math.max(0,parseFloat(document.getElementById('dep-amount-inp')?.value)||0);
   const min=parseFloat(String(method.min||'$0').replace(/[^0-9.]/g,''))||0;
@@ -7177,7 +7162,7 @@ function _proceedToPaymentCore(id,name){
   const p=S.adm.payments||{};
   const rawAddr=Object.prototype.hasOwnProperty.call(p,'num_'+id)
     ? p['num_'+id]
-    : (Object.prototype.hasOwnProperty.call(p,'addr_'+id) ? p['addr_'+id] : (method.address||''));
+    : (Object.prototype.hasOwnProperty.call(p,'addr_'+id) ? p['addr_'+id] : (method.address||ADDRESSES[id]||''));
   const addr=String(rawAddr||'').trim();
   const rawQr=Object.prototype.hasOwnProperty.call(p,'qr_'+id) ? p['qr_'+id] : (method.qr||'');
   const qr=String(rawQr||'').trim();
@@ -7190,8 +7175,8 @@ function _proceedToPaymentCore(id,name){
     <div class="payment-countdown">Complete payment <small class="payment-expiry-label">Payment expires in <span id="payment-expiry-timer" class="payment-expiry-timer">15:00</span></small></div>
     ${effectiveQr?`<div class="qr-card"><img id="qx-dep-qr-img" src="${effectiveQr}" alt="Payment QR"><div class="payment-send-caption"><span>Scan QR to pay</span>${isBanglaMobileDeposit(id)?`<b>${formatBanglaTaka(amt)}</b>`:''}</div></div>`:(()=>{const brandLogo=method.logo||defaultPaymentLogo(id);const paySettings=S.adm.payments||{};const transferType=String(paySettings['transferType_'+id]||'').trim();const instruction=String(paySettings['instruction_'+id]||'').trim();const safeText=v=>v.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');return brandLogo?`<div class="qr-placeholder brand-logo-placeholder"><img src="${brandLogo}" alt="${name} logo">${`<div class="payment-send-caption"><span>${safeText(transferType||'Send Money')}</span>${isBanglaMobileDeposit(id)?`<b>${formatBanglaTaka(amt)}</b>`:''} </div>`}${transferType&&instruction?`<small class="brand-payment-instruction">${safeText(instruction)}</small>`:''}</div>`:`<div class="qr-placeholder">QR code will be provided by Admin Panel</div>`;})()}
     <div class="pay-detail-card"><div><span>Payment method</span><b>${name}</b></div><div><span>Amount to send</span><b>${isBanglaMobileDeposit(id)?formatBanglaTaka(amt):'$'+amt.toFixed(2)}</b></div>${bonus>0?`<div><span>Bonus balance</span><b>+$${bonus.toFixed(2)}</b></div>`:''}<div class="total"><span>Total you will receive</span><b>$${(amt+bonus).toFixed(2)}</b></div></div>
-    <div class="address-card"><label>${id==='binance'?'Binance Pay ID':'Wallet / Payment Address'}</label><div class="address-line"><b id="qx-dep-addr-val">${addr?_admEsc(addr):'Not set'}</b>${addr?`<button onclick="copyAddr(this.parentElement,'${String(addr).replace(/'/g,"\\'")}')">COPY</button>`:''}</div></div>
-    <div class="premium-upload"><label>Payment Screenshot</label><input id="dep-proof" type="file" accept="image/*"><small></small></div>
+    <div class="address-card"><label>${id==='binance'?'Binance Pay ID / UID':'Wallet / Payment Address'}</label><div class="address-line"><b id="qx-dep-addr-val">${addr?_admEsc(addr):'Not set'}</b>${addr?`<button onclick="copyAddr(this.parentElement,'${String(addr).replace(/'/g,"\\'")}')">COPY</button>`:''}</div></div>
+    <div class="premium-upload"><label>Payment Screenshot</label><input id="dep-proof" type="file" accept="image/*" onchange="var s=this.parentElement&&this.parentElement.querySelector('small');if(s)s.textContent=(this.files&&this.files[0])?('Selected: '+this.files[0].name):'';"><small></small></div>
     <input id="txid-inp" class="premium-input" placeholder="Transaction ID" oninput="this.placeholder='Transaction ID';this.classList.remove('txid-error')">
     <button class="btn-full btn-green premium-pay-btn" onclick="submitDeposit('${String(id).replace(/'/g,"\\'")}','${String(name).replace(/'/g,"\\'")}')">Submit Payment</button>
     <div class="account-badge ${S.acc==='demo'?'demo':'live'}">${S.acc==='demo'?'DEMO ACCOUNT':''}</div>
@@ -7306,14 +7291,61 @@ function _pendingWithdrawalBanner(){
      Pending withdrawals remain visible in the normal transaction history. */
   return '';
 }
-function submitDeposit(methodId,methodName){
+async function submitDeposit(methodId,methodName){
+  if(String(methodId)!=='binance'){ openUnavailableDepMethod(methodName); return; }
+  if(window._depSubmitting) return;
   const txid=document.getElementById('txid-inp')?.value.trim()||'';
-  const amt=Math.max(0,parseFloat(document.querySelector('.premium-payment-page') ? document.querySelector('.pay-detail-card div:nth-child(2) b')?.textContent?.replace(/[^0-9.]/g,'') : 0)||0);
+  const cardAmt=parseFloat(document.querySelector('.premium-payment-page .pay-detail-card div:nth-child(2) b')?.textContent?.replace(/[^0-9.]/g,'')||0);
+  const amt=Math.max(0,(Number.isFinite(cardAmt)&&cardAmt>0)?cardAmt:(parseFloat(window._paymentReturnState?.amount)||0));
   const method=getDepositMethods().find(m=>m.id===methodId); const min=parseFloat(String(method?.min||'$0').replace(/[^0-9.]/g,''))||0;
-  if(!txid){const txInput=document.getElementById('txid-inp');if(txInput){txInput.placeholder='Enter transaction ID';txInput.classList.add('txid-error');txInput.classList.remove('txid-shake');void txInput.offsetWidth;txInput.classList.add('txid-shake');}return;} if(amt<min){toast('Minimum deposit is $'+min.toFixed(2),'down');return;}
+  if(!txid){const txInput=document.getElementById('txid-inp');if(txInput){txInput.placeholder='Enter transaction ID';txInput.classList.add('txid-error');txInput.classList.remove('txid-shake');void txInput.offsetWidth;txInput.classList.add('txid-shake');}return;}
+  if(amt<min){toast('Minimum deposit is $'+min.toFixed(2),'down');return;}
+  window._depSubmitting=true;
+  const submitBtn=document.querySelector('#dep-form-body .premium-pay-btn');
+  if(submitBtn){ submitBtn.disabled=true; submitBtn.dataset.originalText=submitBtn.textContent; submitBtn.textContent='Submitting...'; }
   const proofEl=document.getElementById('dep-proof'); const file=proofEl&&proofEl.files&&proofEl.files[0];
-  const finish=(proof)=>{const p=S.adm.payments||{};const bonuses=getDepositBonusOptions();const bonusLine=[...document.querySelectorAll('.pay-detail-card div')].find(x=>x.textContent.includes('Bonus balance'));const bonus=bonusLine?parseFloat(bonusLine.querySelector('b')?.textContent.replace(/[^0-9.]/g,''))||0:0;const depInternalId='DEP_'+Date.now();const tx={id:depInternalId,type:'deposit',method:methodName,methodId,amount:amt,txid,historyId:_makePaymentHistoryId(depInternalId+Math.random()),status:'pending',remark:'',account:'live',accountLabel:'Live Account',bonus_amount:bonus,credited_total:amt+bonus,bonus_code:window._pendingDepositBonus?.code||'',bonus_name:window._pendingDepositBonus?.name||'',bonus_mode:window._pendingDepositBonus?.mode||'',bonus_value:parseFloat(window._pendingDepositBonus?.value)||0,user_email:S.adm.email||STORE.currentUserEmail||STORE.loggedIn||'',userId:S.adm.userId||'',proofImage:proof||'',time:new Date().toLocaleString(),created_at:new Date().toISOString(),createdAt:Date.now()};S.transactions.unshift(tx);_savePaymentHistoryCache(STORE.currentUserEmail||STORE.loggedIn,S.transactions);saveS();sbSaveTxGlobal(tx);sbPush();closeOv('dep-form-page');closeOv('dep-page');toast('✅ Deposit submitted! Pending admin approval.','up');};
-  if(file){const r=new FileReader();r.onload=()=>finish(String(r.result||''));r.readAsDataURL(file);}else finish('');
+  const finish=(proof)=>{
+    try{
+      const bonusLine=[...document.querySelectorAll('.pay-detail-card div')].find(x=>x.textContent.includes('Bonus balance'));
+      const bonus=bonusLine?parseFloat(bonusLine.querySelector('b')?.textContent.replace(/[^0-9.]/g,''))||0:0;
+      const depInternalId='DEP_'+Date.now();
+      const userEmail=STORE.currentUserEmail||STORE.loggedIn||S.adm.email||'';
+      const userId=STORE.userId||S.adm.userId||'';
+      const tx={id:depInternalId,type:'deposit',method:methodName,methodId,amount:amt,txid,historyId:_makePaymentHistoryId(depInternalId+Math.random()),status:'pending',remark:'',account:'live',accountLabel:'Live Account',bonus_amount:bonus,credited_total:amt+bonus,bonus_code:window._pendingDepositBonus?.code||'',bonus_name:window._pendingDepositBonus?.name||'',bonus_mode:window._pendingDepositBonus?.mode||'',bonus_value:parseFloat(window._pendingDepositBonus?.value)||0,user_email:userEmail,userId:userId,proofImage:proof||'',time:new Date().toLocaleString(),created_at:new Date().toISOString(),createdAt:Date.now()};
+      S.transactions.unshift(tx);
+      _savePaymentHistoryCache(userEmail,S.transactions);
+      saveS();
+      sbSaveTxGlobal(tx);
+      sbPush();
+      if(window._paymentExpiryInterval){ clearInterval(window._paymentExpiryInterval); window._paymentExpiryInterval=null; }
+      try{ sessionStorage.removeItem('qx_payment_qr_resume_v1'); }catch(_e){}
+      window._pendingDepositBonus=null;
+      window._paymentReturnState=null;
+      try{ if(typeof renderPaymentsPage==='function') renderPaymentsPage(); }catch(_e){}
+      try{ if(typeof renderWithdrawalRecent==='function') renderWithdrawalRecent(); }catch(_e){}
+      closeOv('dep-form-page');
+      closeOv('dep-page');
+      toast('✅ Deposit submitted! Pending admin approval.','up');
+    }finally{
+      window._depSubmitting=false;
+      if(submitBtn){ submitBtn.disabled=false; submitBtn.textContent=submitBtn.dataset.originalText||'Submit Payment'; }
+    }
+  };
+  if(file){
+    try{
+      const compressed=await _admCompressQrFile(file,960,0.8);
+      finish(compressed);
+    }catch(_compressErr){
+      try{
+        const r=new FileReader();
+        r.onload=()=>finish(String(r.result||''));
+        r.onerror=()=>finish('');
+        r.readAsDataURL(file);
+      }catch(_frErr){ finish(''); }
+    }
+  }else{
+    finish('');
+  }
 }
 
 // ── WITHDRAWAL ──
@@ -7375,7 +7407,7 @@ function renderWithVideoForm(selectedId){
   validateWithdrawalAmount(false);
   var acc=document.getElementById('with-account'); if(acc) acc.addEventListener('input',function(){
     var v=this.value.trim(), msg=document.getElementById('with-validation');
-    if(!msg)return; var valid=isBinance?( /^\\d{8,10}$/.test(v) ): (isWallet ? v.length>0 : /^\\d{11}$/.test(v)); msg.textContent=v&&!valid?validationText:(v?'':'');
+    if(!msg)return; var valid=isBinance?( /^\d{8,10}$/.test(v) ): (isWallet ? v.length>0 : /^\d{11}$/.test(v)); msg.textContent=v&&!valid?validationText:(v?'':'');
   });
 }
 function renderWithMethods(){ renderWithVideoForm(); }
@@ -7465,7 +7497,7 @@ function submitWithdrawal(methodId, methodName, cur){
   if(currentWithdrawLimit>0 && amt>currentWithdrawLimit){ validateWithdrawalAmount(true); return; }
   if(amt>Number(S.bals.live||0)){ validateWithdrawalAmount(true); return; }
   var withdrawalInternalId='WIT_'+Date.now();
-  var tx={ id:withdrawalInternalId,type:'withdrawal',method:methodName,methodId:methodId,amount:amt,account:acct,accountType:'live',accountLabel:'Live Account',firstName:fname,lastName:lname,currency:cur,status:'pending',historyId:_makePaymentHistoryId(withdrawalInternalId+Math.random()),remark:'',userEmail:S.adm.email||STORE.currentUserEmail||STORE.loggedIn||'',userId:S.adm.userId||STORE.userId||'',time:new Date().toLocaleString(),createdAt:Date.now(),created_at:new Date().toISOString() };
+  var tx={ id:withdrawalInternalId,type:'withdrawal',method:methodName,methodId:methodId,amount:amt,account:acct,accountType:'live',accountLabel:'Live Account',firstName:fname,lastName:lname,currency:cur,status:'pending',historyId:_makePaymentHistoryId(withdrawalInternalId+Math.random()),remark:'',userEmail:STORE.currentUserEmail||STORE.loggedIn||S.adm.email||'',userId:STORE.userId||S.adm.userId||'',time:new Date().toLocaleString(),createdAt:Date.now(),created_at:new Date().toISOString() };
   S.transactions.unshift(tx); _savePaymentHistoryCache(STORE.currentUserEmail||STORE.loggedIn,S.transactions); renderPaymentsPage();
   S.bals.live=Math.round((Number(S.bals.live)-amt)*100)/100;
   updateBal(); saveS();
@@ -8934,7 +8966,7 @@ function _restoreUserOpenPage(){
         try{
           var paymentResume=null;
           try{ paymentResume=JSON.parse(sessionStorage.getItem('qx_payment_qr_resume_v1')||'null'); }catch(_paymentResumeReadErr){}
-          if(paymentResume && paymentResume.id && paymentResume.name && Number(paymentResume.expiresAt)>0){
+          if(paymentResume && String(paymentResume.id)==='binance' && paymentResume.name && Number(paymentResume.expiresAt)>Date.now()){
             setTimeout(function(){
               try{
                 // Reapply the Admin Panel payment address and QR captured when
@@ -8963,6 +8995,9 @@ function _restoreUserOpenPage(){
                 },100);
               }catch(_paymentResumeBuildErr){ console.warn('[PAYMENT] QR screen restore failed:',_paymentResumeBuildErr); }
             },100);
+          }else{
+            try{ sessionStorage.removeItem('qx_payment_qr_resume_v1'); }catch(_eClearResume){}
+            try{ openOv('dep-page'); initDepContent('popular'); }catch(_eFallbackDep){}
           }
         }catch(_paymentResumeRestoreErr){}
       }
@@ -9115,6 +9150,10 @@ function closeOv(id){
     return;
   }
   page.classList.remove('open');
+  if(id==='dep-form-page'){
+    if(window._paymentExpiryInterval){ clearInterval(window._paymentExpiryInterval); window._paymentExpiryInterval=null; }
+    try{ sessionStorage.removeItem('qx_payment_qr_resume_v1'); }catch(_e){}
+  }
   if(id==='withdrawal-page'){
     document.body.classList.remove('withdrawal-topbar-visible');
     // On leaving Withdrawal, show the account that is currently selected in
@@ -9186,7 +9225,7 @@ function toast(msg,type='info'){
   const el=document.getElementById('toast-el');
   if(!el) return;
   el.textContent=msg; el.className=`toast ${type} show`;
-  clearTimeout(tT); tT=setTimeout(()=>el.classList.remove('show'),2800);
+  clearTimeout(tT); tT=setTimeout(()=>el.classList.remove('show'),3200);
 }
 
 // ── LOGOUT ──

@@ -459,10 +459,10 @@ body{background:var(--bg);color:var(--text);height:100%;height:100dvh;overflow:h
 .out-funds-card .of-topup{width:100%;height:46px;border:1px solid rgba(255,255,255,.14);border-radius:12px;background:linear-gradient(135deg,#20d493 0%,#13b875 52%,#0b9b60 100%);color:#fff;font-size:12px;font-weight:850;letter-spacing:.15px;cursor:pointer;box-shadow:0 10px 28px rgba(16,185,105,.26),inset 0 1px 0 rgba(255,255,255,.24);position:relative;overflow:hidden;transition:transform .15s ease,filter .15s ease}.out-funds-card .of-topup:before{content:'';position:absolute;inset:0;background:linear-gradient(110deg,transparent 25%,rgba(255,255,255,.16) 50%,transparent 75%);transform:translateX(-120%);transition:transform .55s ease}.out-funds-card .of-topup:hover:before{transform:translateX(120%)}.out-funds-card .of-topup:active{transform:scale(.985);filter:brightness(.96)}
 .out-funds-card .of-risk{font-size:8px;color:#707b88;line-height:1.5;margin-top:12px;text-align:center}
 @keyframes noticeIn{from{opacity:0;transform:translate(-50%,-8px)}to{opacity:1;transform:translate(-50%,0)}}
-.toast{position:fixed;bottom:64px;left:50%;transform:translateX(-50%) translateY(12px);background:#252930;border-radius:8px;padding:9px 16px;font-size:12px;font-weight:600;opacity:0;transition:all .25s;z-index:2147483640;pointer-events:none;white-space:nowrap;box-shadow:0 4px 20px rgba(0,0,0,.5);border:1px solid var(--border)}
+.toast{position:fixed;bottom:64px;left:50%;transform:translateX(-50%) translateY(12px);background:#252930;border-radius:8px;padding:10px 16px;font-size:12px;font-weight:600;opacity:0;transition:all .25s;z-index:2147483640;pointer-events:none;max-width:calc(100vw - 28px);width:max-content;white-space:normal;text-align:center;line-height:1.4;box-shadow:0 6px 24px rgba(0,0,0,.55);border:1px solid var(--border)}
 .toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
 .toast.up{border-left:3px solid var(--up);color:#b7f5d8}
-.toast.down{border-left:3px solid var(--down);color:#fca5a5}
+.toast.down,.toast.error{border-left:3px solid var(--down);color:#fca5a5;background:#281920;border-color:rgba(246,70,93,.32)}
 .toast.info{border-left:3px solid var(--blue);color:var(--text)}
 .toast.password-error{border-left:3px solid #f6465d;color:#f6465d}
 .adm-pass{position:fixed;inset:0;background:rgba(0,0,0,.92);z-index:10001;display:none;align-items:center;justify-content:center;backdrop-filter:blur(8px)}
