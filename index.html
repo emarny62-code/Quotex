@@ -105,7 +105,7 @@
           </span>
          </div>
          <div class="video-inline">
-          <div class="video-check-row">
+          <div class="video-check-row" onclick="toggleRegCheck(this,event)">
            <label class="video-check checked">
             <input checked="" type="checkbox"/>
            </label>
@@ -218,7 +218,7 @@
           </label>
           <span onclick="toggleAuthAgree(event)">
            I confirm that I am 18 years old or older and accept
-           <a href="#" style="color:#2c99fe">
+           <a href="#" style="color:#2c99fe" onclick="event.preventDefault();event.stopPropagation();if(typeof toast==='function')toast('You confirm you are 18+ and accept the Service Agreement.','info');return false;">
             Service Agreement
            </a>
           </span>

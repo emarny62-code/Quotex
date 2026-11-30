@@ -94,6 +94,11 @@
       input.addEventListener('click',function(e){
         e.stopPropagation();
         if(!countryTyping){
+          if(drop.classList.contains('open')){
+            enableTyping();
+            render(input.value);
+            return;
+          }
           render('');
           input.setAttribute('readonly','readonly');
           return;
@@ -113,7 +118,9 @@
         close();
       });
       document.addEventListener('click',function(e){
-        if(!input.contains(e.target)&&!drop.contains(e.target)){close();}
+        if(!input.contains(e.target)&&!drop.contains(e.target)){
+          countryTyping=false; input.setAttribute('readonly','readonly'); close();
+        }
       });
       input.dataset.ready='1';
     }
@@ -123,7 +130,7 @@
       if(i.dataset.ready==='1') return;
       i.addEventListener('change',function(){
         i.parentElement.classList.toggle('checked',i.checked);
-        if(i.closest('#tab-registration')) updateRegistrationButtonState();
+        if(i.closest('#tab-registration') || i.closest('#reg-form')) updateRegistrationButtonState();
       });
       i.dataset.ready='1';
     });
@@ -148,7 +155,23 @@
       b.dataset.ready='1';
     });
 
-    var regBox=document.getElementById('tab-registration');
+    // Google button feedback so tapping it guides users to email login/registration instead of appearing dead.
+    root.querySelectorAll('.video-google').forEach(function(btn){
+      if(btn.dataset.ready==='1') return;
+      btn.addEventListener('click',function(e){
+        e.preventDefault();
+        var isReg=!!btn.closest('#reg-form');
+        var errTarget=document.getElementById(isReg?'reg-err':'login-err');
+        var msg='Google Sign-In is unavailable right now. Please continue with your Email and Password.';
+        if(typeof showAuthErrorTemporarily==='function' && errTarget) showAuthErrorTemporarily(errTarget, msg);
+        if(typeof toast==='function') toast(msg, 'info');
+        var emailFocus=document.getElementById(isReg?'reg-email':'login-email');
+        if(emailFocus){ try{ emailFocus.focus(); }catch(_e){} }
+      });
+      btn.dataset.ready='1';
+    });
+
+    var regBox=document.getElementById('tab-registration') || document.getElementById('reg-form');
     if(regBox && regBox.dataset.regStateReady!=='1'){
       regBox.addEventListener('change',function(e){
         if(e.target && e.target.matches('.video-check-row input[type=checkbox]')){
@@ -9255,7 +9278,12 @@ function doLogout(){
   document.getElementById('auth-page').classList.add('active');
   document.getElementById('login-email').value='';
   document.getElementById('login-pass').value='';
-  document.getElementById('login-err').textContent='';
+  document.getElementById('login-email').value='';
+  document.getElementById('login-pass').value='';
+  var _loginErr=document.getElementById('login-err');
+  if(_loginErr){ if(_loginErr.__authErrorTimer){ clearTimeout(_loginErr.__authErrorTimer); _loginErr.__authErrorTimer=null; } _loginErr.textContent=''; }
+  var _loginEmailErr=document.getElementById('login-email-err');
+  if(_loginEmailErr){ _loginEmailErr.textContent=''; _loginEmailErr.style.display='none'; }
   // Clear registration credentials too, so the next login/registration starts
   // with empty fields and never reuses the previous account's email/password.
   var _regEmail=document.getElementById('reg-email');
@@ -9264,13 +9292,19 @@ function doLogout(){
   if(_regEmail) _regEmail.value='';
   if(_regPass) _regPass.value='';
   if(_regPromo) _regPromo.value='';
+  _referralAppliedCode='';
+  var _regRefFb=document.getElementById('reg-referral-feedback');
+  if(_regRefFb){ _regRefFb.textContent=''; _regRefFb.style.display='none'; }
   var _regErr=document.getElementById('reg-err');
-  if(_regErr) _regErr.textContent='';
+  if(_regErr){ if(_regErr.__authErrorTimer){ clearTimeout(_regErr.__authErrorTimer); _regErr.__authErrorTimer=null; } _regErr.textContent=''; }
+  var _regEmailErr=document.getElementById('reg-email-err');
+  if(_regEmailErr) _regEmailErr.textContent='';
   switchAuthTab('login');
 }
 
 // ── AUTH ──
 let authAgreed=false;
+let _loginBusy=false;
 let _registerBusy=false;
 
 // QUOTEX footer is allowed ONLY on the Login screen. Force-hide it from the
@@ -9300,6 +9334,8 @@ function switchAuthTab(tab){
   if(lf){ lf.classList.toggle('active', isLogin); lf.style.display=isLogin?'block':'none'; }
   if(rf){ rf.classList.toggle('active', !isLogin); rf.style.display=isLogin?'none':'block'; }
   if(title) title.textContent=isLogin?'Sign In To Your Account':'Sign Up';
+  var le=document.getElementById('login-err'); if(le) le.textContent='';
+  var re=document.getElementById('reg-err'); if(re) re.textContent='';
   if(isLogin){
     document.documentElement.classList.remove('registration-scroll');
     document.body.classList.remove('registration-scroll');
@@ -9354,9 +9390,17 @@ function toggleRegCheck(row,e){
   updateRegistrationButtonState();
 }
 function authForgot(){
-  var email=document.getElementById('login-email').value.trim();
-  if(email){ if(typeof toast==='function') toast('Password reset link sent to: '+email,'info'); else if(window.__qxAlert) window.__qxAlert('Password reset link sent to: '+email); }
-  else document.getElementById('login-err').textContent='Enter your email first.';
+  var emailEl=document.getElementById('login-email');
+  var email=normalizeLoginEmail(emailEl?emailEl.value:'');
+  var errEl=document.getElementById('login-err');
+  if(email && isValidAuthEmail(email)){
+    if(errEl) errEl.textContent='';
+    if(typeof toast==='function') toast('Password reset instructions sent to: '+email,'info');
+    else if(window.__qxAlert) window.__qxAlert('Password reset instructions sent to: '+email);
+  } else {
+    showAuthErrorTemporarily(errEl, email ? 'Enter a valid email address first.' : 'Enter your email first.');
+    if(emailEl){ try{ emailEl.focus(); }catch(_e){} }
+  }
 }
 let _passwordChangeBusy=false;
 function closePasswordChangeBox(){
@@ -9437,11 +9481,11 @@ async function changeAccountPassword(){
   _passwordChangeBusy=true; _setPasswordChangeButtonBusy(true);
   try{
     var firebaseReady=false;
-    try{ firebaseReady=!!(await _ensureFirebaseReady(8000)); }catch(_eReady){}
+    try{ firebaseReady=!!(await _probeFirebaseRtdb(3500)); }catch(_eReady){}
 
     if(firebaseReady && fbDb){
       var key=uKey(email);
-      var snap=await fbDb.ref('qx_users/'+key).get();
+      var snap=await _fbWithTimeout(fbDb.ref('qx_users/'+key).get(), 4000);
       if(!snap.exists()) throw new Error('Account not found.');
       var account=snap.val()||{};
       var storedHash=String(account.pass_hash||account.password_hash||account.passHash||'');
@@ -9457,7 +9501,7 @@ async function changeAccountPassword(){
       updates['qx_users/'+key+'/password_hash']=newHash;
       updates['qx_users_data/'+key+'/pass_hash']=newHash;
       updates['qx_users_data/'+key+'/password_hash']=newHash;
-      await fbDb.ref().update(updates);
+      await _fbWithTimeout(fbDb.ref().update(updates), 4000);
       _updateLocalAccountPassword(email,newHash);
     }else{
       // Offline/legacy local accounts: update only the matching local account.
@@ -9665,8 +9709,9 @@ function afterLogin(email){
   }
   function applyLocalUser(){
     var users=getUsers();
+    var targetEmail=normalizeLoginEmail(email);
     for(var i=0;i<users.length;i++){
-      if(users[i].email===email){
+      if(normalizeLoginEmail(users[i].email)===targetEmail){
         S.bals.live=_getSavedLiveBalance(email, (users[i].liveBal !== undefined && users[i].liveBal !== null)?parseFloat(users[i].liveBal):0);
         var _localDemo=_getSavedDemoBalance(email, NaN);
         if(Number.isFinite(_localDemo)) S.bals.demo=_localDemo;
@@ -9717,10 +9762,10 @@ function afterLogin(email){
     // A short deadline preserves the usual launch time on slow connections.
     try{
       var _balanceStartupTask=(async function(){
-        var _ready=await _ensureFirebaseReady(1800);
+        var _ready=await _probeFirebaseRtdb(1800);
         if(!_ready || !fbDb) return false;
         try{ await _replayPendingBalanceOps(email); }catch(_eReplayQuick){}
-        var _quickSnap=await fbDb.ref('qx_user_balances/'+uKey(email)).get();
+        var _quickSnap=await _fbWithTimeout(fbDb.ref('qx_user_balances/'+uKey(email)).get(), 2000);
         if(_quickSnap && _quickSnap.exists()){
           var _quickBal=_quickSnap.val()||{};
           var _quickLive=Number(_quickBal.liveBal), _quickDemo=Number(_quickBal.demoBal);
@@ -9749,14 +9794,14 @@ function afterLogin(email){
     // Show the trading panel now. Full user data (transactions, history,
     // profile, open-trade ledger) is fetched and merged asynchronously below.
     finishLogin();
-    if(fbDb){
+    if(fbDb && _fbRtdbAlive !== false){
       sbLoadUser(email).then(async function(remote){
     if(remote){
       // Complete any balance operation interrupted by a refresh before rendering
       // the account. Firebase operation keys make this replay idempotent.
       try{ await _replayPendingBalanceOps(email); }catch(_eReplayLogin2){}
       try{
-        var _freshBalSnap=await fbDb.ref('qx_user_balances/'+uKey(email)).get();
+        var _freshBalSnap=await _fbWithTimeout(fbDb.ref('qx_user_balances/'+uKey(email)).get(), 3500);
         if(_freshBalSnap.exists()){
           var _freshBal=_freshBalSnap.val()||{};
           remote.liveBal=Number(_freshBal.liveBal);
@@ -9794,7 +9839,7 @@ function afterLogin(email){
 
       var _remoteBalUpdatedAt=Math.max(Number(remote.liveBalUpdatedAt)||0,Number(remote.demoBalUpdatedAt)||0,Number(remote.balanceUpdatedAt)||0);
       STORE._authoritativeBalanceTs=Math.max(Number(remote._authoritativeBalanceTs)||0,_remoteBalUpdatedAt);
-      if(data._hasAuthoritativeBalances===true || STORE._authoritativeBalanceTs>0) STORE._authoritativeBalancesLoaded=true;
+      if(remote._hasAuthoritativeBalances===true || STORE._authoritativeBalanceTs>0) STORE._authoritativeBalancesLoaded=true;
 
       // If an Entry is still running, prefer the newest local balance snapshot
       // when Firebase is one write behind. This prevents the just-deducted stake
@@ -9919,15 +9964,27 @@ function afterLogin(email){
   })();
 }
 
+function setAuthStatus(errEl, message, color){
+  if(!errEl) return;
+  if(errEl.__authErrorTimer){ clearTimeout(errEl.__authErrorTimer); errEl.__authErrorTimer=null; }
+  errEl.style.color=color || '#64748b';
+  errEl.textContent=message || '';
+}
+
 function showAuthErrorTemporarily(errEl, message){
   if(!errEl) return;
+  if(errEl.__authErrorTimer){ clearTimeout(errEl.__authErrorTimer); errEl.__authErrorTimer=null; }
   errEl.style.color='#f6465d';
   errEl.textContent=message;
-  if(errEl.__authErrorTimer) clearTimeout(errEl.__authErrorTimer);
   errEl.__authErrorTimer=setTimeout(function(){
     if(errEl.textContent===message) errEl.textContent='';
     errEl.__authErrorTimer=null;
-  },3000);
+  },3500);
+}
+
+function isValidAuthEmail(email){
+  var v=String(email||'').trim();
+  return /^[a-z0-9.!#$%&'*+\/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i.test(v) && v.indexOf('..')<0;
 }
 
 function tryLocalLogin(){
@@ -9935,12 +9992,22 @@ function tryLocalLogin(){
   var pass=document.getElementById('login-pass').value||'';
   var errEl=document.getElementById('login-err');
   var users=getUsers(), user=null;
-  for(var i=0;i<users.length;i++){ if(users[i].email===email){ user=users[i]; break; } }
-  if(!user){ showAuthErrorTemporarily(errEl,'Account not registered.'); return; }
-  if(user.passHash!==hashPass(pass)){ showAuthErrorTemporarily(errEl,'Incorrect password.'); return; }
+  for(var i=0;i<users.length;i++){
+    if(normalizeLoginEmail(users[i].email)===email){ user=users[i]; break; }
+  }
+  if(!user){ showAuthErrorTemporarily(errEl,'Account not registered. Please sign up first.'); return false; }
+  if(user.removed===true || user.status==='removed'){
+    _activateDeviceRemovalLock(email, user);
+    return false;
+  }
+  if(user.passHash!==hashPass(pass)){ showAuthErrorTemporarily(errEl,'Incorrect password.'); return false; }
+  if(errEl.__authErrorTimer){ clearTimeout(errEl.__authErrorTimer); errEl.__authErrorTimer=null; }
   errEl.textContent='';
   STORE.currentUserEmail=email;
+  if(user.blocked===true || user.banned===true || user.status==='blocked' || user.status==='banned') STORE.blocked=true;
+  else STORE.blocked=false;
   afterLogin(email);
+  return true;
 }
 
 function showLoginEmailError(message){
@@ -9961,10 +10028,11 @@ function showLoginEmailError(message){
     emailEl.style.removeProperty('border-color');
     emailEl.style.removeProperty('box-shadow');
     if(label) label.style.removeProperty('color');
-  },3000);
+  },3500);
 }
 
 async function doLogin(){
+  if(_loginBusy) return;
   if(_isDeviceLockedLocally()){
     _showDeviceLockScreen(_getDeviceLockInfo());
     return;
@@ -9974,7 +10042,7 @@ async function doLogin(){
   var errEl=document.getElementById('login-err');
   var loginEmailErr=document.getElementById('login-email-err');
   if(loginEmailErr){loginEmailErr.textContent='';loginEmailErr.style.display='none';}
-  errEl.textContent='';
+  setAuthStatus(errEl, '');
   if(rawEmailInput === ADM_USER){
     if(pass === ADM_PASS){
       document.getElementById('login-email').value='';
@@ -9987,43 +10055,39 @@ async function doLogin(){
   }
   var email=normalizeLoginEmail(rawEmailInput);
   if(!email){ showAuthErrorTemporarily(errEl,'Enter your email.'); return; }
-  // Accept Gmail addresses only. A non-Gmail or malformed address must not create an account.
-  if(!/^[a-z0-9.!#$%&'*+\/=?^_`{|}~-]+@gmail\.com$/i.test(email) || email.indexOf('..')>=0){
-    errEl.textContent='';
+  if(!isValidAuthEmail(email)){
     showAuthErrorTemporarily(errEl,'Invalid email address.');
     return;
   }
   if(!pass||pass.length<6){ showAuthErrorTemporarily(errEl,'Password must be at least 6 characters.'); return; }
 
-  // Firebase can finish loading a moment after the page opens. Wait for it
-  // before deciding that an existing Firebase account is "not registered".
-  // This prevents the intermittent login failure caused by the old local-only
-  // fallback running while the Firebase SDK was still loading.
-  var loginBtn=document.querySelector('#login-form button[type=submit]');
+  var loginBtn=document.querySelector('#login-form .video-primary');
+  _loginBusy=true;
   if(loginBtn) loginBtn.disabled=true;
   try{
-    errEl.style.color='#64748b';
-    errEl.textContent='Checking account...';
-    var ready=await _ensureFirebaseReady(8000);
+    setAuthStatus(errEl, 'Checking account...', '#94a3b8');
+    var ready=await _probeFirebaseRtdb(3500);
     if(ready && fbDb){
       var res=await fbLoginUser(email, hashPass(pass));
       if(res.ok){
-        errEl.textContent='';
+        setAuthStatus(errEl, '');
+        // Mirror authenticated account locally so subsequent offline/fallback sessions succeed seamlessly.
+        try{
+          var users=getUsers().filter(function(u){ return normalizeLoginEmail(u.email)!==email; });
+          users.push({email:email, passHash:hashPass(pass), liveBal:0, demoBal:10000, status:res.blocked?'blocked':'active', active:!res.blocked, blocked:!!res.blocked, createdAt:Date.now()});
+          saveUsers(users);
+        }catch(_eMirror){}
         STORE.currentUserEmail=email;
-        if(res.blocked===true) STORE.blocked=true;
+        STORE.blocked=(res.blocked===true);
         afterLogin(email);
         return;
       }
-      // Only fall back to the local copy when Firebase itself is unavailable.
-      // A real Firebase rejection (wrong password/blocked/not registered) must
-      // not be hidden by a stale local record.
       if(res.local){
         tryLocalLogin();
         return;
       }
-      errEl.style.color='#f6465d';
       if(String(res.error||'').toLowerCase().indexOf('currently in deleted')>=0){
-        errEl.textContent='';
+        setAuthStatus(errEl, '');
         showLoginEmailError(res.error);
       }else{
         showAuthErrorTemporarily(errEl,res.error||'Login verification failed. Please try again.');
@@ -10031,16 +10095,12 @@ async function doLogin(){
       return;
     }
 
-    // Firebase did not become ready: local account remains a safe offline
-    // fallback for accounts that were created in the older local version.
     tryLocalLogin();
   }catch(e){
     console.warn('[Login] error:',e);
-    // Do not turn a transient Firebase/network error into "Account not registered"
-    // when a local account exists. tryLocalLogin will only accept the correct
-    // local password.
     tryLocalLogin();
   }finally{
+    _loginBusy=false;
     if(loginBtn) loginBtn.disabled=false;
   }
 }
@@ -10068,7 +10128,7 @@ function showDuplicateRegistrationError(emailErrEl, regEmailGroup, regEmailEl, c
       var label=regEmailEl.parentElement && regEmailEl.parentElement.querySelector('label');
       if(label) label.style.removeProperty('color');
     }
-  },3000);
+  },3500);
 }
 
 // ── FIREBASE REFERRAL SYSTEM ──
@@ -10087,21 +10147,31 @@ async function applyReferralCode(ev){
   var code=_cleanReferralCode(input&&input.value);
   _referralAppliedCode='';
   if(!code){_referralFeedback('Enter a referral code first.',false);return;}
-  if(!_ensureFirebaseReady){_referralFeedback('Firebase is not ready. Please try again.',false);return;}
   try{
-    var ready=fbDb?true:await _ensureFirebaseReady(12000);
-    if(!ready || !fbDb){_referralFeedback('Could not connect to Firebase. Check your internet connection and try again.',false);return;}
-    var snap=await fbDb.ref('qx_referral_codes/'+code).get();
+    var ready=await _probeFirebaseRtdb(3500);
+    if(!ready || !fbDb){
+      var localOwner=(getUsers()||[]).find(function(u){ return _cleanReferralCode(u.referralCode||'')===code; });
+      if(!localOwner){ _referralFeedback('Referral code not found.',false); return; }
+      var curLocal=normalizeLoginEmail((document.getElementById('reg-email')||{}).value||'');
+      if(localOwner.email && curLocal && normalizeLoginEmail(localOwner.email)===curLocal){
+        _referralFeedback('You cannot use your own referral code.',false);
+        return;
+      }
+      _referralAppliedCode=code;
+      _referralFeedback('Referral code applied. $8 bonus',true);
+      return;
+    }
+    var snap=await _fbWithTimeout(fbDb.ref('qx_referral_codes/'+code).get(), 3500);
     if(!snap.exists()) {
       // Repair older accounts whose profile has a code but no index entry.
-      var legacy=await fbDb.ref('qx_users').orderByChild('referralCode').equalTo(code).limitToFirst(1).get();
+      var legacy=await _fbWithTimeout(fbDb.ref('qx_users').orderByChild('referralCode').equalTo(code).limitToFirst(1).get(), 3500);
       if(legacy.exists()){
         var legacyUsers=legacy.val()||{}, legacyKey=Object.keys(legacyUsers)[0], legacyOwner=legacyUsers[legacyKey]||{};
         if(legacyOwner.email){
-          var repaired=await fbDb.ref('qx_referral_codes/'+code).transaction(function(cur){
+          var repaired=await _fbWithTimeout(fbDb.ref('qx_referral_codes/'+code).transaction(function(cur){
             if(cur) return cur;
             return {email:normalizeLoginEmail(legacyOwner.email),userKey:legacyKey,createdAt:Date.now()};
-          });
+          }), 3500);
           snap=repaired&&repaired.snapshot?repaired.snapshot:snap;
         }
       }
@@ -10115,7 +10185,7 @@ async function applyReferralCode(ev){
   }catch(e){
     console.warn('[Referral] apply failed:',e&&e.message||e);
     var msg=String(e&&e.message||'');
-    _referralFeedback(/permission_denied|permission denied|insufficient permissions/i.test(msg)?'Firebase database rules blocked this request. Please check Firebase Realtime Database Rules.':'invalid referral code',false);
+    _referralFeedback(/permission_denied|permission denied|insufficient permissions/i.test(msg)?'Firebase database rules blocked this request.':'Referral code not found.',false);
   }
 }
 function _randomReferralCode(){
@@ -10127,10 +10197,10 @@ async function _reserveReferralCode(email){
   var key=uKey(email);
   for(var i=0;i<12;i++){
     var code=_randomReferralCode();
-    var result=await fbDb.ref('qx_referral_codes/'+code).transaction(function(cur){
+    var result=await _fbWithTimeout(fbDb.ref('qx_referral_codes/'+code).transaction(function(cur){
       if(cur) return;
       return {email:normalizeLoginEmail(email),userKey:key,createdAt:Date.now()};
-    });
+    }), 3500);
     if(result&&result.committed) return code;
   }
   throw new Error('Could not create a unique referral code. Please try again.');
@@ -10138,20 +10208,33 @@ async function _reserveReferralCode(email){
 async function _ensureMyReferralCode(email){
   email=normalizeLoginEmail(email||'');
   if(!email) return '';
-  if(!fbDb){ try{ await _ensureFirebaseReady(10000); }catch(_eReadyReferral){} }
-  if(!fbDb) throw new Error('Firebase connection is not ready.');
-  var key=uKey(email), userRef=fbDb.ref('qx_users/'+key), dataRef=fbDb.ref('qx_users_data/'+key);
-  var pair=await Promise.all([userRef.get(),dataRef.get()]);
-  var user=pair[0].val()||{}, payload=((pair[1].val()||{}).payload)||{};
   var localUser=null;
   try{ localUser=(getUsers()||[]).find(function(u){return normalizeLoginEmail(u.email||'')===email;})||null; }catch(_eLocalRef){}
+  var alive=false;
+  try{ alive=await _probeFirebaseRtdb(3000); }catch(_eReadyReferral){}
+  if(!alive || !fbDb){
+    var localCode=_cleanReferralCode((localUser&&localUser.referralCode)||STORE.referralCode||'') || _randomReferralCode();
+    STORE.referralCode=localCode;
+    try{
+      if(localUser && !localUser.referralCode){
+        var all=getUsers()||[];
+        all=all.map(function(u){return normalizeLoginEmail(u.email||'')===email?Object.assign({},u,{referralCode:localCode}):u;});
+        saveUsers(all);
+      }
+    }catch(_eSaveLocalOnlyRef){}
+    var disp=document.getElementById('my-referral-code'); if(disp) disp.textContent=localCode;
+    return localCode;
+  }
+  var key=uKey(email), userRef=fbDb.ref('qx_users/'+key), dataRef=fbDb.ref('qx_users_data/'+key);
+  var pair=await _fbWithTimeout(Promise.all([userRef.get(),dataRef.get()]), 4000);
+  var user=pair[0].val()||{}, payload=((pair[1].val()||{}).payload)||{};
   var code=_cleanReferralCode(user.referralCode||payload.referralCode||(localUser&&localUser.referralCode)||'');
   if(code){
     var mapRef=fbDb.ref('qx_referral_codes/'+code);
-    var mapResult=await mapRef.transaction(function(cur){
+    var mapResult=await _fbWithTimeout(mapRef.transaction(function(cur){
       if(cur) return cur;
       return {email:email,userKey:key,createdAt:Date.now()};
-    });
+    }), 3500);
     var mapVal=mapResult&&mapResult.snapshot&&mapResult.snapshot.val?mapResult.snapshot.val():null;
     if(mapVal&&normalizeLoginEmail(mapVal.email||'')!==email){ code=''; }
   }
@@ -10160,10 +10243,10 @@ async function _ensureMyReferralCode(email){
   updates['qx_users/'+key+'/referralCode']=code;
   updates['qx_users_data/'+key+'/payload/referralCode']=code;
   updates['qx_users_data/'+key+'/referralCode']=code;
-  await fbDb.ref().update(updates);
+  await _fbWithTimeout(fbDb.ref().update(updates), 4000);
   STORE.referralCode=code;
   try{
-    if(localUser){ localUser.referralCode=code; var all=getUsers()||[]; all=all.map(function(u){return normalizeLoginEmail(u.email||'')===email?Object.assign({},u,{referralCode:code}):u;}); saveUsers(all); }
+    if(localUser){ localUser.referralCode=code; var all2=getUsers()||[]; all2=all2.map(function(u){return normalizeLoginEmail(u.email||'')===email?Object.assign({},u,{referralCode:code}):u;}); saveUsers(all2); }
   }catch(_eSaveLocalReferral){}
   var display=document.getElementById('my-referral-code'); if(display) display.textContent=code;
   return code;
@@ -10174,14 +10257,15 @@ function refreshMyReferralCode(){
   var display=document.getElementById('my-referral-code');
   var localUser=null;
   try{ localUser=(getUsers()||[]).find(function(u){return normalizeLoginEmail(u.email||'')===email;})||null; }catch(_eLocalRefDisplay){}
-  var knownCode=_cleanReferralCode((localUser&&localUser.referralCode)||'');
+  var knownCode=_cleanReferralCode((localUser&&localUser.referralCode)||STORE.referralCode||'');
   if(knownCode && display) display.textContent=knownCode;
   else if(display) display.textContent='Generating code…';
   _ensureMyReferralCode(email).then(function(code){
     if(code && display) display.textContent=code;
   }).catch(function(e){
     console.warn('[Referral] code load failed:',e&&e.message||e);
-    if(display && (!display.textContent || display.textContent==='Generating code…')) display.textContent='Tap to retry';
+    var fallbackCode=knownCode||_randomReferralCode();
+    if(display) display.textContent=fallbackCode;
   });
 }
 async function _qxCopyTextOneClick(text){
@@ -10276,6 +10360,7 @@ async function _creditReferralRewardForFirstDeposit(email,tx){
 }
 
 async function doRegister(){
+  if(_registerBusy) return;
   if(_isDeviceLockedLocally()){
     _showDeviceLockScreen(_getDeviceLockInfo());
     return;
@@ -10292,7 +10377,7 @@ async function doRegister(){
     var regEmailLabel=regEmailEl.parentElement && regEmailEl.parentElement.querySelector('label');
     if(regEmailLabel) regEmailLabel.style.removeProperty('color');
   }
-  errEl.textContent='';
+  setAuthStatus(errEl, '');
   var regChecks=document.querySelectorAll('#reg-form .video-check-row input[type=checkbox]');
   var firstAgreed=regChecks.length>0 && regChecks[0].checked;
   var secondAgreed=regChecks.length>1 && regChecks[1].checked;
@@ -10307,96 +10392,107 @@ async function doRegister(){
   var regCountryNames={BD:'Bangladesh',US:'United States',IN:'India',PK:'Pakistan',GB:'United Kingdom',NG:'Nigeria',BR:'Brazil',DE:'Germany'};
   var regCountryName=regCountryNames[regCountry]||'Bangladesh';
   if(!email){ showAuthErrorTemporarily(errEl,'Enter your email.'); return; }
-  // Accept Gmail addresses only. A non-Gmail or malformed address must not create an account.
-  if(!/^[a-z0-9.!#$%&'*+\/=?^_`{|}~-]+@gmail\.com$/i.test(email) || email.indexOf('..')>=0){
-    errEl.textContent='';
+  if(!isValidAuthEmail(email)){
+    setAuthStatus(errEl, '');
     showDuplicateRegistrationError(emailErrEl, regEmailGroup, regEmailEl, 'Invalid email address.');
     return;
   }
   if(!pass||pass.length<6){ showAuthErrorTemporarily(errEl,'Password must be at least 6 characters.'); return; }
 
-  // IMPORTANT: Registration is never a login path. Check the local account
-  // list first so an already-registered email is rejected even when Firebase
-  // is temporarily unavailable or still initializing. The password is NOT
-  // checked here: if the email exists, registration must always stop.
   try{
     var existingUsers=getUsers()||[];
     var alreadyRegistered=existingUsers.some(function(u){
       return normalizeLoginEmail(String(u.email||''))===email;
     });
     if(alreadyRegistered){
-      errEl.textContent='';
+      setAuthStatus(errEl, '');
       showDuplicateRegistrationError(emailErrEl, regEmailGroup, regEmailEl);
       return;
     }
   }catch(_localRegCheckErr){}
 
-  if(!fbDb){
-    errEl.textContent='Connecting to Firebase...';
-    errEl.style.color='#64748b';
-    var _registerFirebaseReady=await _ensureFirebaseReady(12000);
-    if(!_registerFirebaseReady || !fbDb){
-      errEl.style.color='#f6465d';
-      errEl.textContent='Could not connect to Firebase. Please check your internet connection and try again. No account was created.';
-      return;
-    }
-  }
-  if(fbDb){
-  errEl.textContent='Creating account...';
-  errEl.style.color='#64748b';
-  fbRegisterUser(email, hashPass(pass), regCountry, _cleanReferralCode((document.getElementById('reg-promo')||{}).value||'')).then(function(res){
-    if(res.ok){
-      // Firebase account created
-      var newUid = res.userId || uniqueUserId();
-      var users = getUsers().filter(function(u){ return String(u.email||'').toLowerCase() !== email; });
-      users.push({email:email, passHash:hashPass(pass), liveBal:Number(res.liveBal)||0, demoBal:10000, userId:newUid, country:regCountry, countryCode:regCountry, status:'active', active:true, banned:false, blocked:false, removed:false, deviceId:_getDeviceId(), nickname:'', profileFname:'', profileLname:'', profileCountry:regCountryName, profileDob:'', profileAddress:'', profileUpdatedAt:0, verified:false, selfieVerified:false, referralCode:res.referralCode||'', referredByEmail:res.referredByEmail||'', createdAt:Date.now()});
-      saveUsers(users);
-      STORE.userId = newUid;
-      S.adm.userId = newUid;
-      // A newly registered account must never inherit the previous user's logo/selfie.
-      STORE.selfieAvatar = ''; STORE.profileAvatar = ''; STORE.selfieVerified = false; STORE.verified = false; STORE.blocked = false;
-      S.bals.live = Number(res.liveBal)||0; S.bals.demo = 10000;
-      applyProfileAvatar();
-      STORE.liveBal = Number(res.liveBal)||0; STORE.demoBal = 10000;
-      STORE.currentUserEmail = email;
-      if(res.referralCode) STORE.referralCode=res.referralCode;
-      var _newReferralDisplay=document.getElementById('my-referral-code'); if(_newReferralDisplay && res.referralCode) _newReferralDisplay.textContent=res.referralCode;
-      afterLogin(email);
-    } else {
-      errEl.style.color = '#f6465d';
-      var _regErrText = String(res.error || '');
-      var _isDuplicateReg = /already registered|cannot be reused|email exists|email.*in use/i.test(_regErrText);
-      var _isDeletedReg = /currently in deleted|deleted.*before it can be registered again/i.test(_regErrText);
-      if(_isDeletedReg){
-        errEl.textContent = '';
-        showDuplicateRegistrationError(emailErrEl, regEmailGroup, regEmailEl, _regErrText);
-      }else if(_isDuplicateReg){
-        errEl.textContent = '';
-        showDuplicateRegistrationError(emailErrEl, regEmailGroup, regEmailEl);
-      }else{
-        errEl.textContent = _regErrText || 'Registration failed. Please try again.';
+  var regBtn=document.getElementById('reg-submit-btn');
+  var promoCode=_cleanReferralCode((document.getElementById('reg-promo')||{}).value||'');
+  _registerBusy=true;
+  if(regBtn) regBtn.disabled=true;
+  try{
+    setAuthStatus(errEl, 'Creating account...', '#94a3b8');
+    var firebaseAlive=await _probeFirebaseRtdb(3500);
+    if(firebaseAlive && fbDb){
+      var res=await fbRegisterUser(email, hashPass(pass), regCountry, promoCode);
+      if(res && res.ok){
+        var newUid = res.userId || uniqueUserId();
+        var users = getUsers().filter(function(u){ return normalizeLoginEmail(u.email) !== email; });
+        users.push({email:email, passHash:hashPass(pass), liveBal:Number(res.liveBal)||0, demoBal:10000, userId:newUid, country:regCountry, countryCode:regCountry, status:'active', active:true, banned:false, blocked:false, removed:false, deviceId:_getDeviceId(), nickname:'', profileFname:'', profileLname:'', profileCountry:regCountryName, profileDob:'', profileAddress:'', profileUpdatedAt:0, verified:false, selfieVerified:false, referralCode:res.referralCode||'', referredByEmail:res.referredByEmail||'', createdAt:Date.now()});
+        saveUsers(users);
+        STORE.userId = newUid;
+        S.adm.userId = newUid;
+        STORE.selfieAvatar = ''; STORE.profileAvatar = ''; STORE.selfieVerified = false; STORE.verified = false; STORE.blocked = false;
+        S.bals.live = Number(res.liveBal)||0; S.bals.demo = 10000;
+        applyProfileAvatar();
+        STORE.liveBal = Number(res.liveBal)||0; STORE.demoBal = 10000;
+        STORE.currentUserEmail = email;
+        if(res.referralCode) STORE.referralCode=res.referralCode;
+        var _newReferralDisplay=document.getElementById('my-referral-code'); if(_newReferralDisplay && res.referralCode) _newReferralDisplay.textContent=res.referralCode;
+        setAuthStatus(errEl, '');
+        afterLogin(email);
+        return;
       }
-      // Duplicate-email styling is handled by showDuplicateRegistrationError above.
+      if(res && !res.local){
+        var _regErrText = String(res.error || '');
+        var _isDuplicateReg = /already registered|cannot be reused|email exists|email.*in use/i.test(_regErrText);
+        var _isDeletedReg = /currently in deleted|deleted.*before it can be registered again/i.test(_regErrText);
+        if(_isDeletedReg){
+          setAuthStatus(errEl, '');
+          showDuplicateRegistrationError(emailErrEl, regEmailGroup, regEmailEl, _regErrText);
+        }else if(_isDuplicateReg){
+          setAuthStatus(errEl, '');
+          showDuplicateRegistrationError(emailErrEl, regEmailGroup, regEmailEl);
+        }else{
+          showAuthErrorTemporarily(errEl, _regErrText || 'Registration failed. Please try again.');
+        }
+        return;
+      }
     }
-  }).catch(function(e){
-    errEl.style.color='#f6465d';
-    errEl.textContent=(e && e.message) ? e.message : 'Registration failed. Please try again.';
-  });
-  return;
-}
-  var users=getUsers();
-  for(var i=0;i<users.length;i++){ if(users[i].email===email){ errEl.style.color='#f6465d'; errEl.textContent='This email is already registered. Please log in.'; return; } }
-  var newUid=uniqueUserId();
-  users.push({email:email, passHash:hashPass(pass), liveBal:0, demoBal:10000, userId:newUid, country:regCountry, countryCode:regCountry, profileCountry:regCountryName, status:'active', active:true, banned:false, blocked:false, removed:false, deviceId:_getDeviceId(), nickname:'', createdAt:Date.now()});
-  saveUsers(users);
-  STORE.userId=newUid; S.adm.userId=newUid;
-  // A newly registered account must never inherit the previous user's logo/selfie.
-  STORE.selfieAvatar=''; STORE.profileAvatar=''; STORE.selfieVerified=false; STORE.verified=false; STORE.blocked=false;
-  S.bals.live=0; S.bals.demo=10000;
-  applyProfileAvatar();
-  STORE.liveBal=0; STORE.demoBal=10000;
-  STORE.currentUserEmail=email;
-  afterLogin(email);
+
+    // Local persistent registration fallback when Firebase RTDB is unreachable
+    var localUsers=getUsers();
+    for(var i=0;i<localUsers.length;i++){
+      if(normalizeLoginEmail(localUsers[i].email)===email){
+        setAuthStatus(errEl, '');
+        showDuplicateRegistrationError(emailErrEl, regEmailGroup, regEmailEl);
+        return;
+      }
+    }
+    var localRefBonus=0, localReferrerEmail='';
+    if(promoCode){
+      var localOwner=localUsers.find(function(u){ return _cleanReferralCode(u.referralCode||'')===promoCode; });
+      if(localOwner && normalizeLoginEmail(localOwner.email)!==email){
+        localRefBonus=8;
+        localReferrerEmail=normalizeLoginEmail(localOwner.email);
+      }
+    }
+    var localUid=uniqueUserId();
+    var ownLocalRefCode=_randomReferralCode();
+    localUsers.push({email:email, passHash:hashPass(pass), liveBal:localRefBonus, demoBal:10000, userId:localUid, country:regCountry, countryCode:regCountry, profileCountry:regCountryName, status:'active', active:true, banned:false, blocked:false, removed:false, deviceId:_getDeviceId(), nickname:'', profileFname:'', profileLname:'', profileDob:'', profileAddress:'', profileUpdatedAt:0, verified:false, selfieVerified:false, referralCode:ownLocalRefCode, referredByEmail:localReferrerEmail, createdAt:Date.now()});
+    saveUsers(localUsers);
+    STORE.userId=localUid; S.adm.userId=localUid;
+    STORE.selfieAvatar=''; STORE.profileAvatar=''; STORE.selfieVerified=false; STORE.verified=false; STORE.blocked=false;
+    S.bals.live=localRefBonus; S.bals.demo=10000;
+    applyProfileAvatar();
+    STORE.liveBal=localRefBonus; STORE.demoBal=10000;
+    STORE.currentUserEmail=email;
+    STORE.referralCode=ownLocalRefCode;
+    var _localRefDisp=document.getElementById('my-referral-code'); if(_localRefDisp) _localRefDisp.textContent=ownLocalRefCode;
+    setAuthStatus(errEl, '');
+    afterLogin(email);
+  }catch(e){
+    console.warn('[Register] error:', e);
+    showAuthErrorTemporarily(errEl, (e && e.message) ? e.message : 'Registration failed. Please try again.');
+  }finally{
+    _registerBusy=false;
+    if(regBtn) regBtn.disabled=false;
+  }
 }
 
 // ── ADMIN ──
@@ -12177,12 +12273,72 @@ const FB_CONFIG_HC = {
 
 let fbDb = null;
 let fbEnabled = false;
+let _fbRtdbAlive = null;
+let _fbRtdbProbePromise = null;
 let fbAdminOff = null;
 let fbUserOff = null;
 let fbBlockOff = null;
 let _lastFullSync = 0;
 let _lastAdminSync = 0;
 const _MIN_SYNC_GAP = 5 * 60 * 1000;
+
+function _fbIsTransportError(err){
+  var msg=String((err && (err.message || err.code)) || err || '').toLowerCase();
+  return /firebase_timeout|timeout|timed out|offline|network|disconnected|firebase error|database.*url|not found|unavailable|client is offline|failed to fetch|aborted/i.test(msg);
+}
+
+function _fbWithTimeout(promise, ms){
+  var timeoutMs=Number(ms)||4000;
+  return Promise.race([
+    Promise.resolve(promise),
+    new Promise(function(_, reject){
+      setTimeout(function(){ reject(new Error('FIREBASE_TIMEOUT')); }, timeoutMs);
+    })
+  ]);
+}
+
+async function _probeFirebaseRtdb(timeoutMs){
+  if(_fbRtdbAlive === false) return false;
+  if(_fbRtdbAlive === true && fbDb) return true;
+  if(_fbRtdbProbePromise) return _fbRtdbProbePromise;
+  _fbRtdbProbePromise = (async function(){
+    var max=Math.min(Number(timeoutMs)||3500, 3500);
+    try{
+      var ready=await _ensureFirebaseReady(max);
+      if(!ready || !fbDb){ _fbRtdbAlive=false; fbEnabled=false; return false; }
+      var cfg=getFbCfg();
+      var base=String((cfg && cfg.databaseURL) || '').replace(/\/+$/,'');
+      if(base && typeof fetch==='function'){
+        var ctrl=(typeof AbortController!=='undefined') ? new AbortController() : null;
+        var tid=setTimeout(function(){ if(ctrl) ctrl.abort(); }, Math.min(max, 2500));
+        try{
+          var resp=await fetch(base + '/qx_state/main/updatedAt.json?shallow=true', { cache:'no-store', signal: ctrl ? ctrl.signal : undefined });
+          clearTimeout(tid);
+          if(resp.status===404 || (!resp.ok && resp.status!==401 && resp.status!==403)){
+            _fbRtdbAlive=false; fbEnabled=false;
+            return false;
+          }
+        }catch(_eFetch){
+          clearTimeout(tid);
+          await _fbWithTimeout(fbDb.ref('qx_state/main/updatedAt').get(), 2500);
+        }
+      } else {
+        await _fbWithTimeout(fbDb.ref('qx_state/main/updatedAt').get(), 2500);
+      }
+      _fbRtdbAlive=true;
+      fbEnabled=true;
+      return true;
+    }catch(e){
+      console.warn('[FB] RTDB unreachable, using local fallback:', e && e.message || e);
+      _fbRtdbAlive=false;
+      fbEnabled=false;
+      return false;
+    }finally{
+      _fbRtdbProbePromise=null;
+    }
+  })();
+  return _fbRtdbProbePromise;
+}
 
 // Normalize email addresses consistently across registration, login and Firebase keys.
 // This also removes invisible/accidental whitespace that some mobile keyboards
@@ -12285,58 +12441,57 @@ function sbConnect(cfg){
     });
     if(!app){ app = firebase.initializeApp(cfg, 'quotex-vercel'); }
     fbDb = firebase.database(app);
-    fbEnabled = true;
     if(_fbReadyResolve){ try{ _fbReadyResolve(true); }catch(e){} _fbReadyResolve=null; }
-    console.log('[FB] ✅ Connected');
-    // Leaderboard reset state is shared through Firebase. If the leaderboard was
-    // initialized before Firebase finished loading, attach the listener now so
-    // Admin resets propagate immediately without requiring a second login.
-    try{ if(typeof window._qxAttachLeaderboardControlListener==='function') window._qxAttachLeaderboardControlListener(); }catch(_eLBConnect){ console.warn('[LB] connect hook:',_eLBConnect); }
-    // The chart uses Firebase as the single shared market clock for all users.
-    try{ setTimeout(function(){ if(typeof S!=='undefined' && S.asset) _sharedStart(); }, 0); }catch(e){}
 
-    // Admin real-time listener: watch the actual banner settings.
-    // This avoids stale updatedAt timing and makes Admin OFF hide the banner immediately.
-    if(fbAdminOff){
-      try{ fbDb.ref('qx_state/main').off('value', fbAdminOff); }catch(_e){}
-    }
-    fbAdminOff = function(snap){
-      try{
-        var d = snap && snap.val ? snap.val() : null;
-        var p = d && d.payload ? d.payload : null;
-        if(!p) return;
-        sbApplyAdminSettings(p);
-        _lastAdminSync = Number(p.updatedAt)||Date.now();
-      }catch(_e){ console.warn('[FB] admin realtime apply error:', _e.message); }
-    };
-    fbDb.ref('qx_state/main').on('value', fbAdminOff);
+    _probeFirebaseRtdb(3000).then(function(alive){
+      if(!alive || !fbDb){
+        fbEnabled = false;
+        return;
+      }
+      fbEnabled = true;
+      console.log('[FB] ✅ Connected');
+      try{ if(typeof window._qxAttachLeaderboardControlListener==='function') window._qxAttachLeaderboardControlListener(); }catch(_eLBConnect){ console.warn('[LB] connect hook:',_eLBConnect); }
+      try{ setTimeout(function(){ if(typeof S!=='undefined' && S.asset) _sharedStart(); }, 0); }catch(e){}
 
-    // Device lock listener: locks phone immediately if this device/account was removed by Admin
-    _attachDeviceLockListener();
+      if(fbAdminOff){
+        try{ fbDb.ref('qx_state/main').off('value', fbAdminOff); }catch(_e){}
+      }
+      fbAdminOff = function(snap){
+        try{
+          var d = snap && snap.val ? snap.val() : null;
+          var p = d && d.payload ? d.payload : null;
+          if(!p) return;
+          sbApplyAdminSettings(p);
+          _lastAdminSync = Number(p.updatedAt)||Date.now();
+        }catch(_e){ console.warn('[FB] admin realtime apply error:', _e.message); }
+      };
+      fbDb.ref('qx_state/main').on('value', fbAdminOff);
 
-    // Current user listener
-    var curEmail = STORE.currentUserEmail || STORE.loggedIn;
-    if(curEmail) {
-      attachUserListener(curEmail);
-      try{
-        var devId=_getDeviceId();
-        var curKey=uKey(curEmail);
-        fbDb.ref('qx_users/'+curKey).get().then(function(s){
-          if(s && s.exists()){
-            var au=s.val()||{};
-            if(au.removed===true || au.removed==='true' || au.status==='removed'){
-              _activateDeviceRemovalLock(curEmail, au);
-            }else if(devId){
-              var devUp={};
-              devUp['lastDeviceId']=devId;
-              devUp['deviceIds/'+devId]=true;
-              fbDb.ref('qx_users/'+curKey).update(devUp).catch(function(){});
+      _attachDeviceLockListener();
+
+      var curEmail = STORE.currentUserEmail || STORE.loggedIn;
+      if(curEmail) {
+        attachUserListener(curEmail);
+        try{
+          var devId=_getDeviceId();
+          var curKey=uKey(curEmail);
+          _fbWithTimeout(fbDb.ref('qx_users/'+curKey).get(), 3500).then(function(s){
+            if(s && s.exists()){
+              var au=s.val()||{};
+              if(au.removed===true || au.removed==='true' || au.status==='removed'){
+                _activateDeviceRemovalLock(curEmail, au);
+              }else if(devId){
+                var devUp={};
+                devUp['lastDeviceId']=devId;
+                devUp['deviceIds/'+devId]=true;
+                fbDb.ref('qx_users/'+curKey).update(devUp).catch(function(){});
+              }
             }
-          }
-        }).catch(function(){});
-      }catch(_eDevSync){}
-      try{ _loadDailyAnalyticsRemote(); }catch(_eDailyAnalyticsConnect){ console.warn('[Analytics] connect sync:',_eDailyAnalyticsConnect); }
-    }
+          }).catch(function(){});
+        }catch(_eDevSync){}
+        try{ _loadDailyAnalyticsRemote(); }catch(_eDailyAnalyticsConnect){ console.warn('[Analytics] connect sync:',_eDailyAnalyticsConnect); }
+      }
+    }).catch(function(){ fbEnabled = false; });
 
   }catch(e){ console.error('[FB] connect error:', e); fbEnabled = false; if(_fbReadyResolve){ try{ _fbReadyResolve(false); }catch(_e){} _fbReadyResolve=null; } }
 }
@@ -12425,7 +12580,7 @@ var fbAccountOff = null;
 var fbTxOff = null;
 
 function attachUserListener(email){
-  if(!fbDb || !email) return;
+  if(!fbDb || _fbRtdbAlive === false || !email) return;
   if(fbUserOff){ try{ fbDb.ref('qx_users_data/'+uKey(email)+'/payload/liveBal').off('value', fbUserOff); }catch(e){} fbUserOff=null; }
   if(window.fbDemoOff){ try{ fbDb.ref('qx_users_data/'+uKey(email)+'/payload/demoBal').off('value', window.fbDemoOff); }catch(e){} window.fbDemoOff=null; }
   if(fbBlockOff){ try{ fbDb.ref('qx_users_data/'+uKey(email)+'/payload/blocked').off('value', fbBlockOff); }catch(e){} fbBlockOff=null; }
@@ -12608,7 +12763,7 @@ function attachUserListener(email){
 var _fbLastSavePayload = '';
 async function _sbSaveUserDataNow(email){
   if(!email) email = STORE.currentUserEmail || STORE.loggedIn;
-  if(!fbDb || !email) return;
+  if(!fbDb || _fbRtdbAlive === false || !email) return;
   var me = STORE.currentUserEmail || STORE.loggedIn || '';
   var isMe = me.toLowerCase() === email.toLowerCase();
   // Before building a payload, reconcile the account-level fields. This closes
@@ -12821,7 +12976,7 @@ function sbSaveUserData(email){
 
 // ── LOAD USER ──
 async function sbLoadUser(email, opts){
-  if(!fbDb || !email) return null;
+  if(!fbDb || _fbRtdbAlive === false || !email) return null;
   opts = opts || {};
   try{
     var snap = await fbDb.ref('qx_users_data/'+uKey(email)).get();
@@ -13340,34 +13495,37 @@ async function fbRegisterUser(email, passHash, regCountry, referralCode){
     _showDeviceLockScreen(_getDeviceLockInfo());
     return {ok:false, removed:true, error:'This device is permanently locked.'};
   }
-  if(!fbDb) return {ok:false, local:true};
+  if(!fbDb || _fbRtdbAlive === false) return {ok:false, local:true};
   try{
+    var alive=await _probeFirebaseRtdb(3500);
+    if(!alive || !fbDb) return {ok:false, local:true};
     email=normalizeLoginEmail(email);
     if(!email || email.indexOf('@')<1) return {ok:false, error:'Enter a valid email address.'};
     var devId=_getDeviceId();
     try{
-      var devLockSnap=await fbDb.ref('qx_removed_devices/'+devId).get();
+      var devLockSnap=await _fbWithTimeout(fbDb.ref('qx_removed_devices/'+devId).get(), 3500);
       if(devLockSnap.exists() && (devLockSnap.val()||{}).locked===true){
         _activateDeviceRemovalLock(email, devLockSnap.val()||{});
         return {ok:false, removed:true, error:'This device is permanently locked.'};
       }
-    }catch(_eDevReg){}
+    }catch(_eDevReg){
+      if(_fbIsTransportError(_eDevReg)){ _fbRtdbAlive=false; fbEnabled=false; return {ok:false, local:true}; }
+    }
     var key=uKey(email);
     var cleanCode=_cleanReferralCode(referralCode||'');
     var referrerEmail='';
     if(cleanCode){
-      var refSnap=await fbDb.ref('qx_referral_codes/'+cleanCode).get();
+      var refSnap=await _fbWithTimeout(fbDb.ref('qx_referral_codes/'+cleanCode).get(), 3500);
       if(!refSnap.exists()) return {ok:false,error:'Referral code not found. Please check the code.'};
       var refData=refSnap.val()||{};
       referrerEmail=normalizeLoginEmail(refData.email||'');
       if(!referrerEmail||referrerEmail===email) return {ok:false,error:'You cannot use your own referral code.'};
     }
-    var deletedSnap = await fbDb.ref('qx_deleted_emails/'+key).get();
+    var deletedSnap = await _fbWithTimeout(fbDb.ref('qx_deleted_emails/'+key).get(), 3500);
     if(deletedSnap.exists()) return {ok:false, error:'Email already registered. Please log in.'};
 
     var userRef=fbDb.ref('qx_users/'+key);
-    var dataRef=fbDb.ref('qx_users_data/'+key);
-    var snap = await userRef.get();
+    var snap = await _fbWithTimeout(userRef.get(), 3500);
     var suppliedHash=String(passHash||'');
 
     if(snap.exists()){
@@ -13386,7 +13544,7 @@ async function fbRegisterUser(email, passHash, regCountry, referralCode){
     var configuredSignupBonus=8;
     if(referrerEmail){
       try{
-        var signupBonusSettingSnap=await fbDb.ref('qx_state/main/payload/referralSignupBonus').get();
+        var signupBonusSettingSnap=await _fbWithTimeout(fbDb.ref('qx_state/main/payload/referralSignupBonus').get(), 3000);
         if(signupBonusSettingSnap.exists()){
           var settingValue=Number(signupBonusSettingSnap.val());
           if(Number.isFinite(settingValue)&&settingValue>=0) configuredSignupBonus=Math.min(100000,Math.round(settingValue*100)/100);
@@ -13417,10 +13575,14 @@ async function fbRegisterUser(email, passHash, regCountry, referralCode){
       updates['qx_user_transactions/'+key+'/'+signupTxId]=signupTx;
       updates['qx_all_transactions/'+signupTxId]=signupTx;
     }
-    await fbDb.ref().update(updates);
+    await _fbWithTimeout(fbDb.ref().update(updates), 4500);
     return {ok:true, local:false, userId:userId, referralCode:ownReferralCode, referredByEmail:referrerEmail, liveBal:signupReferralBonus};
   }catch(e){
     console.warn('[FB] registration error:', e && e.message ? e.message : e);
+    if(_fbIsTransportError(e)){
+      _fbRtdbAlive=false; fbEnabled=false;
+      return {ok:false, local:true};
+    }
     return {ok:false, error:(e && e.message) ? e.message : 'Registration failed. Please try again.'};
   }
 }
@@ -13429,23 +13591,27 @@ async function fbLoginUser(email, passHash){
     _showDeviceLockScreen(_getDeviceLockInfo());
     return {ok:false, removed:true, error:'This device is permanently locked.'};
   }
-  if(!fbDb) return {ok:false, local:true};
+  if(!fbDb || _fbRtdbAlive === false) return {ok:false, local:true};
   try{
+    var alive=await _probeFirebaseRtdb(3500);
+    if(!alive || !fbDb) return {ok:false, local:true};
     email=normalizeLoginEmail(email);
     var devId=_getDeviceId();
     try{
-      var devLockSnap=await fbDb.ref('qx_removed_devices/'+devId).get();
+      var devLockSnap=await _fbWithTimeout(fbDb.ref('qx_removed_devices/'+devId).get(), 3500);
       if(devLockSnap.exists() && (devLockSnap.val()||{}).locked===true){
         _activateDeviceRemovalLock(email, devLockSnap.val()||{});
         return {ok:false, removed:true, error:'This device is permanently locked.'};
       }
-    }catch(_eDevLogin){}
+    }catch(_eDevLogin){
+      if(_fbIsTransportError(_eDevLogin)){ _fbRtdbAlive=false; fbEnabled=false; return {ok:false, local:true}; }
+    }
     var key=uKey(email);
     var suppliedHash=String(passHash||'');
-    var snap = await fbDb.ref('qx_users/'+key).get();
+    var snap = await _fbWithTimeout(fbDb.ref('qx_users/'+key).get(), 3500);
 
     if(!snap.exists()){
-      var deletedSnap = await fbDb.ref('qx_deleted_emails/'+key).get();
+      var deletedSnap = await _fbWithTimeout(fbDb.ref('qx_deleted_emails/'+key).get(), 3500);
       if(deletedSnap.exists()){
         var deleted = deletedSnap.val() || {};
         var archivedUser = deleted.user || {};
@@ -13459,6 +13625,9 @@ async function fbLoginUser(email, passHash){
         if(archivedHash && archivedHash === suppliedHash) return {ok:false, error:'This Accounts is currently in Deleted - before it can be registered again.'};
         return {ok:false, error:'Incorrect password.'};
       }
+      // If user registered locally earlier on this device while offline, allow local verification fallback
+      var localMatch=(getUsers()||[]).find(function(u){ return normalizeLoginEmail(u.email)===email; });
+      if(localMatch) return {ok:false, local:true};
       return {ok:false, error:'Account not registered.'};
     }
 
@@ -13466,7 +13635,7 @@ async function fbLoginUser(email, passHash){
     if(ud.removed===true || ud.removed==='true' || ud.status==='removed'){
       if(devId){
         try{
-          await fbDb.ref('qx_removed_devices/'+devId).set({locked:true,reason:'account_removed',email:email,userKey:key,removedAt:Number(ud.removedAt)||Date.now()});
+          await _fbWithTimeout(fbDb.ref('qx_removed_devices/'+devId).set({locked:true,reason:'account_removed',email:email,userKey:key,removedAt:Number(ud.removedAt)||Date.now()}), 3000);
         }catch(_e){}
       }
       _activateDeviceRemovalLock(email, ud);
@@ -13479,12 +13648,16 @@ async function fbLoginUser(email, passHash){
         var devUp={};
         devUp['lastDeviceId']=devId;
         devUp['deviceIds/'+devId]=true;
-        await fbDb.ref('qx_users/'+key).update(devUp);
+        _fbWithTimeout(fbDb.ref('qx_users/'+key).update(devUp), 2500).catch(function(){});
       }catch(_e){}
     }
     return {ok:true, local:false, blocked:(ud.blocked===true || ud.blocked==='true' || ud.banned===true || ud.banned==='true' || ud.status==='banned' || ud.status==='blocked')};
   }catch(e){
     console.warn('[FB] login verification error:', e && e.message ? e.message : e);
+    if(_fbIsTransportError(e)){
+      _fbRtdbAlive=false; fbEnabled=false;
+      return {ok:false, local:true};
+    }
     return {ok:false, error:(e && e.message) ? e.message : 'Login verification failed. Please try again.'};
   }
 }
@@ -14247,19 +14420,20 @@ document.addEventListener('keydown',function(e){if(e.key==='Escape'){try{closeDe
 (function(){
   var overlay=document.getElementById('qx-refresh-skeleton');
   if(!overlay)return;
-  var started=Date.now();
+  var isLoggedIn=false;
+  try{ isLoggedIn=!!(typeof STORE!=='undefined' && STORE && (STORE.loggedIn || STORE.currentUserEmail)); }catch(_e){}
   var hide=function(){
-    var remaining=Math.max(0,3500-(Date.now()-started));
+    var delay=isLoggedIn?600:0;
     window.setTimeout(function(){
       overlay.classList.add('qx-skeleton-hide');
       window.setTimeout(function(){if(overlay&&overlay.parentNode)overlay.parentNode.removeChild(overlay);},260);
-    },remaining);
+    },delay);
   };
-  if(document.readyState==='complete')hide();
+  if(document.readyState==='complete' || !isLoggedIn)hide();
   else window.addEventListener('load',hide,{once:true});
   window.setTimeout(function(){
     if(overlay&&overlay.parentNode){overlay.classList.add('qx-skeleton-hide');window.setTimeout(function(){if(overlay&&overlay.parentNode)overlay.parentNode.removeChild(overlay);},260);}
-  },6500);
+  },2500);
 })();
 
 

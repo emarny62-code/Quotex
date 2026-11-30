@@ -2868,10 +2868,12 @@ html, body { background:#1c1f2e !important; }
   
 
 
-   .auth-err{color:#ff6251;font-size:13px;min-height:0;line-height:1.35;margin-top:-16px;margin-bottom:-4px;text-align:left}
+   .auth-err{color:#ff6251;font-size:13px;min-height:0;line-height:1.35;margin-top:-10px;margin-bottom:-4px;text-align:left}
+   .auth-err:empty{display:none;margin:0}
 .reg-email-group{position:relative;width:100%;}
 .reg-email-group .video-field{width:100%;}
 .reg-email-err{position:absolute;left:0;top:100%;width:100%;margin-top:6px;margin-bottom:0;min-height:0;text-align:left;z-index:2;}
+.reg-email-err:empty{display:none}
 .reg-email-group.has-email-error{transform:translateY(-6px); }
 #auth-page{background:#1c1f2e!important;color:#f3f4f9!important}
 #auth-page .video-form{width:100%}
@@ -3515,7 +3517,7 @@ body.auth-login-visible > .footer{
 #demo-account-logo{background:transparent!important;background-color:transparent!important;box-shadow:none!important;overflow:visible!important}#demo-account-logo svg{display:block!important;background:transparent!important;background-color:transparent!important}
 
 
-#qx-refresh-skeleton{position:fixed;inset:0;z-index:2147483647;background:#181a20;display:flex;flex-direction:column;padding:12px;gap:14px;opacity:1;visibility:visible;transition:opacity .22s ease,visibility .22s ease;pointer-events:all}
+#qx-refresh-skeleton{position:fixed;inset:0;z-index:2147483647;background:#181a20;display:flex;flex-direction:column;padding:12px;gap:14px;opacity:1;visibility:visible;transition:opacity .22s ease,visibility .22s ease;pointer-events:none}
 #qx-refresh-skeleton.qx-skeleton-hide{opacity:0;visibility:hidden;pointer-events:none}
 #qx-refresh-skeleton .qxs-shimmer{position:relative;overflow:hidden;background:#252a31;border-radius:7px}
 #qx-refresh-skeleton .qxs-shimmer:after{content:"";position:absolute;inset:0;transform:translateX(-100%);background:linear-gradient(90deg,transparent,rgba(255,255,255,.075),transparent);animation:qxSkeletonShimmer 1.15s ease-in-out infinite}
