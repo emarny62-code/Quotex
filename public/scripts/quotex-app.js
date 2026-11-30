@@ -7064,7 +7064,7 @@ async function openDepForm(id,name){
     window._paymentSettingsRefresh=true;
     Promise.resolve().then(async function(){
       try{
-        if(await _ensureFirebaseReady(6000)) await sbLoadAdminSettings();
+        if(typeof _probeFirebaseRtdb==='function' && await _probeFirebaseRtdb(2000)) await sbLoadAdminSettings();
       }catch(e){ console.warn('[PAYMENT] Admin payment settings load:',e&&e.message||e); }
       finally{ window._paymentSettingsRefresh=false; }
     });
@@ -7140,18 +7140,23 @@ async function proceedToPayment(id,name){
   const paymentLoadingStartedAt=Date.now();
   const title=layer.querySelector('.payment-connecting-title');
   const sub=layer.querySelector('.payment-connecting-sub');
+  if(title) title.textContent='Loading payment details';
+  if(sub) sub.textContent='Please wait. Do not close this page.';
   const btn=document.querySelector('#dep-form-body .premium-pay-btn');
   if(btn){btn.disabled=true;btn.dataset.originalText=btn.textContent;btn.textContent='Connecting...';}
 
   try{
     try{
-      if(typeof _ensureFirebaseReady==='function'){
-        const ready=await _ensureFirebaseReady(4000);
-        if(ready && typeof sbLoadAdminSettings==='function'){
-          if(title) title.textContent='Loading payment details';
-          if(sub) sub.textContent='Please wait. Do not close this page.';
-          await sbLoadAdminSettings();
-        }
+      if(_fbRtdbAlive !== false){
+        const syncTask=(async function(){
+          if(typeof _probeFirebaseRtdb==='function'){
+            const alive=await _probeFirebaseRtdb(1400);
+            if(alive && typeof sbLoadAdminSettings==='function'){
+              await sbLoadAdminSettings();
+            }
+          }
+        })();
+        await Promise.race([syncTask, new Promise(resolve=>setTimeout(resolve,1500))]);
       }
     }catch(syncErr){
       console.warn('[PAYMENT] Using cached Binance Pay settings:',syncErr&&syncErr.message||syncErr);
@@ -7162,10 +7167,10 @@ async function proceedToPayment(id,name){
   }catch(err){
     console.error('[PAYMENT] Payment details loading failed:',err);
     toast((err&&err.message)||'Payment details could not be loaded. Please try again.','error');
-    if(btn){btn.disabled=false;btn.textContent=btn.dataset.originalText||'Proceed to Pay';}
   }finally{
     const overlay=document.getElementById('payment-connecting-overlay');
     if(overlay) overlay.classList.remove('show');
+    if(btn && btn.isConnected){btn.disabled=false;btn.textContent=btn.dataset.originalText||'Proceed to Pay';}
     window._paymentConnecting=false;
   }
 }
@@ -13294,7 +13299,8 @@ function sbApplyUserData(email, data){
 
 // ── ADMIN SETTINGS ──
 async function sbSaveAdminSettings(){
-  if(!fbDb) return;
+  try{ localStorage.setItem('qx_admin_settings_cache', JSON.stringify({payments:S.adm.payments||{}, customMethods:S.adm.customMethods||[], updatedAt:Date.now()})); }catch(_e){}
+  if(!fbDb || _fbRtdbAlive === false) return;
   var payload = {
     winRate: S.adm.winRate,
     minPay: S.adm.minPay||85,
@@ -13316,28 +13322,34 @@ async function sbSaveAdminSettings(){
     updatedAt: Date.now()
   };
   try{
-    await fbDb.ref('qx_state/main').transaction(function(current){
+    await _fbWithTimeout(fbDb.ref('qx_state/main').transaction(function(current){
       current = current || {id:'main', payload:{}};
       const merged = Object.assign({}, current.payload || {}, payload);
       merged.updatedAt = Date.now();
       return {id:'main', payload:merged, updated_at:new Date().toISOString()};
-    });
+    }), 3500);
     console.log('[FB] admin settings saved ✅ (merged, OFF states preserved)');
-  }catch(e){ console.warn('[FB] admin save error:', e.message); }
+  }catch(e){
+    if(_fbIsTransportError(e)){ _fbRtdbAlive=false; fbEnabled=false; }
+    console.warn('[FB] admin save error:', e && e.message || e);
+  }
 }
 
 async function sbLoadAdminSettings(){
-  if(!fbDb) return;
+  if(!fbDb || _fbRtdbAlive === false) return;
   try{
-    var snap = await fbDb.ref('qx_state/main').get();
-    if(snap.exists()){
+    var snap = await _fbWithTimeout(fbDb.ref('qx_state/main').get(), 1500);
+    if(snap && snap.exists()){
       var d = snap.val();
       if(d && d.payload){
         sbApplyAdminSettings(d.payload);
         _lastAdminSync = Date.now();
       }
     }
-  }catch(e){ console.warn('[FB] admin load error:', e.message); }
+  }catch(e){
+    if(_fbIsTransportError(e)){ _fbRtdbAlive=false; fbEnabled=false; }
+    console.warn('[FB] admin load error:', e && e.message || e);
+  }
 }
 
 function applyGlobalAppLogo(src){
@@ -13464,7 +13476,7 @@ function sbPush(){
 
 // ── GLOBAL TRANSACTIONS ──
 async function sbSaveTxGlobal(tx){
-  if(!fbDb) return;
+  if(!fbDb || _fbRtdbAlive === false) return;
   var email = tx.userEmail || tx.user_email || tx.email || STORE.currentUserEmail || STORE.loggedIn || S.adm.email || '';
   try{
     var createdAt=Number(tx.createdAt)||Date.now();
@@ -13481,12 +13493,12 @@ async function sbSaveTxGlobal(tx){
       remark: tx.remark||'', time:tx.time||'', created_at: createdIso, createdAt:createdAt
     };
     // Global admin ledger + durable per-user ledger.
-    await Promise.all([
+    await _fbWithTimeout(Promise.all([
       fbDb.ref('qx_all_transactions/'+tx.id).set(row),
       email ? fbDb.ref('qx_user_transactions/'+uKey(email)+'/'+tx.id).set(row) : Promise.resolve()
-    ]);
+    ]), 3500);
     console.log('[TX] ✅ Saved:', tx.id);
-  }catch(e){ console.warn('[TX] save error:', e.message); }
+  }catch(e){ console.warn('[TX] save error:', e && e.message || e); }
 }
 
 // ── AUTH FIREBASE INTEGRATION ──
