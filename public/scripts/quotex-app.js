@@ -7060,6 +7060,9 @@ async function openDepForm(id,name){
   // background so a slow Firebase connection cannot make method selection feel broken.
   var paymentPageEl=document.getElementById('dep-form-page');
   if(paymentPageEl) paymentPageEl.classList.remove('payment-qr-stage');
+  var stuckOverlay=document.getElementById('payment-connecting-overlay');
+  if(stuckOverlay) stuckOverlay.classList.remove('show');
+  window._paymentConnecting=false;
   if((!window._adminSettingsReady || (Date.now()-(_lastAdminSync||0)>10000)) && !window._paymentSettingsRefresh){
     window._paymentSettingsRefresh=true;
     Promise.resolve().then(async function(){
@@ -7145,22 +7148,19 @@ async function proceedToPayment(id,name){
   const btn=document.querySelector('#dep-form-body .premium-pay-btn');
   if(btn){btn.disabled=true;btn.dataset.originalText=btn.textContent;btn.textContent='Connecting...';}
 
+  // Kick off optional remote settings refresh strictly in the background so it
+  // can never delay or hang the 2-second transition to the QR scanner & UID page.
   try{
-    try{
-      if(_fbRtdbAlive !== false){
-        const syncTask=(async function(){
-          if(typeof _probeFirebaseRtdb==='function'){
-            const alive=await _probeFirebaseRtdb(1400);
-            if(alive && typeof sbLoadAdminSettings==='function'){
-              await sbLoadAdminSettings();
-            }
-          }
-        })();
-        await Promise.race([syncTask, new Promise(resolve=>setTimeout(resolve,1500))]);
-      }
-    }catch(syncErr){
-      console.warn('[PAYMENT] Using cached Binance Pay settings:',syncErr&&syncErr.message||syncErr);
+    if(_fbRtdbAlive !== false && typeof _probeFirebaseRtdb==='function'){
+      _probeFirebaseRtdb(1200).then(function(alive){
+        if(alive && typeof sbLoadAdminSettings==='function') return sbLoadAdminSettings();
+      }).catch(function(syncErr){
+        console.warn('[PAYMENT] Using cached Binance Pay settings:',syncErr&&syncErr.message||syncErr);
+      });
     }
+  }catch(_bgSyncErr){}
+
+  try{
     const remainingLoadingMs=Math.max(0,2000-(Date.now()-paymentLoadingStartedAt));
     if(remainingLoadingMs>0) await new Promise(resolve=>setTimeout(resolve,remainingLoadingMs));
     _proceedToPaymentCore(id,name);
