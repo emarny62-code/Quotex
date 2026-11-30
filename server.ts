@@ -1,0 +1,1336 @@
+import 'dotenv/config';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import express, { type NextFunction, type Request, type Response } from 'express';
+
+interface StoredUser {
+  id: string;
+  email: string;
+  serverPassHash?: string;
+  legacyPassHash?: string;
+  userId: string;
+  country: string;
+  countryCode: string;
+  status: 'active' | 'banned' | 'removed';
+  active: boolean;
+  banned: boolean;
+  blocked: boolean;
+  removed: boolean;
+  bannedAt?: number;
+  removedAt?: number;
+  removedBy?: string;
+  deviceId?: string;
+  lastDeviceId?: string;
+  deviceIds?: Record<string, boolean>;
+  verified?: boolean;
+  selfieVerified?: boolean;
+  nickname?: string;
+  profileAvatar?: string;
+  profileFname?: string;
+  profileLname?: string;
+  profileCountry?: string;
+  profileDob?: string;
+  profileAddress?: string;
+  profileUpdatedAt?: number;
+  referralCode?: string;
+  referredByEmail?: string;
+  referredByCode?: string;
+  referralSignupBonusGranted?: boolean;
+  created_at: string;
+  createdAt: number;
+}
+
+interface StoredBalance {
+  liveBal: number;
+  demoBal: number;
+  liveBalUpdatedAt: number;
+  demoBalUpdatedAt: number;
+  balanceUpdatedAt: number;
+  source: string;
+  updatedAt: number;
+  ops?: Record<string, Record<string, unknown>>;
+  tradeOps?: Record<string, Record<string, unknown>>;
+}
+
+interface StoredTransaction {
+  id: string;
+  historyId?: string;
+  user_email: string;
+  userEmail?: string;
+  user_id?: string;
+  userId?: string;
+  type: string;
+  method: string;
+  methodId?: string;
+  amount: number;
+  txid?: string;
+  account?: string;
+  accountLabel?: string;
+  firstName?: string;
+  lastName?: string;
+  currency?: string;
+  status: string;
+  bonus_amount?: number;
+  bonusAmount?: number;
+  credited_total?: number;
+  creditedTotal?: number;
+  bonus_code?: string;
+  bonus_name?: string;
+  bonus_mode?: string;
+  bonus_value?: number;
+  proofImage?: string;
+  remark?: string;
+  time?: string;
+  created_at?: string;
+  createdAt: number;
+  reviewedAt?: number;
+  reviewedBy?: string;
+  reason?: string;
+  referred_user_email?: string;
+}
+
+interface QuotexDb {
+  users: Record<string, StoredUser>;
+  usersData: Record<string, { email: string; updated_at: string; payload: Record<string, unknown> }>;
+  balances: Record<string, StoredBalance>;
+  transactions: Record<string, StoredTransaction>;
+  userTransactions: Record<string, Record<string, StoredTransaction>>;
+  adminSettings: Record<string, unknown>;
+  removedDevices: Record<string, Record<string, unknown>>;
+  deletedEmails: Record<string, Record<string, unknown>>;
+  referralCodes: Record<string, { email: string; userKey: string; createdAt: number }>;
+  referralClaims: Record<string, Record<string, unknown>>;
+  updatedAt: number;
+}
+
+interface SessionClaims {
+  role: 'user' | 'admin';
+  email?: string;
+  key?: string;
+  exp: number;
+}
+
+interface AuthedRequest extends Request {
+  session?: SessionClaims;
+}
+
+const PORT = Number(process.env.PORT || 3000);
+const DATA_DIR = path.resolve(process.cwd(), '.data');
+const DB_FILE = path.resolve(DATA_DIR, 'quotex-db.json');
+const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+
+const DEFAULT_ADMIN_USER_DIGESTS = [
+  sha256Hex('limonabc123'),
+  sha256Hex('admin'),
+  sha256Hex('limonabc123@gmail.com'),
+];
+const DEFAULT_ADMIN_PASS_DIGESTS = [
+  sha256Hex('12345678'),
+  sha256Hex('hasan007*'),
+];
+
+const SAFE_KEY_RE = /^u_[a-z0-9_]{1,64}$/i;
+const SAFE_TX_ID_RE = /^[a-zA-Z0-9_:\-]{2,120}$/;
+
+function sha256Hex(value: string): string {
+  return crypto.createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+function safeEqualHex(aHex: string, bHex: string): boolean {
+  if (!aHex || !bHex || aHex.length !== bHex.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(aHex, 'hex'), Buffer.from(bHex, 'hex'));
+}
+
+function normalizeEmail(raw: unknown): string {
+  let v = String(raw || '')
+    .normalize('NFKC')
+    .replace(/[\u0000-\u001F\u007F\u00A0\u200B-\u200D\u2060\uFEFF]/g, '')
+    .replace(/\s+/g, '')
+    .trim()
+    .toLowerCase();
+  const at = v.lastIndexOf('@');
+  if (at > 0) {
+    let local = v.slice(0, at);
+    let domain = v.slice(at + 1);
+    if (domain === 'gmail.com' || domain === 'googlemail.com') {
+      local = local.split('+')[0].replace(/\./g, '');
+      domain = 'gmail.com';
+      v = `${local}@${domain}`;
+    }
+  }
+  return v;
+}
+
+function makeUserKey(email: string): string {
+  return `u_${normalizeEmail(email).replace(/[^a-z0-9]/gi, '_').slice(0, 50)}`;
+}
+
+function isValidEmail(email: string): boolean {
+  return (
+    /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i.test(
+      email,
+    ) && !email.includes('..')
+  );
+}
+
+function cleanReferralCode(v: unknown): string {
+  return String(v || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9-]/g, '')
+    .slice(0, 24);
+}
+
+function randomReferralCode(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let out = 'QX-';
+  for (let i = 0; i < 8; i++) {
+    out += chars.charAt(crypto.randomInt(0, chars.length));
+  }
+  return out;
+}
+
+function generateUserId(): string {
+  let digits = '';
+  for (let i = 0; i < 8; i++) digits += String(crypto.randomInt(0, 10));
+  return `QX${digits}`;
+}
+
+function makeHistoryId(): string {
+  return String(100000000 + crypto.randomInt(0, 900000000));
+}
+
+function hashSecret(secret: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(secret, salt, 64).toString('hex');
+  return `scrypt:${salt}:${derived}`;
+}
+
+function verifySecret(secret: string, stored: string): boolean {
+  if (!secret || !stored || !stored.startsWith('scrypt:')) return false;
+  const parts = stored.split(':');
+  if (parts.length !== 3) return false;
+  const [, salt, hashHex] = parts;
+  if (!salt || !hashHex) return false;
+  const derived = crypto.scryptSync(secret, salt, 64).toString('hex');
+  return safeEqualHex(derived, hashHex);
+}
+
+function isBlockedKey(key: string): boolean {
+  return key === '__proto__' || key === 'constructor' || key === 'prototype';
+}
+
+function createEmptyDb(): QuotexDb {
+  return {
+    users: Object.create(null),
+    usersData: Object.create(null),
+    balances: Object.create(null),
+    transactions: Object.create(null),
+    userTransactions: Object.create(null),
+    adminSettings: {
+      winRate: 50,
+      minPay: 85,
+      maxPay: 93,
+      bonusOn: true,
+      bonusMode: 'percent',
+      bonusValue: 0,
+      depositBonusPct: 95,
+      depositBonusOn: true,
+      payments: {
+        paymentOrder: ['binance', 'usdt_trc', 'usdt_bep', 'bkash', 'nagad', 'rocket'],
+      },
+      updatedAt: Date.now(),
+    },
+    removedDevices: Object.create(null),
+    deletedEmails: Object.create(null),
+    referralCodes: Object.create(null),
+    referralClaims: Object.create(null),
+    updatedAt: Date.now(),
+  };
+}
+
+function loadDb(): QuotexDb {
+  try {
+    if (!fs.existsSync(DB_FILE)) return createEmptyDb();
+    const raw = fs.readFileSync(DB_FILE, 'utf8');
+    if (!raw.trim()) return createEmptyDb();
+    const parsed = JSON.parse(raw) as Partial<QuotexDb>;
+    const base = createEmptyDb();
+    if (parsed.users && typeof parsed.users === 'object') Object.assign(base.users, parsed.users);
+    if (parsed.usersData && typeof parsed.usersData === 'object') Object.assign(base.usersData, parsed.usersData);
+    if (parsed.balances && typeof parsed.balances === 'object') Object.assign(base.balances, parsed.balances);
+    if (parsed.transactions && typeof parsed.transactions === 'object') Object.assign(base.transactions, parsed.transactions);
+    if (parsed.userTransactions && typeof parsed.userTransactions === 'object') {
+      Object.assign(base.userTransactions, parsed.userTransactions);
+    }
+    if (parsed.adminSettings && typeof parsed.adminSettings === 'object') {
+      base.adminSettings = { ...base.adminSettings, ...parsed.adminSettings };
+    }
+    if (parsed.removedDevices && typeof parsed.removedDevices === 'object') {
+      Object.assign(base.removedDevices, parsed.removedDevices);
+    }
+    if (parsed.deletedEmails && typeof parsed.deletedEmails === 'object') {
+      Object.assign(base.deletedEmails, parsed.deletedEmails);
+    }
+    if (parsed.referralCodes && typeof parsed.referralCodes === 'object') {
+      Object.assign(base.referralCodes, parsed.referralCodes);
+    }
+    if (parsed.referralClaims && typeof parsed.referralClaims === 'object') {
+      Object.assign(base.referralClaims, parsed.referralClaims);
+    }
+    base.updatedAt = Number(parsed.updatedAt) || Date.now();
+    return base;
+  } catch (err) {
+    console.warn('[DB] Failed to load JSON store, starting fresh:', err);
+    return createEmptyDb();
+  }
+}
+
+let db: QuotexDb = loadDb();
+
+function saveDb(): void {
+  db.updatedAt = Date.now();
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  const tmp = path.resolve(DATA_DIR, `quotex-db.${process.pid}.${Date.now()}.tmp`);
+  fs.writeFileSync(tmp, JSON.stringify(db, null, 2), 'utf8');
+  fs.renameSync(tmp, DB_FILE);
+}
+
+function sanitizeUserForClient(u: StoredUser): Omit<StoredUser, 'serverPassHash' | 'legacyPassHash'> {
+  const copy = { ...u };
+  delete copy.serverPassHash;
+  delete copy.legacyPassHash;
+  return copy;
+}
+
+function signSession(claims: Omit<SessionClaims, 'exp'>, ttlMs = 7 * 24 * 60 * 60 * 1000): string {
+  const full: SessionClaims = { ...claims, exp: Date.now() + ttlMs };
+  const body = Buffer.from(JSON.stringify(full), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(body).digest('base64url');
+  return `${body}.${sig}`;
+}
+
+function verifySessionToken(token: string): SessionClaims | null {
+  if (!token || !token.includes('.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [body, sig] = parts;
+  if (!body || !sig) return null;
+  const expected = crypto.createHmac('sha256', SESSION_SECRET).update(body).digest('base64url');
+  if (sig.length !== expected.length) return null;
+  if (!crypto.timingSafeEqual(Buffer.from(sig, 'utf8'), Buffer.from(expected, 'utf8'))) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as SessionClaims;
+    if (!parsed || typeof parsed.exp !== 'number' || parsed.exp < Date.now()) return null;
+    if (parsed.role !== 'admin' && parsed.role !== 'user') return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function parseCookies(req: Request): Record<string, string> {
+  const raw = String(req.headers.cookie || '');
+  const out: Record<string, string> = Object.create(null);
+  if (!raw) return out;
+  for (const part of raw.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const k = part.slice(0, eq).trim();
+    const v = part.slice(eq + 1).trim();
+    if (!isBlockedKey(k)) {
+      try {
+        out[k] = decodeURIComponent(v);
+      } catch {
+        out[k] = v;
+      }
+    }
+  }
+  return out;
+}
+
+function setSessionCookie(res: Response, req: Request, cookieName: string, token: string): void {
+  const proto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+  const isHttps = req.secure || proto.includes('https');
+  const attrs = isHttps
+    ? `${cookieName}=${encodeURIComponent(token)}; Path=/; Max-Age=604800; HttpOnly; Secure; SameSite=None; Partitioned`
+    : `${cookieName}=${encodeURIComponent(token)}; Path=/; Max-Age=604800; HttpOnly; SameSite=Lax`;
+  res.append('Set-Cookie', attrs);
+}
+
+function hasValidCsrfOrigin(req: Request): boolean {
+  if (req.headers.authorization?.startsWith('Bearer ')) return true;
+  if (req.headers['x-requested-with'] === 'XMLHttpRequest') return true;
+  const origin = String(req.headers.origin || '');
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '');
+  if (!origin || !host) return true;
+  try {
+    return new URL(origin).host === host;
+  } catch {
+    return false;
+  }
+}
+
+function extractSession(req: AuthedRequest, preferAdmin = false): SessionClaims | null {
+  const auth = String(req.headers.authorization || '');
+  if (auth.startsWith('Bearer ')) {
+    const token = auth.slice(7).trim();
+    const claims = verifySessionToken(token);
+    if (claims) return claims;
+  }
+  const cookies = parseCookies(req);
+  if (preferAdmin && cookies.qx_adm_sess) {
+    const admClaims = verifySessionToken(cookies.qx_adm_sess);
+    if (admClaims && admClaims.role === 'admin') return admClaims;
+  }
+  if (cookies.qx_sess) {
+    const userClaims = verifySessionToken(cookies.qx_sess);
+    if (userClaims) return userClaims;
+  }
+  if (cookies.qx_adm_sess) {
+    const admClaims = verifySessionToken(cookies.qx_adm_sess);
+    if (admClaims) return admClaims;
+  }
+  return null;
+}
+
+function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction): void {
+  if (req.method !== 'GET' && !hasValidCsrfOrigin(req)) {
+    res.status(403).json({ ok: false, error: 'Invalid request origin' });
+    return;
+  }
+  const claims = extractSession(req, true);
+  if (!claims || claims.role !== 'admin') {
+    res.status(401).json({ ok: false, error: 'Admin authentication required' });
+    return;
+  }
+  req.session = claims;
+  next();
+}
+
+function requireUserOrAdmin(req: AuthedRequest, res: Response, next: NextFunction): void {
+  if (req.method !== 'GET' && !hasValidCsrfOrigin(req)) {
+    res.status(403).json({ ok: false, error: 'Invalid request origin' });
+    return;
+  }
+  const claims = extractSession(req, false);
+  if (!claims) {
+    res.status(401).json({ ok: false, error: 'Authentication required' });
+    return;
+  }
+  req.session = claims;
+  next();
+}
+
+function verifyAdminCredentials(usernameRaw: string, passwordRaw: string): boolean {
+  const uLower = String(usernameRaw || '').trim().toLowerCase();
+  const pass = String(passwordRaw || '');
+  if (!pass) return false;
+
+  const envUser = String(process.env.ADMIN_USER || '').trim().toLowerCase();
+  const envPass = String(process.env.ADMIN_PASS || '');
+
+  const userDigest = sha256Hex(uLower);
+  const passDigest = sha256Hex(pass);
+
+  const userOk = envUser
+    ? safeEqualHex(userDigest, sha256Hex(envUser))
+    : uLower === '' || DEFAULT_ADMIN_USER_DIGESTS.some((d) => safeEqualHex(userDigest, d));
+
+  const passOk = envPass
+    ? safeEqualHex(passDigest, sha256Hex(envPass))
+    : DEFAULT_ADMIN_PASS_DIGESTS.some((d) => safeEqualHex(passDigest, d));
+
+  return userOk && passOk;
+}
+
+function creditReferralRewardForFirstDeposit(childEmail: string): void {
+  const childKey = makeUserKey(childEmail);
+  const childUser = db.users[childKey];
+  if (!childUser || !childUser.referredByEmail) return;
+  const referrerEmail = normalizeEmail(childUser.referredByEmail);
+  if (!referrerEmail || referrerEmail === normalizeEmail(childEmail)) return;
+  const existingClaim = db.referralClaims[childKey];
+  if (existingClaim && existingClaim.status === 'credited') return;
+
+  const rewardAmount = Math.max(
+    0,
+    Math.min(100000, Number(db.adminSettings.referralDepositBonus ?? 5) || 0),
+  );
+  if (rewardAmount <= 0) return;
+
+  const refKey = makeUserKey(referrerEmail);
+  const refBal = db.balances[refKey] || {
+    liveBal: 0,
+    demoBal: 10000,
+    liveBalUpdatedAt: Date.now(),
+    demoBalUpdatedAt: Date.now(),
+    balanceUpdatedAt: Date.now(),
+    source: 'referral',
+    updatedAt: Date.now(),
+  };
+  const now = Date.now();
+  refBal.liveBal = Math.round((Number(refBal.liveBal || 0) + rewardAmount) * 100) / 100;
+  refBal.liveBalUpdatedAt = now;
+  refBal.balanceUpdatedAt = now;
+  refBal.updatedAt = now;
+  refBal.source = 'referral';
+  db.balances[refKey] = refBal;
+
+  if (db.usersData[refKey]?.payload) {
+    db.usersData[refKey].payload.liveBal = refBal.liveBal;
+    db.usersData[refKey].payload.liveBalUpdatedAt = now;
+    db.usersData[refKey].payload.balanceUpdatedAt = now;
+  }
+
+  db.referralClaims[childKey] = {
+    referrerEmail,
+    amount: rewardAmount,
+    status: 'credited',
+    creditedAt: now,
+  };
+
+  const rewardTxId = `REFDEPOSIT_${childKey}`;
+  const rewardTx: StoredTransaction = {
+    id: rewardTxId,
+    historyId: makeHistoryId(),
+    user_email: referrerEmail,
+    userEmail: referrerEmail,
+    user_id: db.users[refKey]?.userId || '',
+    userId: db.users[refKey]?.userId || '',
+    type: 'bonus',
+    method: 'Referral Bonus',
+    amount: rewardAmount,
+    status: 'approved',
+    remark: `$${rewardAmount.toFixed(2)} referral bonus after first successful deposit`,
+    reason: 'referral_first_deposit',
+    referred_user_email: normalizeEmail(childEmail),
+    account: 'live',
+    accountLabel: 'Live Account',
+    time: new Date().toLocaleString(),
+    created_at: new Date().toISOString(),
+    createdAt: now,
+  };
+  db.transactions[rewardTxId] = rewardTx;
+  if (!db.userTransactions[refKey]) db.userTransactions[refKey] = Object.create(null);
+  db.userTransactions[refKey][rewardTxId] = rewardTx;
+}
+
+async function startServer(): Promise<void> {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(express.json({ limit: '20mb' }));
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    res.json({ ok: true, ts: Date.now() });
+  });
+
+  // ── ADMIN AUTH & SNAPSHOT ──
+  app.post('/api/admin/login', (req: Request, res: Response) => {
+    const username = String(req.body?.username || '');
+    const password = String(req.body?.password || '');
+    if (!verifyAdminCredentials(username, password)) {
+      res.status(401).json({ ok: false, error: 'Incorrect username or password!' });
+      return;
+    }
+    const token = signSession({ role: 'admin', email: 'admin@quotex.local' });
+    setSessionCookie(res, req, 'qx_adm_sess', token);
+    res.json({ ok: true, token });
+  });
+
+  app.get('/api/admin/settings', (_req: Request, res: Response) => {
+    res.json({ ok: true, settings: db.adminSettings });
+  });
+
+  app.post('/api/admin/settings', requireAdmin, (req: AuthedRequest, res: Response) => {
+    const incoming = req.body && typeof req.body === 'object' ? req.body : {};
+    const sanitized: Record<string, unknown> = Object.create(null);
+    for (const [k, v] of Object.entries(incoming)) {
+      if (!isBlockedKey(k)) sanitized[k] = v;
+    }
+    db.adminSettings = {
+      ...db.adminSettings,
+      ...sanitized,
+      updatedAt: Date.now(),
+    };
+    saveDb();
+    res.json({ ok: true, settings: db.adminSettings });
+  });
+
+  app.get('/api/admin/snapshot', requireAdmin, (_req: AuthedRequest, res: Response) => {
+    const usersOut: Record<string, ReturnType<typeof sanitizeUserForClient>> = Object.create(null);
+    for (const [k, u] of Object.entries(db.users)) {
+      if (!isBlockedKey(k) && u) usersOut[k] = sanitizeUserForClient(u);
+    }
+    const txList = Object.values(db.transactions).sort(
+      (a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0),
+    );
+    res.json({
+      ok: true,
+      users: usersOut,
+      usersData: db.usersData,
+      balances: db.balances,
+      transactions: txList,
+      adminSettings: db.adminSettings,
+      removedDevices: db.removedDevices,
+      deletedEmails: db.deletedEmails,
+      updatedAt: db.updatedAt,
+    });
+  });
+
+  // ── USER REGISTRATION & LOGIN ──
+  app.post('/api/auth/register', (req: Request, res: Response) => {
+    const email = normalizeEmail(req.body?.email);
+    const password = String(req.body?.password || '');
+    const legacyHash = String(req.body?.passHash || '');
+    const secretToHash = password || legacyHash;
+    const country = String(req.body?.country || 'BD').toUpperCase().slice(0, 8);
+    const referralCode = cleanReferralCode(req.body?.referralCode);
+    const deviceId = String(req.body?.deviceId || '').slice(0, 80);
+
+    if (!email || !isValidEmail(email)) {
+      res.status(400).json({ ok: false, error: 'Invalid email address.' });
+      return;
+    }
+    if (!password || password.length < 6) {
+      if (!legacyHash) {
+        res.status(400).json({ ok: false, error: 'Password must be at least 6 characters.' });
+        return;
+      }
+    }
+
+    if (deviceId && db.removedDevices[deviceId]?.locked === true) {
+      res.status(403).json({ ok: false, removed: true, error: 'This device is permanently locked.' });
+      return;
+    }
+
+    const key = makeUserKey(email);
+    if (!SAFE_KEY_RE.test(key) || isBlockedKey(key)) {
+      res.status(400).json({ ok: false, error: 'Invalid account identifier.' });
+      return;
+    }
+    if (db.deletedEmails[key]) {
+      res.status(409).json({ ok: false, error: 'Email already registered. Please log in.' });
+      return;
+    }
+    const existing = db.users[key];
+    if (existing) {
+      if (existing.removed || existing.status === 'removed') {
+        res.status(403).json({
+          ok: false,
+          removed: true,
+          error: 'This account was removed by Admin. Access permanently blocked.',
+        });
+        return;
+      }
+      res.status(409).json({ ok: false, error: 'Email already registered. Please log in.' });
+      return;
+    }
+
+    let referrerEmail = '';
+    if (referralCode) {
+      const refEntry = db.referralCodes[referralCode];
+      let foundRefEmail = refEntry?.email || '';
+      if (!foundRefEmail) {
+        const match = Object.values(db.users).find((u) => cleanReferralCode(u.referralCode) === referralCode);
+        if (match) foundRefEmail = match.email;
+      }
+      if (!foundRefEmail) {
+        res.status(400).json({ ok: false, error: 'Referral code not found. Please check the code.' });
+        return;
+      }
+      referrerEmail = normalizeEmail(foundRefEmail);
+      if (!referrerEmail || referrerEmail === email) {
+        res.status(400).json({ ok: false, error: 'You cannot use your own referral code.' });
+        return;
+      }
+    }
+
+    let ownRef = randomReferralCode();
+    while (db.referralCodes[ownRef]) ownRef = randomReferralCode();
+
+    const configuredSignupBonus = Math.max(
+      0,
+      Math.min(100000, Number(db.adminSettings.referralSignupBonus ?? 8) || 0),
+    );
+    const localSeed = req.body?.localSeed && typeof req.body.localSeed === 'object' ? req.body.localSeed : null;
+    const signupBonus = referrerEmail ? configuredSignupBonus : 0;
+    const startLiveBal =
+      localSeed && Number.isFinite(Number(localSeed.liveBal))
+        ? Math.max(0, Number(localSeed.liveBal))
+        : signupBonus;
+    const startDemoBal =
+      localSeed && Number.isFinite(Number(localSeed.demoBal))
+        ? Math.max(0, Number(localSeed.demoBal))
+        : 10000;
+    const userId =
+      localSeed && typeof localSeed.userId === 'string' && localSeed.userId.startsWith('QX')
+        ? localSeed.userId.slice(0, 16)
+        : generateUserId();
+
+    const countryNames: Record<string, string> = {
+      BD: 'Bangladesh',
+      US: 'United States',
+      IN: 'India',
+      PK: 'Pakistan',
+      GB: 'United Kingdom',
+      NG: 'Nigeria',
+      BR: 'Brazil',
+      DE: 'Germany',
+    };
+    const countryName = countryNames[country] || 'Bangladesh';
+    const now = Date.now();
+    const createdAtIso = new Date(now).toISOString();
+    const devMap: Record<string, boolean> = Object.create(null);
+    if (deviceId) devMap[deviceId] = true;
+
+    const serverPassHash = hashSecret(password || secretToHash);
+    const userRecord: StoredUser = {
+      id: key,
+      email,
+      serverPassHash,
+      legacyPassHash: legacyHash || undefined,
+      userId,
+      country,
+      countryCode: country,
+      profileCountry: countryName,
+      status: 'active',
+      active: true,
+      banned: false,
+      blocked: false,
+      removed: false,
+      deviceId,
+      lastDeviceId: deviceId,
+      deviceIds: devMap,
+      verified: false,
+      selfieVerified: false,
+      nickname: '',
+      profileFname: '',
+      profileLname: '',
+      profileDob: '',
+      profileAddress: '',
+      profileUpdatedAt: 0,
+      referralCode: ownRef,
+      referredByEmail: referrerEmail,
+      referredByCode: referralCode,
+      referralSignupBonusGranted: Boolean(referrerEmail && signupBonus > 0),
+      created_at: createdAtIso,
+      createdAt: now,
+    };
+
+    db.users[key] = userRecord;
+    db.referralCodes[ownRef] = { email, userKey: key, createdAt: now };
+    db.balances[key] = {
+      liveBal: startLiveBal,
+      demoBal: startDemoBal,
+      liveBalUpdatedAt: now,
+      demoBalUpdatedAt: now,
+      balanceUpdatedAt: now,
+      source: 'registration',
+      updatedAt: now,
+    };
+    db.usersData[key] = {
+      email,
+      updated_at: createdAtIso,
+      payload: {
+        liveBal: startLiveBal,
+        demoBal: startDemoBal,
+        hadDeposit: false,
+        wins: 0,
+        losses: 0,
+        userId,
+        country,
+        countryCode: country,
+        profileCountry: countryName,
+        transactions: [],
+        closedTrades: [],
+        verified: false,
+        status: 'active',
+        active: true,
+        banned: false,
+        blocked: false,
+        removed: false,
+        referralCode: ownRef,
+        referredByEmail: referrerEmail,
+        referredByCode: referralCode,
+        updatedAt: now,
+      },
+    };
+
+    if (referrerEmail && signupBonus > 0) {
+      const signupTxId = `REFSIGNUP_${key}_${now}`;
+      const signupTx: StoredTransaction = {
+        id: signupTxId,
+        historyId: makeHistoryId(),
+        user_email: email,
+        userEmail: email,
+        user_id: userId,
+        userId,
+        type: 'bonus',
+        method: 'Registration Referral Bonus',
+        amount: signupBonus,
+        status: 'approved',
+        remark: `$${signupBonus.toFixed(2)} referral signup bonus`,
+        reason: 'referral_signup_bonus',
+        account: 'live',
+        accountLabel: 'Live Account',
+        time: new Date(now).toLocaleString(),
+        created_at: createdAtIso,
+        createdAt: now,
+      };
+      db.transactions[signupTxId] = signupTx;
+      if (!db.userTransactions[key]) db.userTransactions[key] = Object.create(null);
+      db.userTransactions[key][signupTxId] = signupTx;
+    }
+
+    saveDb();
+    const token = signSession({ role: 'user', email, key });
+    setSessionCookie(res, req, 'qx_sess', token);
+    res.json({
+      ok: true,
+      userId,
+      referralCode: ownRef,
+      referredByEmail: referrerEmail,
+      liveBal: startLiveBal,
+      demoBal: startDemoBal,
+      token,
+    });
+  });
+
+  app.post('/api/auth/login', (req: Request, res: Response) => {
+    const email = normalizeEmail(req.body?.email);
+    const password = String(req.body?.password || '');
+    const legacyHash = String(req.body?.passHash || '');
+    const deviceId = String(req.body?.deviceId || '').slice(0, 80);
+
+    if (!email || !isValidEmail(email)) {
+      res.status(400).json({ ok: false, error: 'Invalid email address.' });
+      return;
+    }
+    if (deviceId && db.removedDevices[deviceId]?.locked === true) {
+      res.status(403).json({ ok: false, removed: true, error: 'This device is permanently locked.' });
+      return;
+    }
+
+    const key = makeUserKey(email);
+    if (db.deletedEmails[key]) {
+      res.status(403).json({
+        ok: false,
+        error: 'This Accounts is currently in Deleted - before it can be registered again.',
+      });
+      return;
+    }
+
+    const user = db.users[key];
+    if (!user) {
+      res.status(404).json({ ok: false, notFound: true, error: 'Account not registered.' });
+      return;
+    }
+    if (user.removed || user.status === 'removed') {
+      if (deviceId) {
+        db.removedDevices[deviceId] = {
+          locked: true,
+          reason: 'account_removed',
+          email,
+          userKey: key,
+          removedAt: user.removedAt || Date.now(),
+        };
+        saveDb();
+      }
+      res.status(403).json({
+        ok: false,
+        removed: true,
+        error: 'Your account has been removed by Admin. This device is permanently locked.',
+      });
+      return;
+    }
+
+    const passwordMatched =
+      (password && user.serverPassHash && verifySecret(password, user.serverPassHash)) ||
+      (legacyHash && user.legacyPassHash && legacyHash === user.legacyPassHash) ||
+      (legacyHash && user.serverPassHash && verifySecret(legacyHash, user.serverPassHash));
+
+    if (!passwordMatched) {
+      res.status(401).json({ ok: false, error: 'Incorrect password.' });
+      return;
+    }
+
+    if (deviceId) {
+      user.lastDeviceId = deviceId;
+      const devIds = user.deviceIds || Object.create(null);
+      devIds[deviceId] = true;
+      user.deviceIds = devIds;
+      saveDb();
+    }
+
+    const bal = db.balances[key] || { liveBal: 0, demoBal: 10000 };
+    const token = signSession({ role: 'user', email, key });
+    setSessionCookie(res, req, 'qx_sess', token);
+    res.json({
+      ok: true,
+      blocked: Boolean(user.blocked || user.banned || String(user.status || '') === 'banned' || String(user.status || '') === 'blocked'),
+      userId: user.userId,
+      liveBal: Number(bal.liveBal) || 0,
+      demoBal: Number.isFinite(Number(bal.demoBal)) ? Number(bal.demoBal) : 10000,
+      referralCode: user.referralCode || '',
+      token,
+    });
+  });
+
+  app.post('/api/referral/apply', (req: Request, res: Response) => {
+    const code = cleanReferralCode(req.body?.code);
+    const email = normalizeEmail(req.body?.email);
+    if (!code) {
+      res.status(400).json({ ok: false, error: 'Enter a referral code first.' });
+      return;
+    }
+    const entry = db.referralCodes[code];
+    let ownerEmail = entry?.email || '';
+    if (!ownerEmail) {
+      const u = Object.values(db.users).find((x) => cleanReferralCode(x.referralCode) === code);
+      if (u) ownerEmail = u.email;
+    }
+    if (!ownerEmail) {
+      res.status(404).json({ ok: false, error: 'Referral code not found.' });
+      return;
+    }
+    if (email && normalizeEmail(ownerEmail) === email) {
+      res.status(400).json({ ok: false, error: 'You cannot use your own referral code.' });
+      return;
+    }
+    res.json({ ok: true, code, bonus: 8 });
+  });
+
+  // ── TRANSACTIONS (DEPOSIT / WITHDRAWAL) ──
+  app.post('/api/tx', requireUserOrAdmin, (req: AuthedRequest, res: Response) => {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const txId = String(body.id || '').trim();
+    if (!txId || !SAFE_TX_ID_RE.test(txId)) {
+      res.status(400).json({ ok: false, error: 'Invalid transaction ID.' });
+      return;
+    }
+    const rawEmail = normalizeEmail(body.user_email || body.userEmail || body.email || req.session?.email || '');
+    if (!rawEmail) {
+      res.status(400).json({ ok: false, error: 'User email is required.' });
+      return;
+    }
+    const userKey = makeUserKey(rawEmail);
+    if (req.session?.role !== 'admin' && req.session?.key !== userKey) {
+      res.status(403).json({ ok: false, error: 'Cannot submit transactions for another user.' });
+      return;
+    }
+
+    const tp = String(body.type || 'deposit').toLowerCase();
+    const amount = Math.round(Math.max(0, Number(body.amount) || 0) * 100) / 100;
+    const bonusAmount = Math.round(Math.max(0, Number(body.bonus_amount ?? body.bonusAmount) || 0) * 100) / 100;
+    const creditedTotal =
+      Math.round((Number(body.credited_total ?? body.creditedTotal) || amount + bonusAmount) * 100) / 100;
+    const now = Number(body.createdAt) || Date.now();
+    const existingTx = db.transactions[txId];
+
+    const record: StoredTransaction = {
+      id: txId,
+      historyId: String(body.historyId || body.history_id || existingTx?.historyId || makeHistoryId()),
+      user_email: rawEmail,
+      userEmail: rawEmail,
+      user_id: String(body.user_id || body.userId || db.users[userKey]?.userId || ''),
+      userId: String(body.userId || body.user_id || db.users[userKey]?.userId || ''),
+      type: tp,
+      method: String(body.method || '').slice(0, 64),
+      methodId: String(body.methodId || '').slice(0, 64),
+      amount,
+      txid: String(body.txid || '').slice(0, 80),
+      account: tp === 'deposit' ? 'live' : String(body.account || '').slice(0, 60),
+      accountLabel: tp === 'deposit' ? 'Live Account' : String(body.accountLabel || '').slice(0, 60),
+      firstName: body.firstName ? String(body.firstName).slice(0, 60) : undefined,
+      lastName: body.lastName ? String(body.lastName).slice(0, 60) : undefined,
+      currency: String(body.currency || 'USD').slice(0, 12),
+      status: existingTx ? existingTx.status : String(body.status || 'pending').toLowerCase(),
+      bonus_amount: bonusAmount,
+      bonusAmount,
+      credited_total: creditedTotal,
+      creditedTotal,
+      bonus_code: String(body.bonus_code || '').slice(0, 40),
+      bonus_name: String(body.bonus_name || '').slice(0, 80),
+      bonus_mode: String(body.bonus_mode || '').slice(0, 16),
+      bonus_value: Number(body.bonus_value) || 0,
+      proofImage: typeof body.proofImage === 'string' ? body.proofImage.slice(0, 3_000_000) : '',
+      remark: String(body.remark || '').slice(0, 200),
+      time: String(body.time || new Date(now).toLocaleString()),
+      created_at: String(body.created_at || new Date(now).toISOString()),
+      createdAt: now,
+    };
+
+    if (!existingTx && tp === 'withdrawal' && amount > 0) {
+      const bal = db.balances[userKey] || {
+        liveBal: 0,
+        demoBal: 10000,
+        liveBalUpdatedAt: now,
+        demoBalUpdatedAt: now,
+        balanceUpdatedAt: now,
+        source: 'user',
+        updatedAt: now,
+        tradeOps: Object.create(null),
+      };
+      const tradeOps = bal.tradeOps || Object.create(null);
+      bal.tradeOps = tradeOps;
+      const opKey = `withdraw_${txId}`;
+      if (!tradeOps[opKey]) {
+        bal.liveBal = Math.max(0, Math.round((Number(bal.liveBal || 0) - amount) * 100) / 100);
+        bal.liveBalUpdatedAt = now;
+        bal.balanceUpdatedAt = now;
+        bal.updatedAt = now;
+        tradeOps[opKey] = { delta: -amount, acc: 'live', at: now };
+        db.balances[userKey] = bal;
+        if (db.usersData[userKey]?.payload) {
+          db.usersData[userKey].payload.liveBal = bal.liveBal;
+          db.usersData[userKey].payload.liveBalUpdatedAt = now;
+          db.usersData[userKey].payload.balanceUpdatedAt = now;
+        }
+      }
+    }
+
+    db.transactions[txId] = record;
+    if (!db.userTransactions[userKey]) db.userTransactions[userKey] = Object.create(null);
+    db.userTransactions[userKey][txId] = record;
+    saveDb();
+    res.json({ ok: true, tx: record, balance: db.balances[userKey] || null });
+  });
+
+  app.post('/api/admin/tx-action', requireAdmin, (req: AuthedRequest, res: Response) => {
+    const txId = String(req.body?.txId || '').trim();
+    const status = String(req.body?.status || '').toLowerCase();
+    if (!txId || !SAFE_TX_ID_RE.test(txId) || (status !== 'approved' && status !== 'rejected')) {
+      res.status(400).json({ ok: false, error: 'Invalid transaction action.' });
+      return;
+    }
+
+    const tx = db.transactions[txId];
+    if (!tx) {
+      res.status(404).json({ ok: false, error: 'Transaction not found.' });
+      return;
+    }
+
+    const curStatus = String(tx.status || 'pending').toLowerCase();
+    if (['approved', 'confirmed', 'success', 'rejected', 'failed'].includes(curStatus)) {
+      res.status(409).json({ ok: false, error: `Request already processed (${curStatus})` });
+      return;
+    }
+
+    const now = Date.now();
+    const email = normalizeEmail(tx.user_email || tx.userEmail || '');
+    const key = email ? makeUserKey(email) : '';
+    const tp = String(tx.type || 'deposit').toLowerCase();
+    const amt = Math.max(0, Number(tx.amount) || 0);
+    const bonusAmt = Math.max(0, Number(tx.bonus_amount ?? tx.bonusAmount) || 0);
+    const creditAmt = Math.round((tp === 'deposit' ? Number(tx.credited_total ?? tx.creditedTotal) || amt + bonusAmt : amt) * 100) / 100;
+
+    tx.status = status;
+    tx.reviewedAt = now;
+    tx.reviewedBy = 'limonabc123';
+    if (status === 'approved' && tp === 'deposit') {
+      (tx as unknown as Record<string, unknown>).approvedAmount = amt;
+    }
+    db.transactions[txId] = tx;
+
+    if (key) {
+      if (!db.userTransactions[key]) db.userTransactions[key] = Object.create(null);
+      db.userTransactions[key][txId] = { ...tx };
+
+      if ((status === 'approved' && tp === 'deposit' && creditAmt > 0) || (status === 'rejected' && tp === 'withdrawal' && amt > 0)) {
+        const delta = status === 'approved' && tp === 'deposit' ? creditAmt : amt;
+        const opKey = (tp === 'deposit' ? 'adm_dep_' : 'adm_wit_refund_') + txId.replace(/[^a-zA-Z0-9_\-]/g, '_');
+        const bal = db.balances[key] || {
+          liveBal: Number(db.usersData[key]?.payload?.liveBal) || 0,
+          demoBal: Number.isFinite(Number(db.usersData[key]?.payload?.demoBal))
+            ? Number(db.usersData[key]?.payload?.demoBal)
+            : 10000,
+          liveBalUpdatedAt: now,
+          demoBalUpdatedAt: now,
+          balanceUpdatedAt: now,
+          source: 'admin',
+          updatedAt: now,
+          tradeOps: Object.create(null),
+        };
+        const tradeOps = bal.tradeOps || Object.create(null);
+        bal.tradeOps = tradeOps;
+        if (!tradeOps[opKey]) {
+          bal.liveBal = Math.round((Number(bal.liveBal || 0) + delta) * 100) / 100;
+          bal.liveBalUpdatedAt = now;
+          bal.balanceUpdatedAt = now;
+          bal.updatedAt = now;
+          bal.source = 'admin';
+          tradeOps[opKey] = { delta, acc: 'live', at: now, by: 'limonabc123' };
+          db.balances[key] = bal;
+        }
+        if (db.usersData[key]?.payload) {
+          db.usersData[key].payload.liveBal = db.balances[key].liveBal;
+          db.usersData[key].payload.liveBalUpdatedAt = now;
+          db.usersData[key].payload.balanceUpdatedAt = now;
+          db.usersData[key].payload.balanceSource = 'admin';
+          if (status === 'approved' && tp === 'deposit') {
+            db.usersData[key].payload.hadDeposit = true;
+          }
+        }
+        if (status === 'approved' && tp === 'deposit' && email) {
+          creditReferralRewardForFirstDeposit(email);
+        }
+      }
+    }
+
+    saveDb();
+    res.json({ ok: true, tx, balance: key ? db.balances[key] || null : null });
+  });
+
+  app.post('/api/admin/user-action', requireAdmin, (req: AuthedRequest, res: Response) => {
+    const key = String(req.body?.key || '').trim();
+    const action = String(req.body?.action || '').trim().toLowerCase();
+    if (!key || !SAFE_KEY_RE.test(key) || isBlockedKey(key)) {
+      res.status(400).json({ ok: false, error: 'Invalid user key.' });
+      return;
+    }
+    const user = db.users[key];
+    const now = Date.now();
+    if (!user) {
+      res.status(404).json({ ok: false, error: 'User not found.' });
+      return;
+    }
+
+    if (action === 'ban' || action === 'unban') {
+      const ban = action === 'ban';
+      user.banned = ban;
+      user.blocked = ban;
+      user.active = !ban;
+      user.status = ban ? 'banned' : 'active';
+      user.bannedAt = ban ? now : 0;
+      if (db.usersData[key]?.payload) {
+        db.usersData[key].payload.blocked = ban;
+        db.usersData[key].payload.status = user.status;
+      }
+    } else if (action === 'remove') {
+      user.removed = true;
+      user.banned = true;
+      user.blocked = true;
+      user.active = false;
+      user.status = 'removed';
+      user.removedAt = now;
+      user.removedBy = 'limonabc123';
+      if (db.usersData[key]?.payload) {
+        db.usersData[key].payload.removed = true;
+        db.usersData[key].payload.blocked = true;
+        db.usersData[key].payload.status = 'removed';
+        db.usersData[key].payload.removedAt = now;
+      }
+      const devIds = new Set<string>();
+      if (user.deviceId) devIds.add(String(user.deviceId));
+      if (user.lastDeviceId) devIds.add(String(user.lastDeviceId));
+      if (user.deviceIds) Object.keys(user.deviceIds).forEach((d) => d && devIds.add(d));
+      devIds.forEach((did) => {
+        if (!isBlockedKey(did)) {
+          db.removedDevices[did] = {
+            locked: true,
+            reason: 'account_removed',
+            email: user.email,
+            userKey: key,
+            removedAt: now,
+          };
+        }
+      });
+    } else if (action === 'restore') {
+      user.removed = false;
+      user.banned = false;
+      user.blocked = false;
+      user.active = true;
+      user.status = 'active';
+      user.removedAt = 0;
+      if (db.usersData[key]?.payload) {
+        db.usersData[key].payload.removed = false;
+        db.usersData[key].payload.blocked = false;
+        db.usersData[key].payload.status = 'active';
+      }
+      const devIds = new Set<string>();
+      if (user.deviceId) devIds.add(String(user.deviceId));
+      if (user.lastDeviceId) devIds.add(String(user.lastDeviceId));
+      if (user.deviceIds) Object.keys(user.deviceIds).forEach((d) => d && devIds.add(d));
+      devIds.forEach((did) => {
+        delete db.removedDevices[did];
+      });
+    } else if (action === 'balance') {
+      const nextLive = Number(req.body?.liveBal);
+      const nextDemo = Number(req.body?.demoBal);
+      const bal = db.balances[key] || {
+        liveBal: 0,
+        demoBal: 10000,
+        liveBalUpdatedAt: now,
+        demoBalUpdatedAt: now,
+        balanceUpdatedAt: now,
+        source: 'admin',
+        updatedAt: now,
+      };
+      if (Number.isFinite(nextLive) && nextLive >= 0) {
+        bal.liveBal = Math.round(nextLive * 100) / 100;
+        bal.liveBalUpdatedAt = now;
+      }
+      if (Number.isFinite(nextDemo) && nextDemo >= 0) {
+        bal.demoBal = Math.round(nextDemo * 100) / 100;
+        bal.demoBalUpdatedAt = now;
+      }
+      bal.balanceUpdatedAt = now;
+      bal.updatedAt = now;
+      bal.source = 'admin';
+      db.balances[key] = bal;
+      if (db.usersData[key]?.payload) {
+        db.usersData[key].payload.liveBal = bal.liveBal;
+        db.usersData[key].payload.demoBal = bal.demoBal;
+        db.usersData[key].payload.balanceUpdatedAt = now;
+        db.usersData[key].payload.balanceSource = 'admin';
+      }
+    } else {
+      res.status(400).json({ ok: false, error: 'Unsupported action.' });
+      return;
+    }
+
+    saveDb();
+    res.json({ ok: true, user: sanitizeUserForClient(user), balance: db.balances[key] || null });
+  });
+
+  // ── USER SYNC ──
+  app.get('/api/user/:key', requireUserOrAdmin, (req: AuthedRequest, res: Response) => {
+    const key = String(req.params.key || '').trim();
+    if (!key || !SAFE_KEY_RE.test(key) || isBlockedKey(key)) {
+      res.status(400).json({ ok: false, error: 'Invalid user key.' });
+      return;
+    }
+    if (req.session?.role !== 'admin' && req.session?.key !== key) {
+      res.status(403).json({ ok: false, error: 'Access denied.' });
+      return;
+    }
+    const user = db.users[key];
+    if (!user) {
+      res.status(404).json({ ok: false, error: 'User not found.' });
+      return;
+    }
+    const txs = Object.values(db.userTransactions[key] || {}).sort(
+      (a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0),
+    );
+    res.json({
+      ok: true,
+      user: sanitizeUserForClient(user),
+      userData: db.usersData[key] || null,
+      balance: db.balances[key] || null,
+      transactions: txs,
+      adminSettings: db.adminSettings,
+    });
+  });
+
+  app.post('/api/user/:key/sync', requireUserOrAdmin, (req: AuthedRequest, res: Response) => {
+    const key = String(req.params.key || '').trim();
+    if (!key || !SAFE_KEY_RE.test(key) || isBlockedKey(key)) {
+      res.status(400).json({ ok: false, error: 'Invalid user key.' });
+      return;
+    }
+    if (req.session?.role !== 'admin' && req.session?.key !== key) {
+      res.status(403).json({ ok: false, error: 'Access denied.' });
+      return;
+    }
+    const user = db.users[key];
+    if (!user) {
+      res.status(404).json({ ok: false, error: 'User not found.' });
+      return;
+    }
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const now = Date.now();
+    const incomingBalTs = Math.max(Number(body.liveBalUpdatedAt) || 0, Number(body.balanceUpdatedAt) || 0);
+    const curBal = db.balances[key] || {
+      liveBal: 0,
+      demoBal: 10000,
+      liveBalUpdatedAt: 0,
+      demoBalUpdatedAt: 0,
+      balanceUpdatedAt: 0,
+      source: 'user',
+      updatedAt: now,
+    };
+
+    if (
+      Number.isFinite(Number(body.liveBal)) &&
+      Number(body.liveBal) >= 0 &&
+      incomingBalTs > Number(curBal.liveBalUpdatedAt || 0)
+    ) {
+      curBal.liveBal = Math.round(Number(body.liveBal) * 100) / 100;
+      curBal.liveBalUpdatedAt = incomingBalTs;
+      curBal.balanceUpdatedAt = Math.max(curBal.balanceUpdatedAt, incomingBalTs);
+      curBal.source = 'user';
+    }
+    if (Number.isFinite(Number(body.demoBal)) && Number(body.demoBal) >= 0) {
+      const demoTs = Number(body.demoBalUpdatedAt) || incomingBalTs || now;
+      if (demoTs >= Number(curBal.demoBalUpdatedAt || 0)) {
+        curBal.demoBal = Math.round(Number(body.demoBal) * 100) / 100;
+        curBal.demoBalUpdatedAt = demoTs;
+      }
+    }
+    curBal.updatedAt = now;
+    db.balances[key] = curBal;
+
+    if (body.nickname !== undefined) user.nickname = String(body.nickname || '').trim().slice(0, 24);
+    if (body.profileFname !== undefined) user.profileFname = String(body.profileFname || '').slice(0, 80);
+    if (body.profileLname !== undefined) user.profileLname = String(body.profileLname || '').slice(0, 80);
+    if (body.profileCountry !== undefined) user.profileCountry = String(body.profileCountry || '').slice(0, 80);
+    if (body.profileDob !== undefined) user.profileDob = String(body.profileDob || '').slice(0, 32);
+    if (body.profileAddress !== undefined) user.profileAddress = String(body.profileAddress || '').slice(0, 200);
+    if (body.profileAvatar !== undefined) user.profileAvatar = String(body.profileAvatar || '').slice(0, 500_000);
+    if (body.verified === true) user.verified = true;
+    if (body.selfieVerified === true) user.selfieVerified = true;
+    if (Number.isFinite(Number(body.profileUpdatedAt))) {
+      user.profileUpdatedAt = Math.max(Number(user.profileUpdatedAt) || 0, Number(body.profileUpdatedAt));
+    }
+
+    const prevPayload = db.usersData[key]?.payload || Object.create(null);
+    db.usersData[key] = {
+      email: user.email,
+      updated_at: new Date(now).toISOString(),
+      payload: {
+        ...prevPayload,
+        liveBal: curBal.liveBal,
+        demoBal: curBal.demoBal,
+        liveBalUpdatedAt: curBal.liveBalUpdatedAt,
+        demoBalUpdatedAt: curBal.demoBalUpdatedAt,
+        balanceUpdatedAt: curBal.balanceUpdatedAt,
+        wins: Number.isFinite(Number(body.wins)) ? Number(body.wins) : Number(prevPayload.wins) || 0,
+        losses: Number.isFinite(Number(body.losses)) ? Number(body.losses) : Number(prevPayload.losses) || 0,
+        hadDeposit: Boolean(prevPayload.hadDeposit || body.hadDeposit),
+        nickname: user.nickname || '',
+        verified: Boolean(user.verified),
+        selfieVerified: Boolean(user.selfieVerified),
+        updatedAt: now,
+      },
+    };
+
+    saveDb();
+    res.json({ ok: true, balance: curBal, user: sanitizeUserForClient(user) });
+  });
+
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.resolve(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Quotex server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('[SERVER] Fatal startup error:', err);
+  process.exit(1);
+});

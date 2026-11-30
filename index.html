@@ -18,7 +18,7 @@
     <link rel="apple-touch-icon" href="/icon-192.svg" />
     <meta name="theme-color" content="#181a20" />
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&display=swap" rel="stylesheet" />
-    <link rel="stylesheet" href="/styles/quotex.css?v=20261130b" />
+    <link rel="stylesheet" href="/styles/quotex.css?v=20261130d" />
     <script defer src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
     <script defer src="https://www.gstatic.com/firebasejs/9.23.0/firebase-database-compat.js"></script>
   </head>
@@ -88,12 +88,12 @@
         </div>
        </div>
        <div class="tabs__item active" id="login-form">
-        <form class="video-form" id="videoLoginForm" onsubmit="event.preventDefault();doLogin();return false;">
+        <form class="video-form" id="videoLoginForm" novalidate onsubmit="event.preventDefault();doLogin();return false;">
          <div class="video-field">
           <label>
            Email
           </label>
-          <input autocomplete="email" id="login-email" autocomplete="off" required="" type="email"/>
+          <input autocomplete="username" id="login-email" required="" type="text" inputmode="email" autocapitalize="none" autocorrect="off" spellcheck="false"/>
           <div class="auth-err" id="login-email-err" style="display:none;text-align:left;margin-top:5px"></div>
          </div>
          <div class="video-field video-field-password">
@@ -1670,6 +1670,6 @@ or resident of tax purposes
 <!-- USER REQUEST: Keep leaderboard profile photos fully visible inside a clean circular frame. -->
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
-    <script defer src="/scripts/quotex-app.js?v=20261130b"></script>
+    <script defer src="/scripts/quotex-app.js?v=20261130c"></script>
   </body>
 </html>
