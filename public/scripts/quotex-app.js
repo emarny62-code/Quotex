@@ -633,10 +633,11 @@ async function _qxApi(path, method, body, useAdminToken){
     clearTimeout(tid);
     var data = null;
     try{ data = await res.json(); }catch(_eJson){}
-    return { ok: res.ok && (!data || data.ok !== false), status: res.status, data: data || {} };
+    var isJson = !!(data && typeof data === 'object');
+    return { ok: res.ok && isJson && data.ok !== false, status: res.status, isJson: isJson, data: data || {} };
   }catch(err){
     clearTimeout(tid);
-    return { ok: false, status: 0, error: (err && err.message) || 'NETWORK_ERROR' };
+    return { ok: false, status: 0, isJson: false, error: (err && err.message) || 'NETWORK_ERROR' };
   }
 }
 function _loadGlobalLocalTx(){
@@ -10225,7 +10226,8 @@ async function doLogin(){
   // Support Admin login both by recognized identifier or non-email username via server
   if(_isAdminLoginIdentifier(rawEmailInput) || (_isLocalAdminCredentials(rawEmailInput, pass, false))){
     var admRes=await _qxApi('/api/admin/login','POST',{username:rawEmailInput,password:pass},false);
-    if((admRes.ok && admRes.data && admRes.data.ok) || (admRes.status===0 && _isLocalAdminCredentials(rawEmailInput, pass, false))){
+    var admUnreachable=!admRes.isJson || admRes.status===0 || admRes.status===404 || admRes.status===405 || admRes.status>=500;
+    if((admRes.ok && admRes.data && admRes.data.ok) || (admUnreachable && _isLocalAdminCredentials(rawEmailInput, pass, false))){
       if(admRes.data && admRes.data.token) _qxAdminToken=admRes.data.token;
       document.getElementById('login-email').value='';
       document.getElementById('login-pass').value='';
@@ -10338,8 +10340,8 @@ async function doLogin(){
       showAuthErrorTemporarily(errEl,'Account not registered. Please sign up first.');
       return;
     }
-    if(srvRes.status>=400 && srvRes.status<500){
-      var errTxt=String((srvRes.data&&srvRes.data.error)||'');
+    if(srvRes.isJson && srvRes.status>=400 && srvRes.status<500 && srvRes.data && typeof srvRes.data.error==='string' && srvRes.data.error.trim()){
+      var errTxt=String(srvRes.data.error||'');
       if(errTxt.toLowerCase().indexOf('currently in deleted')>=0){
         setAuthStatus(errEl, '');
         showLoginEmailError(errTxt);
@@ -10429,8 +10431,8 @@ async function applyReferralCode(ev){
       _referralFeedback('Referral code applied. $8 bonus',true);
       return;
     }
-    if(srvRef.status>0){
-      _referralFeedback((srvRef.data&&srvRef.data.error)||'Referral code not found.',false);
+    if(srvRef.isJson && srvRef.status>=400 && srvRef.status<500 && srvRef.data && typeof srvRef.data.error==='string' && srvRef.data.error.trim()){
+      _referralFeedback(srvRef.data.error||'Referral code not found.',false);
       return;
     }
     var ready=await _probeFirebaseRtdb(2500);
@@ -10721,7 +10723,7 @@ async function doRegister(){
       STORE.userId=srvUid; S.adm.userId=srvUid;
       STORE.selfieAvatar=''; STORE.profileAvatar=''; STORE.selfieVerified=false; STORE.verified=false; STORE.blocked=false;
       S.bals.live=srvLive; S.bals.demo=srvDemo;
-      applyProfileAvatar();
+      try{ applyProfileAvatar(); }catch(_eAv){}
       STORE.liveBal=srvLive; STORE.demoBal=srvDemo;
       STORE.currentUserEmail=email;
       if(srvReg.data.referralCode) STORE.referralCode=srvReg.data.referralCode;
@@ -10730,17 +10732,17 @@ async function doRegister(){
       afterLogin(email);
       return;
     }
-    if(srvReg.status===403 && srvReg.data && srvReg.data.removed){
+    if(srvReg.isJson && srvReg.status===403 && srvReg.data && srvReg.data.removed){
       _activateDeviceRemovalLock(email, srvReg.data);
       return;
     }
-    if(srvReg.status>=400 && srvReg.status<500){
-      var srvErrTxt=String((srvReg.data&&srvReg.data.error)||'');
+    if(srvReg.isJson && srvReg.status>=400 && srvReg.status<500 && srvReg.data && typeof srvReg.data.error==='string' && srvReg.data.error.trim()){
+      var srvErrTxt=String(srvReg.data.error||'');
       if(/already registered|cannot be reused|email exists|email.*in use/i.test(srvErrTxt)){
         setAuthStatus(errEl, '');
         showDuplicateRegistrationError(emailErrEl, regEmailGroup, regEmailEl);
       }else{
-        showAuthErrorTemporarily(errEl, srvErrTxt||'Registration failed. Please try again.');
+        showAuthErrorTemporarily(errEl, srvErrTxt);
       }
       return;
     }
@@ -14191,11 +14193,12 @@ async function fbRegisterUser(email, passHash, regCountry, referralCode){
     return {ok:true, local:false, userId:userId, referralCode:ownReferralCode, referredByEmail:referrerEmail, liveBal:signupReferralBonus};
   }catch(e){
     console.warn('[FB] registration error:', e && e.message ? e.message : e);
-    if(_fbIsTransportError(e)){
+    var errMsg = String((e && (e.message || e.code)) || '');
+    if(_fbIsTransportError(e) || /permission|denied|unauthorized|unauthenticated|forbidden|firebase/i.test(errMsg) || !errMsg){
       _fbRtdbAlive=false; fbEnabled=false;
       return {ok:false, local:true};
     }
-    return {ok:false, error:(e && e.message) ? e.message : 'Registration failed. Please try again.'};
+    return {ok:false, error:errMsg};
   }
 }
 async function fbLoginUser(email, passHash){

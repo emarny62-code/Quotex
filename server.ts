@@ -116,8 +116,10 @@ interface AuthedRequest extends Request {
 }
 
 const PORT = Number(process.env.PORT || 3000);
-const DATA_DIR = path.resolve(process.cwd(), '.data');
-const DB_FILE = path.resolve(DATA_DIR, 'quotex-db.json');
+const PRIMARY_DATA_DIR = path.resolve(process.cwd(), '.data');
+const TMP_DATA_DIR = path.resolve('/tmp', 'quotex-data');
+let activeDataDir = PRIMARY_DATA_DIR;
+const DB_FILE_NAME = 'quotex-db.json';
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 
 const DEFAULT_ADMIN_USER_DIGESTS = [
@@ -250,10 +252,25 @@ function createEmptyDb(): QuotexDb {
   };
 }
 
+function resolveExistingDbFile(): string | null {
+  const primary = path.resolve(PRIMARY_DATA_DIR, DB_FILE_NAME);
+  if (fs.existsSync(primary)) {
+    activeDataDir = PRIMARY_DATA_DIR;
+    return primary;
+  }
+  const fallback = path.resolve(TMP_DATA_DIR, DB_FILE_NAME);
+  if (fs.existsSync(fallback)) {
+    activeDataDir = TMP_DATA_DIR;
+    return fallback;
+  }
+  return null;
+}
+
 function loadDb(): QuotexDb {
   try {
-    if (!fs.existsSync(DB_FILE)) return createEmptyDb();
-    const raw = fs.readFileSync(DB_FILE, 'utf8');
+    const dbFile = resolveExistingDbFile();
+    if (!dbFile) return createEmptyDb();
+    const raw = fs.readFileSync(dbFile, 'utf8');
     if (!raw.trim()) return createEmptyDb();
     const parsed = JSON.parse(raw) as Partial<QuotexDb>;
     const base = createEmptyDb();
@@ -291,10 +308,21 @@ let db: QuotexDb = loadDb();
 
 function saveDb(): void {
   db.updatedAt = Date.now();
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  const tmp = path.resolve(DATA_DIR, `quotex-db.${process.pid}.${Date.now()}.tmp`);
-  fs.writeFileSync(tmp, JSON.stringify(db, null, 2), 'utf8');
-  fs.renameSync(tmp, DB_FILE);
+  const serialized = JSON.stringify(db, null, 2);
+  const dirs = activeDataDir === TMP_DATA_DIR ? [TMP_DATA_DIR] : [PRIMARY_DATA_DIR, TMP_DATA_DIR];
+  for (const dir of dirs) {
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      const target = path.resolve(dir, DB_FILE_NAME);
+      const tmp = path.resolve(dir, `quotex-db.${process.pid}.${Date.now()}.tmp`);
+      fs.writeFileSync(tmp, serialized, 'utf8');
+      fs.renameSync(tmp, target);
+      activeDataDir = dir;
+      return;
+    } catch (err) {
+      console.warn(`[DB] Could not persist to ${dir}:`, err);
+    }
+  }
 }
 
 function sanitizeUserForClient(u: StoredUser): Omit<StoredUser, 'serverPassHash' | 'legacyPassHash'> {
@@ -1308,6 +1336,12 @@ async function startServer(): Promise<void> {
 
     saveDb();
     res.json({ ok: true, balance: curBal, user: sanitizeUserForClient(user) });
+  });
+
+  app.use('/api', (_err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    if (!res.headersSent) {
+      res.status(500).json({ ok: false, error: 'Server error. Please try again.' });
+    }
   });
 
   if (process.env.NODE_ENV !== 'production') {
