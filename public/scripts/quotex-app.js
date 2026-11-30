@@ -464,21 +464,19 @@ function saveTradeBalanceSnapshot(){
     var previous=null;
     try{ previous=JSON.parse(localStorage.getItem(key)||'null'); }catch(_ePrev){}
     var previousTrades=Array.isArray(previous&&previous.trades)?previous.trades:[];
-    var stateChanged=!previous || Number(previous.live)!==liveNow || Number(previous.demo)!==demoNow ||
+    var liveChanged=!previous || Number(previous.live)!==liveNow;
+    var demoChanged=!previous || Number(previous.demo)!==demoNow;
+    var stateChanged=liveChanged || demoChanged ||
       Number(previous.pending||0)!==open.length || JSON.stringify(previousTrades)!==JSON.stringify(open);
-    // IMPORTANT: a refresh/pagehide must NOT create a newer balance timestamp by
-    // itself. Only an actual balance/trade-state change gets a new timestamp.
-    // Otherwise an old local snapshot can look newer than an Admin balance edit
-    // and overwrite that edit on the next refresh.
     var ts=stateChanged ? Date.now() : (Number(previous&&previous.ts)||Number(STORE.balanceUpdatedAt)||Date.now());
     if(stateChanged) {
       STORE.balanceUpdatedAt=Math.max(Number(STORE.balanceUpdatedAt)||0, ts);
-      STORE.liveBalUpdatedAt=Math.max(Number(STORE.liveBalUpdatedAt)||0, ts);
-      // IMPORTANT: this snapshot is LOCAL ONLY. Never write the calculated
-      // balance back to qx_user_balances here. Trade entry/settlement already
-      // applies an atomic Firebase delta. Writing the whole local balance here
-      // as well would make a $1 stake become a $2 deduction (or a win payout
-      // get credited twice) when the delta and snapshot race each other.
+      if(liveChanged){
+        STORE.liveBalUpdatedAt=Math.max(Number(STORE.liveBalUpdatedAt)||0, ts);
+      }
+      if(demoChanged){
+        STORE.demoBalUpdatedAt=Math.max(Number(STORE.demoBalUpdatedAt)||0, ts);
+      }
     }
     else STORE.balanceUpdatedAt=Math.max(Number(STORE.balanceUpdatedAt)||0, Number(previous&&previous.balanceUpdatedAt)||ts);
     localStorage.setItem(key, JSON.stringify({
@@ -502,12 +500,14 @@ function _saveBalanceGuard(email){
     if(!Number.isFinite(live)||!Number.isFinite(demo)) return;
     var prev=null, key=_balanceGuardKey(email);
     try{prev=JSON.parse(localStorage.getItem(key)||'null');}catch(e){}
-    var changed=!prev || Number(prev.live)!==live || Number(prev.demo)!==demo;
+    var liveChanged=!prev || Number(prev.live)!==live;
+    var demoChanged=!prev || Number(prev.demo)!==demo;
+    var changed=liveChanged || demoChanged;
     var ts=changed?Date.now():Math.max(Number(prev.ts)||0,Number(STORE.balanceUpdatedAt)||0);
     localStorage.setItem(key,JSON.stringify({live:Math.round(live*100)/100,demo:Math.round(demo*100)/100,ts:ts,source:'user'}));
     STORE.balanceUpdatedAt=Math.max(Number(STORE.balanceUpdatedAt)||0,ts);
-    STORE.liveBalUpdatedAt=Math.max(Number(STORE.liveBalUpdatedAt)||0,ts);
-    STORE.demoBalUpdatedAt=Math.max(Number(STORE.demoBalUpdatedAt)||0,ts);
+    if(liveChanged) STORE.liveBalUpdatedAt=Math.max(Number(STORE.liveBalUpdatedAt)||0,ts);
+    if(demoChanged) STORE.demoBalUpdatedAt=Math.max(Number(STORE.demoBalUpdatedAt)||0,ts);
   }catch(e){}
 }
 function _getBalanceGuard(email){
@@ -597,10 +597,85 @@ const ADM_USER = 'limonabc123';
 const ADM_PASS = '12345678';
 const QX_GLOBAL_TX_LOCAL_KEY = 'qx_global_transactions_local';
 const QX_LOCAL_BALANCES_KEY = 'qx_user_balances_local';
-let _qxAdminToken = '';
-let _qxUserToken = '';
+let _qxAdminToken = (function(){ try{ return localStorage.getItem('qx_adm_token_v1')||''; }catch(_e){ return ''; } })();
+let _qxUserToken = (function(){ try{ return localStorage.getItem('qx_user_token_v1')||''; }catch(_e){ return ''; } })();
 let _admPollTimer = null;
 let _userSyncPollTimer = null;
+
+function _setQxAdminToken(tok){
+  _qxAdminToken = String(tok||'');
+  try{
+    if(_qxAdminToken) localStorage.setItem('qx_adm_token_v1', _qxAdminToken);
+    else localStorage.removeItem('qx_adm_token_v1');
+  }catch(_e){}
+}
+function _setQxUserToken(tok){
+  _qxUserToken = String(tok||'');
+  try{
+    if(_qxUserToken) localStorage.setItem('qx_user_token_v1', _qxUserToken);
+    else localStorage.removeItem('qx_user_token_v1');
+  }catch(_e){}
+}
+async function _ensureUserServerSession(email){
+  var norm=typeof normalizeLoginEmail==='function' ? normalizeLoginEmail(email||'') : String(email||'').trim().toLowerCase();
+  if(!norm) return false;
+  try{
+    var localUser=(typeof getUsers==='function' ? (getUsers()||[]) : []).find(function(u){
+      return (typeof normalizeLoginEmail==='function' ? normalizeLoginEmail(u.email) : String(u.email||'').toLowerCase())===norm;
+    });
+    if(!localUser || !localUser.passHash) return false;
+    var res=await _qxApi('/api/auth/login','POST',{
+      email:norm,
+      passHash:localUser.passHash,
+      deviceId:(typeof _getDeviceId==='function'?_getDeviceId():'')
+    },false);
+    if(res.ok && res.data && res.data.ok && res.data.token){
+      _setQxUserToken(res.data.token);
+      return true;
+    }
+    if(res.status===404){
+      var mig=await _qxApi('/api/auth/register','POST',{
+        email:norm,
+        passHash:localUser.passHash,
+        country:localUser.country||localUser.countryCode||'BD',
+        deviceId:(typeof _getDeviceId==='function'?_getDeviceId():''),
+        localSeed:{
+          userId:localUser.userId||'',
+          liveBal:_getSavedLiveBalance(norm, Number(localUser.liveBal)||0),
+          demoBal:_getSavedDemoBalance(norm, Number.isFinite(Number(localUser.demoBal))?Number(localUser.demoBal):10000)
+        }
+      },false);
+      if(mig.ok && mig.data && mig.data.ok && mig.data.token){
+        _setQxUserToken(mig.data.token);
+        return true;
+      }
+    }
+  }catch(_e){}
+  return false;
+}
+function _markAdminLocalLiveBalance(email, liveBal, ts, hadDep){
+  var norm=typeof normalizeLoginEmail==='function' ? normalizeLoginEmail(email||'') : String(email||'').trim().toLowerCase();
+  if(!norm || !Number.isFinite(Number(liveBal))) return;
+  var rounded=Math.max(0, Math.round(Number(liveBal)*100)/100);
+  var stamp=Number(ts)||Date.now();
+  try{ _persistLiveBalance(norm, rounded, stamp); }catch(_e1){}
+  try{
+    var gKey=_balanceGuardKey(norm);
+    var prevG=null; try{ prevG=JSON.parse(localStorage.getItem(gKey)||'null'); }catch(_eg){}
+    var demoVal=(prevG && Number.isFinite(Number(prevG.demo))) ? Number(prevG.demo) : 10000;
+    localStorage.setItem(gKey, JSON.stringify({live:rounded,demo:demoVal,ts:stamp,source:'admin'}));
+  }catch(_e2){}
+  try{
+    var sKey='qx_store_'+norm.replace(/[^a-z0-9]/gi,'_').toLowerCase();
+    var sObj={}; try{ sObj=JSON.parse(localStorage.getItem(sKey)||'{}')||{}; }catch(_es){ sObj={}; }
+    sObj.liveBal=rounded;
+    sObj.liveBalUpdatedAt=Math.max(Number(sObj.liveBalUpdatedAt)||0, stamp);
+    sObj.balanceUpdatedAt=Math.max(Number(sObj.balanceUpdatedAt)||0, stamp);
+    sObj.adminBalUpdatedAt=Math.max(Number(sObj.adminBalUpdatedAt)||0, stamp);
+    if(hadDep===true) sObj.hadDeposit=true;
+    localStorage.setItem(sKey, JSON.stringify(sObj));
+  }catch(_e3){}
+}
 
 function _isLocalAdminCredentials(rawUser, rawPass, allowBlankUser){
   var u = String(rawUser || '').trim().toLowerCase();
@@ -7485,18 +7560,21 @@ async function submitDeposit(methodId,methodName){
   const submitBtn=document.querySelector('#dep-form-body .premium-pay-btn');
   if(submitBtn){ submitBtn.disabled=true; submitBtn.dataset.originalText=submitBtn.textContent; submitBtn.textContent='Submitting...'; }
   const proofEl=document.getElementById('dep-proof'); const file=proofEl&&proofEl.files&&proofEl.files[0];
-  const finish=(proof)=>{
+  const finish=async (proof)=>{
     try{
       const bonusLine=[...document.querySelectorAll('.pay-detail-card div')].find(x=>x.textContent.includes('Bonus balance'));
       const bonus=bonusLine?parseFloat(bonusLine.querySelector('b')?.textContent.replace(/[^0-9.]/g,''))||0:0;
       const depInternalId='DEP_'+Date.now();
-      const userEmail=STORE.currentUserEmail||STORE.loggedIn||S.adm.email||'';
+      const userEmail=normalizeLoginEmail(STORE.currentUserEmail||STORE.loggedIn||S.adm.email||'')||(STORE.currentUserEmail||STORE.loggedIn||S.adm.email||'');
       const userId=STORE.userId||S.adm.userId||'';
-      const tx={id:depInternalId,type:'deposit',method:methodName,methodId,amount:amt,txid,historyId:_makePaymentHistoryId(depInternalId+Math.random()),status:'pending',remark:'',account:'live',accountLabel:'Live Account',bonus_amount:bonus,credited_total:amt+bonus,bonus_code:window._pendingDepositBonus?.code||'',bonus_name:window._pendingDepositBonus?.name||'',bonus_mode:window._pendingDepositBonus?.mode||'',bonus_value:parseFloat(window._pendingDepositBonus?.value)||0,user_email:userEmail,userId:userId,proofImage:proof||'',time:new Date().toLocaleString(),created_at:new Date().toISOString(),createdAt:Date.now()};
+      const tx={id:depInternalId,type:'deposit',method:methodName,methodId,amount:amt,txid,historyId:_makePaymentHistoryId(depInternalId+Math.random()),status:'pending',remark:'',account:'live',accountLabel:'Live Account',bonus_amount:bonus,credited_total:amt+bonus,bonus_code:window._pendingDepositBonus?.code||'',bonus_name:window._pendingDepositBonus?.name||'',bonus_mode:window._pendingDepositBonus?.mode||'',bonus_value:parseFloat(window._pendingDepositBonus?.value)||0,user_email:userEmail,userEmail:userEmail,userId:userId,proofImage:proof||'',time:new Date().toLocaleString(),created_at:new Date().toISOString(),createdAt:Date.now()};
       S.transactions.unshift(tx);
       _savePaymentHistoryCache(userEmail,S.transactions);
       saveS();
-      sbSaveTxGlobal(tx);
+      await Promise.race([
+        sbSaveTxGlobal(tx),
+        new Promise(function(resolve){ setTimeout(resolve, 1800); })
+      ]);
       sbPush();
       if(window._paymentExpiryInterval){ clearInterval(window._paymentExpiryInterval); window._paymentExpiryInterval=null; }
       try{ sessionStorage.removeItem('qx_payment_qr_resume_v1'); }catch(_e){}
@@ -9430,7 +9508,7 @@ function toast(msg,type='info'){
 function doLogout(){
   try{ _qxReleaseDeviceSession(); }catch(_eSessionRelease){}
   if(_userSyncPollTimer){ clearInterval(_userSyncPollTimer); _userSyncPollTimer=null; }
-  _qxUserToken='';
+  _setQxUserToken('');
   closeAllOv();
   var email=STORE.currentUserEmail||STORE.loggedIn;
   if(email){
@@ -10228,7 +10306,7 @@ async function doLogin(){
     var admRes=await _qxApi('/api/admin/login','POST',{username:rawEmailInput,password:pass},false);
     var admUnreachable=!admRes.isJson || admRes.status===0 || admRes.status===404 || admRes.status===405 || admRes.status>=500;
     if((admRes.ok && admRes.data && admRes.data.ok) || (admUnreachable && _isLocalAdminCredentials(rawEmailInput, pass, false))){
-      if(admRes.data && admRes.data.token) _qxAdminToken=admRes.data.token;
+      if(admRes.data && admRes.data.token) _setQxAdminToken(admRes.data.token);
       document.getElementById('login-email').value='';
       document.getElementById('login-pass').value='';
       openAdm();
@@ -10259,15 +10337,19 @@ async function doLogin(){
     },false);
     if(srvRes.ok && srvRes.data && srvRes.data.ok){
       setAuthStatus(errEl, '');
-      _qxUserToken=srvRes.data.token||'';
+      _setQxUserToken(srvRes.data.token||'');
+      var loginLive=Number(srvRes.data.liveBal)||0;
+      var loginDemo=Number.isFinite(Number(srvRes.data.demoBal))?Number(srvRes.data.demoBal):10000;
+      var loginLiveTs=Math.max(Number(srvRes.data.liveBalUpdatedAt)||0, Number(srvRes.data.balanceUpdatedAt)||0) || Date.now();
+      var loginAdminTs=Number(srvRes.data.adminCreditedAt)||0;
       try{
         var users=getUsers().filter(function(u){ return normalizeLoginEmail(u.email)!==email; });
         users.push({
           email:email,
           passHash:hashPass(pass),
           userId:srvRes.data.userId||uniqueUserId(),
-          liveBal:Number(srvRes.data.liveBal)||0,
-          demoBal:Number.isFinite(Number(srvRes.data.demoBal))?Number(srvRes.data.demoBal):10000,
+          liveBal:loginLive,
+          demoBal:loginDemo,
           referralCode:srvRes.data.referralCode||'',
           status:srvRes.data.blocked?'banned':'active',
           active:!srvRes.data.blocked,
@@ -10276,7 +10358,14 @@ async function doLogin(){
           createdAt:Date.now()
         });
         saveUsers(users);
+        _saveLocalUserBalance(email, loginLive, loginDemo, loginLiveTs);
+        _persistLiveBalance(email, loginLive, loginLiveTs);
+        _persistDemoBalance(email, loginDemo, Number(srvRes.data.demoBalUpdatedAt)||loginLiveTs);
+        if(loginAdminTs>0) _markAdminLocalLiveBalance(email, loginLive, loginAdminTs, loginLive>0);
       }catch(_eMirrorSrv){}
+      STORE.liveBal=loginLive; STORE.demoBal=loginDemo;
+      STORE.liveBalUpdatedAt=loginLiveTs;
+      if(loginAdminTs>0) STORE.adminBalUpdatedAt=loginAdminTs;
       STORE.currentUserEmail=email;
       STORE.blocked=(srvRes.data.blocked===true);
       afterLogin(email);
@@ -10308,7 +10397,7 @@ async function doLogin(){
             }
           },false);
           if(migRes.ok && migRes.data && migRes.data.ok){
-            _qxUserToken=migRes.data.token||'';
+            _setQxUserToken(migRes.data.token||'');
             setAuthStatus(errEl, '');
             STORE.currentUserEmail=email;
             STORE.blocked=!!(localMatch.blocked||localMatch.banned);
@@ -10712,7 +10801,7 @@ async function doRegister(){
       deviceId:_getDeviceId()
     },false);
     if(srvReg.ok && srvReg.data && srvReg.data.ok){
-      _qxUserToken=srvReg.data.token||'';
+      _setQxUserToken(srvReg.data.token||'');
       var srvUid=srvReg.data.userId||uniqueUserId();
       var srvLive=Number(srvReg.data.liveBal)||0;
       var srvDemo=Number.isFinite(Number(srvReg.data.demoBal))?Number(srvReg.data.demoBal):10000;
@@ -10880,8 +10969,9 @@ async function tryAdmLogin(){
     return;
   }
   var admRes=await _qxApi('/api/admin/login','POST',{username:u,password:p},false);
-  if((admRes.ok && admRes.data && admRes.data.ok) || (admRes.status===0 && _isLocalAdminCredentials(u, p, true))){
-    if(admRes.data && admRes.data.token) _qxAdminToken=admRes.data.token;
+  var admUnreachable=!admRes.isJson || admRes.status===0 || admRes.status===404 || admRes.status===405 || admRes.status>=500;
+  if((admRes.ok && admRes.data && admRes.data.ok) || (admUnreachable && _isLocalAdminCredentials(u, p, true))){
+    if(admRes.data && admRes.data.token) _setQxAdminToken(admRes.data.token);
     closeAdmPass();
     openAdm();
   }else{
@@ -12020,13 +12110,15 @@ function admAddCustomGateway(){
   sbSaveAdminSettings().catch(function(){});
 }
 function admQuickAdd(amt){
+  var now=Date.now();
   S.bals.live=Math.max(0, Math.round((S.bals.live+amt)*100)/100);
-  STORE.liveBalUpdatedAt=Date.now(); STORE.balanceUpdatedAt=STORE.liveBalUpdatedAt;
+  STORE.liveBalUpdatedAt=now; STORE.balanceUpdatedAt=now; STORE.adminBalUpdatedAt=now;
   updateBal(); saveS();
   var targetEmail=normalizeLoginEmail(STORE.currentUserEmail||STORE.loggedIn||S.adm.email||'');
   if(targetEmail && targetEmail!=='user@example.com'){
-    _saveLocalUserBalance(targetEmail, S.bals.live, S.bals.demo, STORE.liveBalUpdatedAt);
+    _saveLocalUserBalance(targetEmail, S.bals.live, S.bals.demo, now);
     _updateLocalUserRecord(targetEmail, function(rec){ rec.liveBal=S.bals.live; return rec; });
+    _markAdminLocalLiveBalance(targetEmail, S.bals.live, now);
     _qxApi('/api/admin/user-action','POST',{key:uKey(targetEmail),action:'balance',liveBal:S.bals.live,demoBal:S.bals.demo},true).catch(function(){});
   }
   toast((amt>0?'+':'')+amt+' → $'+S.bals.live.toFixed(2),'up');
@@ -12074,7 +12166,7 @@ async function txActionById(txId, status){
     if(srvAct.ok && srvAct.data && srvAct.data.ok){
       srvDone=true;
       srvUpdatedBal=srvAct.data.balance||null;
-    }else if(srvAct.status===409){
+    }else if(srvAct.isJson && srvAct.status===409){
       toast((srvAct.data&&srvAct.data.error)||'Request already processed','info');
       await admRefreshAllData(false);
       return;
@@ -12149,6 +12241,8 @@ async function txActionById(txId, status){
 
     // Always update durable local ledger, per-user local balance, and user cache
     _updateGlobalLocalTxStatus(txId, status, { reviewedAt: now, reviewedBy: ADM_USER });
+    var curEmail=normalizeLoginEmail(STORE.currentUserEmail||STORE.loggedIn||'');
+    var targetLiveBal=NaN;
     if(email){
       var uHistory=_loadPaymentHistoryCache(email);
       var foundInHistory=false;
@@ -12162,40 +12256,62 @@ async function txActionById(txId, status){
       if(!foundInHistory) uHistory.unshift(Object.assign({}, tx, { status: status, reviewedAt: now, reviewedBy: ADM_USER }));
       _savePaymentHistoryCache(email, uHistory);
 
-      var targetLiveBal = (srvUpdatedBal && Number.isFinite(Number(srvUpdatedBal.liveBal)))
+      targetLiveBal = (srvUpdatedBal && Number.isFinite(Number(srvUpdatedBal.liveBal)))
         ? Number(srvUpdatedBal.liveBal)
         : NaN;
+      var appliedKey='qx_applied_dep_ops_'+uKey(email);
+      var appliedOps={};
+      try{ appliedOps=JSON.parse(localStorage.getItem(appliedKey)||'{}')||{}; }catch(_eOps){ appliedOps={}; }
       if(!Number.isFinite(targetLiveBal)){
         var lBals=_loadLocalBalancesMap(), uK=uKey(email);
         var localUsersList=getUsers()||[];
         var luMatch=localUsersList.find(function(u){ return normalizeLoginEmail(u.email)===email; });
-        var baseLive=Number.isFinite(Number(lBals[uK]&&lBals[uK].liveBal))
-          ? Number(lBals[uK].liveBal)
-          : (luMatch ? Number(luMatch.liveBal)||0 : 0);
-        if(status==='approved' && tp==='deposit') targetLiveBal=Math.round((baseLive+creditAmt)*100)/100;
-        else if(status==='rejected' && tp==='withdrawal') targetLiveBal=Math.round((baseLive+amt)*100)/100;
-        else targetLiveBal=baseLive;
+        var savedLiveDirect=_getSavedLiveBalance(email, NaN);
+        var baseLive=Number.isFinite(savedLiveDirect)
+          ? savedLiveDirect
+          : (Number.isFinite(Number(lBals[uK]&&lBals[uK].liveBal))
+            ? Number(lBals[uK].liveBal)
+            : (luMatch ? Number(luMatch.liveBal)||0 : 0));
+        if(curEmail && curEmail===email && Number.isFinite(Number(S.bals&&S.bals.live))){
+          baseLive=Math.max(baseLive, Number(S.bals.live)||0);
+        }
+        if(status==='approved' && tp==='deposit' && !appliedOps[txId]){
+          targetLiveBal=Math.round((baseLive+creditAmt)*100)/100;
+        }else if(status==='rejected' && tp==='withdrawal' && !appliedOps[txId]){
+          targetLiveBal=Math.round((baseLive+amt)*100)/100;
+        }else{
+          targetLiveBal=baseLive;
+        }
       }
-      _saveLocalUserBalance(email, targetLiveBal, (srvUpdatedBal&&Number.isFinite(Number(srvUpdatedBal.demoBal)))?Number(srvUpdatedBal.demoBal):undefined, now);
+      if((status==='approved' && tp==='deposit') || (status==='rejected' && tp==='withdrawal')){
+        appliedOps[txId]=now;
+        try{ localStorage.setItem(appliedKey, JSON.stringify(appliedOps)); }catch(_eSaveOps){}
+      }
+      var effectiveAdminTs=(srvUpdatedBal && Number(srvUpdatedBal.adminCreditedAt)) || (srvUpdatedBal && Number(srvUpdatedBal.liveBalUpdatedAt)) || now;
+      _saveLocalUserBalance(email, targetLiveBal, (srvUpdatedBal&&Number.isFinite(Number(srvUpdatedBal.demoBal)))?Number(srvUpdatedBal.demoBal):undefined, effectiveAdminTs);
       _updateLocalUserRecord(email, function(rec){
         rec.liveBal=targetLiveBal;
         if(status==='approved' && tp==='deposit') rec.hadDeposit=true;
         return rec;
       });
+      _markAdminLocalLiveBalance(email, targetLiveBal, effectiveAdminTs, status==='approved' && tp==='deposit');
     }
 
     var localIdx=(S.transactions||[]).findIndex(function(t){ return String(t.id)===txId; });
     if(localIdx>=0) S.transactions[localIdx].status=status;
-    var curEmail=normalizeLoginEmail(STORE.currentUserEmail||STORE.loggedIn||'');
     if(curEmail && email && curEmail===email){
-      if(srvUpdatedBal && Number.isFinite(Number(srvUpdatedBal.liveBal))){
+      if(Number.isFinite(targetLiveBal)){
+        S.bals.live=targetLiveBal;
+      }else if(srvUpdatedBal && Number.isFinite(Number(srvUpdatedBal.liveBal))){
         S.bals.live=Number(srvUpdatedBal.liveBal);
-      }else{
-        if(status==='approved' && tp==='deposit'){ S.bals.live=Math.round((Number(S.bals.live||0)+creditAmt)*100)/100; S.hadDeposit=true; }
-        else if(status==='rejected' && tp==='withdrawal'){ S.bals.live=Math.round((Number(S.bals.live||0)+amt)*100)/100; }
       }
       if(status==='approved' && tp==='deposit') S.hadDeposit=true;
-      STORE.liveBal=S.bals.live; STORE.liveBalUpdatedAt=now; STORE.balanceUpdatedAt=now; STORE.hadDeposit=S.hadDeposit;
+      var curStamp=(srvUpdatedBal && (Number(srvUpdatedBal.adminCreditedAt)||Number(srvUpdatedBal.liveBalUpdatedAt))) || now;
+      STORE.liveBal=S.bals.live;
+      STORE.liveBalUpdatedAt=Math.max(Number(STORE.liveBalUpdatedAt)||0, curStamp);
+      STORE.balanceUpdatedAt=Math.max(Number(STORE.balanceUpdatedAt)||0, curStamp);
+      STORE.adminBalUpdatedAt=Math.max(Number(STORE.adminBalUpdatedAt)||0, curStamp);
+      STORE.hadDeposit=S.hadDeposit;
       _savePaymentHistoryCache(curEmail, S.transactions);
       saveS();
       updateBal();
@@ -13224,11 +13340,34 @@ async function _syncUserFromServer(email){
   var key=uKey(norm);
   try{
     var res=await _qxApi('/api/user/'+key,'GET',null,false);
+    if(res.status===401){
+      var recovered=await _ensureUserServerSession(norm);
+      if(recovered) res=await _qxApi('/api/user/'+key,'GET',null,false);
+    }
     if(res.status===403 && res.data && res.data.removed){
       _activateDeviceRemovalLock(norm, res.data);
       return false;
     }
-    if(!res.ok || !res.data || !res.data.ok) return false;
+    if(!res.ok || !res.data || !res.data.ok){
+      try{
+        var sKey='qx_store_'+norm.replace(/[^a-z0-9]/gi,'_').toLowerCase();
+        var sObj=JSON.parse(localStorage.getItem(sKey)||'null');
+        if(sObj && Number(sObj.adminBalUpdatedAt||0)>Number(STORE.adminBalUpdatedAt||0) && Number.isFinite(Number(sObj.liveBal))){
+          var activeFallback=normalizeLoginEmail(STORE.currentUserEmail||STORE.loggedIn||'');
+          if(activeFallback && activeFallback===norm){
+            S.bals.live=Number(sObj.liveBal);
+            STORE.liveBal=S.bals.live;
+            STORE.liveBalUpdatedAt=Math.max(Number(STORE.liveBalUpdatedAt)||0, Number(sObj.liveBalUpdatedAt)||Number(sObj.adminBalUpdatedAt)||0);
+            STORE.adminBalUpdatedAt=Number(sObj.adminBalUpdatedAt)||0;
+            if(sObj.hadDeposit===true) S.hadDeposit=true;
+            STORE.hadDeposit=S.hadDeposit;
+            saveStore(STORE);
+            try{ updateBal(); updateWithdrawalSection(); renderPaymentsPage(); renderWithdrawalRecent(); }catch(_eFbUi){}
+          }
+        }
+      }catch(_eLocalSyncFallback){}
+      return false;
+    }
     var activeMe=normalizeLoginEmail(STORE.currentUserEmail||STORE.loggedIn||'');
     if(!activeMe || activeMe!==norm) return false;
 
@@ -13260,21 +13399,29 @@ async function _syncUserFromServer(email){
     if(d.balance){
       var srvLive=Number(d.balance.liveBal), srvDemo=Number(d.balance.demoBal);
       var srvLiveTs=Math.max(Number(d.balance.liveBalUpdatedAt)||0, Number(d.balance.balanceUpdatedAt)||0);
+      var srvAdminTs=Number(d.balance.adminCreditedAt || (d.balance.source==='admin' ? srvLiveTs : 0)) || 0;
       var srvDemoTs=Math.max(Number(d.balance.demoBalUpdatedAt)||0, Number(d.balance.balanceUpdatedAt)||0);
-      var localLiveTs=Math.max(Number(STORE.liveBalUpdatedAt)||0, Number(STORE.balanceUpdatedAt)||0);
-      var entryBusy=(Number(window.__qxEntryBalanceOpsInFlight)||0)>0 || (Number(window.__qxBalanceMutationsInFlight)||0)>0 || (S.openTrades||[]).length>0;
-      if(!entryBusy && Number.isFinite(srvLive)){
-        var shouldApplyLive=(srvLiveTs > localLiveTs) || (d.balance.source==='admin' && srvLiveTs >= localLiveTs) || (STORE._authoritativeBalancesLoaded!==true && srvLiveTs >= localLiveTs);
+      var localLiveTs=Number(STORE.liveBalUpdatedAt)||0;
+      var localAdminTs=Number(STORE.adminBalUpdatedAt)||0;
+      var hasOpenLiveTrade=(S.openTrades||[]).some(function(t){ return t && t.status==='open' && !t.isDemo && String(t.acc||'live')!=='demo'; });
+      var liveEntryBusy=(Number(window.__qxEntryBalanceOpsInFlight)||0)>0 || (Number(window.__qxBalanceMutationsInFlight)||0)>0 || hasOpenLiveTrade;
+      var hasOpenDemoTrade=(S.openTrades||[]).some(function(t){ return t && t.status==='open' && (t.isDemo===true || String(t.acc||'')==='demo'); });
+      var demoEntryBusy=(Number(window.__qxEntryBalanceOpsInFlight)||0)>0 || (Number(window.__qxBalanceMutationsInFlight)||0)>0 || hasOpenDemoTrade;
+      if(!liveEntryBusy && Number.isFinite(srvLive)){
+        var shouldApplyLive=(srvAdminTs > localAdminTs) || (srvLiveTs > localLiveTs) || (d.balance.source==='admin' && srvLiveTs >= localLiveTs) || (STORE._authoritativeBalancesLoaded!==true && srvLiveTs >= localLiveTs);
         if(shouldApplyLive){
           S.bals.live=srvLive;
           STORE.liveBal=srvLive;
-          STORE.liveBalUpdatedAt=srvLiveTs;
+          STORE.liveBalUpdatedAt=Math.max(localLiveTs, srvLiveTs);
+          if(srvAdminTs>0) STORE.adminBalUpdatedAt=Math.max(localAdminTs, srvAdminTs);
           STORE.balanceUpdatedAt=Math.max(Number(STORE.balanceUpdatedAt)||0, srvLiveTs);
-          _persistLiveBalance(norm, srvLive, srvLiveTs);
-          _saveLocalUserBalance(norm, srvLive, srvDemo, srvLiveTs);
+          _persistLiveBalance(norm, srvLive, STORE.liveBalUpdatedAt);
+          _saveLocalUserBalance(norm, srvLive, srvDemo, STORE.liveBalUpdatedAt);
+          _markAdminLocalLiveBalance(norm, srvLive, STORE.liveBalUpdatedAt, S.hadDeposit===true);
+          try{ _updateLocalUserRecord(norm, function(rec){ rec.liveBal=srvLive; if(S.hadDeposit) rec.hadDeposit=true; return rec; }); }catch(_eLU){}
         }
       }
-      if(!entryBusy && Number.isFinite(srvDemo) && srvDemoTs >= (Number(STORE.demoBalUpdatedAt)||0)){
+      if(!demoEntryBusy && Number.isFinite(srvDemo) && srvDemoTs > (Number(STORE.demoBalUpdatedAt)||0)){
         S.bals.demo=srvDemo;
         STORE.demoBal=srvDemo;
         STORE.demoBalUpdatedAt=srvDemoTs;
@@ -13317,7 +13464,7 @@ function _startUserSyncPolling(email){
     if(!activeMe) return;
     if(document.getElementById('adm')?.classList.contains('open')) return;
     _syncUserFromServer(activeMe).catch(function(){});
-  }, 5000);
+  }, 3000);
 }
 async function _sbSaveUserDataNow(email){
   if(!email) email = STORE.currentUserEmail || STORE.loggedIn;
@@ -13327,14 +13474,15 @@ async function _sbSaveUserDataNow(email){
   try{
     var lBalSync = isMe ? S.bals.live : (parseFloat(STORE.liveBal)||0);
     var dBalSync = isMe ? S.bals.demo : (Number.isFinite(Number(STORE.demoBal)) ? Number(STORE.demoBal) : 10000);
-    var balTsSync = Math.max(Number(STORE.liveBalUpdatedAt)||0, Number(STORE.balanceUpdatedAt)||0);
-    _saveLocalUserBalance(email, lBalSync, dBalSync, balTsSync || Date.now());
-    _qxApi('/api/user/'+uKey(email)+'/sync','POST',{
+    var liveTsSync = Number(STORE.liveBalUpdatedAt)||0;
+    _saveLocalUserBalance(email, lBalSync, dBalSync, liveTsSync || Date.now());
+    var syncPayload={
       liveBal: lBalSync,
       demoBal: dBalSync,
-      liveBalUpdatedAt: balTsSync,
+      liveBalUpdatedAt: liveTsSync,
       demoBalUpdatedAt: Number(STORE.demoBalUpdatedAt)||0,
       balanceUpdatedAt: Number(STORE.balanceUpdatedAt)||0,
+      knownAdminBalTs: Number(STORE.adminBalUpdatedAt)||0,
       wins: S.wins||0,
       losses: S.losses||0,
       hadDeposit: S.hadDeposit===true,
@@ -13347,7 +13495,26 @@ async function _sbSaveUserDataNow(email){
       profileUpdatedAt: Number(STORE.profileUpdatedAt)||0,
       verified: STORE.verified===true,
       selfieVerified: STORE.selfieVerified===true
-    },false).catch(function(){});
+    };
+    _qxApi('/api/user/'+uKey(email)+'/sync','POST',syncPayload,false).then(async function(syncRes){
+      if(syncRes && syncRes.status===401){
+        var okSess=await _ensureUserServerSession(email);
+        if(okSess) syncRes=await _qxApi('/api/user/'+uKey(email)+'/sync','POST',syncPayload,false);
+      }
+      if(syncRes && syncRes.ok && syncRes.data && syncRes.data.balance && isMe){
+        var sb=syncRes.data.balance;
+        var sbAdminTs=Number(sb.adminCreditedAt||0);
+        if(sbAdminTs>Number(STORE.adminBalUpdatedAt||0) && Number.isFinite(Number(sb.liveBal))){
+          S.bals.live=Number(sb.liveBal);
+          STORE.liveBal=S.bals.live;
+          STORE.liveBalUpdatedAt=Math.max(Number(STORE.liveBalUpdatedAt)||0, Number(sb.liveBalUpdatedAt)||sbAdminTs);
+          STORE.adminBalUpdatedAt=sbAdminTs;
+          _persistLiveBalance(email, S.bals.live, STORE.liveBalUpdatedAt);
+          saveStore(STORE);
+          try{ updateBal(); updateWithdrawalSection(); }catch(_eSyncBalUi){}
+        }
+      }
+    }).catch(function(){});
   }catch(_eSrvSync){}
   if(!fbDb || _fbRtdbAlive === false) return;
   var me = STORE.currentUserEmail || STORE.loggedIn || '';
@@ -14086,6 +14253,10 @@ async function sbSaveTxGlobal(tx){
   _saveGlobalLocalTx(row);
   try{
     var postRes=await _qxApi('/api/tx','POST',row,false);
+    if(postRes.status===401 && email){
+      var okSessTx=await _ensureUserServerSession(email);
+      if(okSessTx) postRes=await _qxApi('/api/tx','POST',row,false);
+    }
     if(postRes.ok && postRes.data && postRes.data.balance && email){
       _saveLocalUserBalance(email, postRes.data.balance.liveBal, postRes.data.balance.demoBal, postRes.data.balance.balanceUpdatedAt);
     }

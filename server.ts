@@ -47,6 +47,7 @@ interface StoredBalance {
   liveBalUpdatedAt: number;
   demoBalUpdatedAt: number;
   balanceUpdatedAt: number;
+  adminCreditedAt?: number;
   source: string;
   updatedAt: number;
   ops?: Record<string, Record<string, unknown>>;
@@ -120,7 +121,32 @@ const PRIMARY_DATA_DIR = path.resolve(process.cwd(), '.data');
 const TMP_DATA_DIR = path.resolve('/tmp', 'quotex-data');
 let activeDataDir = PRIMARY_DATA_DIR;
 const DB_FILE_NAME = 'quotex-db.json';
-const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+
+function resolveSessionSecret(): string {
+  const envSecret = String(process.env.SESSION_SECRET || '').trim();
+  if (envSecret) return envSecret;
+  const dirs = [PRIMARY_DATA_DIR, TMP_DATA_DIR];
+  for (const dir of dirs) {
+    try {
+      const f = path.resolve(dir, 'session-secret.key');
+      if (fs.existsSync(f)) {
+        const saved = fs.readFileSync(f, 'utf8').trim();
+        if (saved.length >= 32) return saved;
+      }
+    } catch {}
+  }
+  const fresh = crypto.randomBytes(32).toString('hex');
+  for (const dir of dirs) {
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.resolve(dir, 'session-secret.key'), fresh, { encoding: 'utf8', mode: 0o600 });
+      return fresh;
+    } catch {}
+  }
+  return fresh;
+}
+
+const SESSION_SECRET = resolveSessionSecret();
 
 const DEFAULT_ADMIN_USER_DIGESTS = [
   sha256Hex('limonabc123'),
@@ -749,22 +775,31 @@ async function startServer(): Promise<void> {
 
     db.users[key] = userRecord;
     db.referralCodes[ownRef] = { email, userKey: key, createdAt: now };
+    const prevBal = db.balances[key];
+    const effectiveLiveBal = prevBal
+      ? Math.max(Number(prevBal.liveBal) || 0, startLiveBal)
+      : startLiveBal;
+    const effectiveDemoBal = prevBal && Number.isFinite(Number(prevBal.demoBal))
+      ? Number(prevBal.demoBal)
+      : startDemoBal;
     db.balances[key] = {
-      liveBal: startLiveBal,
-      demoBal: startDemoBal,
-      liveBalUpdatedAt: now,
-      demoBalUpdatedAt: now,
-      balanceUpdatedAt: now,
-      source: 'registration',
+      ...(prevBal || {}),
+      liveBal: effectiveLiveBal,
+      demoBal: effectiveDemoBal,
+      liveBalUpdatedAt: prevBal ? Math.max(Number(prevBal.liveBalUpdatedAt) || 0, now) : now,
+      demoBalUpdatedAt: prevBal ? Math.max(Number(prevBal.demoBalUpdatedAt) || 0, now) : now,
+      balanceUpdatedAt: prevBal ? Math.max(Number(prevBal.balanceUpdatedAt) || 0, now) : now,
+      adminCreditedAt: prevBal?.adminCreditedAt || 0,
+      source: prevBal?.source || 'registration',
       updatedAt: now,
     };
     db.usersData[key] = {
       email,
       updated_at: createdAtIso,
       payload: {
-        liveBal: startLiveBal,
-        demoBal: startDemoBal,
-        hadDeposit: false,
+        liveBal: effectiveLiveBal,
+        demoBal: effectiveDemoBal,
+        hadDeposit: Boolean(prevBal && effectiveLiveBal > startLiveBal),
         wins: 0,
         losses: 0,
         userId,
@@ -892,7 +927,15 @@ async function startServer(): Promise<void> {
       saveDb();
     }
 
-    const bal = db.balances[key] || { liveBal: 0, demoBal: 10000 };
+    const bal = db.balances[key] || {
+      liveBal: 0,
+      demoBal: 10000,
+      liveBalUpdatedAt: 0,
+      demoBalUpdatedAt: 0,
+      balanceUpdatedAt: 0,
+      adminCreditedAt: 0,
+      source: 'login',
+    };
     const token = signSession({ role: 'user', email, key });
     setSessionCookie(res, req, 'qx_sess', token);
     res.json({
@@ -901,6 +944,11 @@ async function startServer(): Promise<void> {
       userId: user.userId,
       liveBal: Number(bal.liveBal) || 0,
       demoBal: Number.isFinite(Number(bal.demoBal)) ? Number(bal.demoBal) : 10000,
+      liveBalUpdatedAt: Number(bal.liveBalUpdatedAt) || 0,
+      demoBalUpdatedAt: Number(bal.demoBalUpdatedAt) || 0,
+      balanceUpdatedAt: Number(bal.balanceUpdatedAt) || 0,
+      adminCreditedAt: Number(bal.adminCreditedAt) || 0,
+      balanceSource: bal.source || 'login',
       referralCode: user.referralCode || '',
       token,
     });
@@ -1077,6 +1125,7 @@ async function startServer(): Promise<void> {
           liveBalUpdatedAt: now,
           demoBalUpdatedAt: now,
           balanceUpdatedAt: now,
+          adminCreditedAt: 0,
           source: 'admin',
           updatedAt: now,
           tradeOps: Object.create(null),
@@ -1087,20 +1136,29 @@ async function startServer(): Promise<void> {
           bal.liveBal = Math.round((Number(bal.liveBal || 0) + delta) * 100) / 100;
           bal.liveBalUpdatedAt = now;
           bal.balanceUpdatedAt = now;
+          bal.adminCreditedAt = now;
           bal.updatedAt = now;
           bal.source = 'admin';
           tradeOps[opKey] = { delta, acc: 'live', at: now, by: 'limonabc123' };
           db.balances[key] = bal;
         }
-        if (db.usersData[key]?.payload) {
-          db.usersData[key].payload.liveBal = db.balances[key].liveBal;
-          db.usersData[key].payload.liveBalUpdatedAt = now;
-          db.usersData[key].payload.balanceUpdatedAt = now;
-          db.usersData[key].payload.balanceSource = 'admin';
-          if (status === 'approved' && tp === 'deposit') {
-            db.usersData[key].payload.hadDeposit = true;
-          }
-        }
+        const prevUserData = db.usersData[key];
+        const prevPayload = (prevUserData && prevUserData.payload) || Object.create(null);
+        db.usersData[key] = {
+          email: prevUserData?.email || email,
+          updated_at: new Date(now).toISOString(),
+          payload: {
+            ...prevPayload,
+            liveBal: db.balances[key].liveBal,
+            demoBal: db.balances[key].demoBal,
+            liveBalUpdatedAt: now,
+            balanceUpdatedAt: now,
+            adminCreditedAt: db.balances[key].adminCreditedAt || now,
+            balanceSource: 'admin',
+            hadDeposit: status === 'approved' && tp === 'deposit' ? true : Boolean(prevPayload.hadDeposit),
+            updatedAt: now,
+          },
+        };
         if (status === 'approved' && tp === 'deposit' && email) {
           creditReferralRewardForFirstDeposit(email);
         }
@@ -1199,6 +1257,7 @@ async function startServer(): Promise<void> {
       if (Number.isFinite(nextLive) && nextLive >= 0) {
         bal.liveBal = Math.round(nextLive * 100) / 100;
         bal.liveBalUpdatedAt = now;
+        bal.adminCreditedAt = now;
       }
       if (Number.isFinite(nextDemo) && nextDemo >= 0) {
         bal.demoBal = Math.round(nextDemo * 100) / 100;
@@ -1208,12 +1267,23 @@ async function startServer(): Promise<void> {
       bal.updatedAt = now;
       bal.source = 'admin';
       db.balances[key] = bal;
-      if (db.usersData[key]?.payload) {
-        db.usersData[key].payload.liveBal = bal.liveBal;
-        db.usersData[key].payload.demoBal = bal.demoBal;
-        db.usersData[key].payload.balanceUpdatedAt = now;
-        db.usersData[key].payload.balanceSource = 'admin';
-      }
+      const prevUserData = db.usersData[key];
+      const prevPayload = (prevUserData && prevUserData.payload) || Object.create(null);
+      db.usersData[key] = {
+        email: prevUserData?.email || user.email,
+        updated_at: new Date(now).toISOString(),
+        payload: {
+          ...prevPayload,
+          liveBal: bal.liveBal,
+          demoBal: bal.demoBal,
+          liveBalUpdatedAt: bal.liveBalUpdatedAt,
+          demoBalUpdatedAt: bal.demoBalUpdatedAt,
+          balanceUpdatedAt: now,
+          adminCreditedAt: Number(bal.adminCreditedAt || 0),
+          balanceSource: 'admin',
+          updatedAt: now,
+        },
+      };
     } else {
       res.status(400).json({ ok: false, error: 'Unsupported action.' });
       return;
@@ -1269,25 +1339,32 @@ async function startServer(): Promise<void> {
     }
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const now = Date.now();
-    const incomingBalTs = Math.max(Number(body.liveBalUpdatedAt) || 0, Number(body.balanceUpdatedAt) || 0);
+    const incomingLiveTs = Number(body.liveBalUpdatedAt) || 0;
+    const incomingBalTs = Math.max(incomingLiveTs, Number(body.balanceUpdatedAt) || 0);
+    const knownAdminBalTs = Number(body.knownAdminBalTs || 0);
     const curBal = db.balances[key] || {
       liveBal: 0,
       demoBal: 10000,
       liveBalUpdatedAt: 0,
       demoBalUpdatedAt: 0,
       balanceUpdatedAt: 0,
+      adminCreditedAt: 0,
       source: 'user',
       updatedAt: now,
     };
 
+    const serverAdminCreditedAt = Number(curBal.adminCreditedAt || 0);
+    const clientKnowsAdminCredit = serverAdminCreditedAt <= 0 || knownAdminBalTs >= serverAdminCreditedAt;
     if (
+      clientKnowsAdminCredit &&
       Number.isFinite(Number(body.liveBal)) &&
       Number(body.liveBal) >= 0 &&
-      incomingBalTs > Number(curBal.liveBalUpdatedAt || 0)
+      incomingLiveTs > Number(curBal.liveBalUpdatedAt || 0) &&
+      (curBal.source !== 'admin' || incomingLiveTs > serverAdminCreditedAt)
     ) {
       curBal.liveBal = Math.round(Number(body.liveBal) * 100) / 100;
-      curBal.liveBalUpdatedAt = incomingBalTs;
-      curBal.balanceUpdatedAt = Math.max(curBal.balanceUpdatedAt, incomingBalTs);
+      curBal.liveBalUpdatedAt = incomingLiveTs;
+      curBal.balanceUpdatedAt = Math.max(curBal.balanceUpdatedAt, incomingLiveTs);
       curBal.source = 'user';
     }
     if (Number.isFinite(Number(body.demoBal)) && Number(body.demoBal) >= 0) {
@@ -1324,6 +1401,8 @@ async function startServer(): Promise<void> {
         liveBalUpdatedAt: curBal.liveBalUpdatedAt,
         demoBalUpdatedAt: curBal.demoBalUpdatedAt,
         balanceUpdatedAt: curBal.balanceUpdatedAt,
+        adminCreditedAt: Number(curBal.adminCreditedAt || 0),
+        balanceSource: curBal.source || 'user',
         wins: Number.isFinite(Number(body.wins)) ? Number(body.wins) : Number(prevPayload.wins) || 0,
         losses: Number.isFinite(Number(body.losses)) ? Number(body.losses) : Number(prevPayload.losses) || 0,
         hadDeposit: Boolean(prevPayload.hadDeposit || body.hadDeposit),
