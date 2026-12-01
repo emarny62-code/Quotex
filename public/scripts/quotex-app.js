@@ -521,10 +521,11 @@ function saveTradeBalanceSnapshot(){
     if(!email || !S || !S.bals) return;
     var open=(S.openTrades||[]).filter(function(t){return t&&t.status==='open';}).map(function(t){
       return {
-        id:String(t.id),dir:t.dir||'',acc:t.acc||'live',isDemo:t.isDemo===true,
+        id:String(t.id),dir:t.dir||'',acc:t.acc||'live',isDemo:t.isDemo===true||String(t.acc||'live')==='demo',
         amount:Number(t.amount)||0,price:Number(t.price)||0,entryPrice:Number(t.entryPrice||t.price)||0,
         asset:t.asset||'',pay:Number(t.pay)||0,status:'open',userEmail:t.userEmail||email,
         openedAt:t.openedAt||'',openedAtMs:Number(t.openedAtMs)||0,
+        timeframe:String(t.timeframe||'1m'),
         entryCandleTime:Number(t.entryCandleTime)||0,endTime:Number(t.endTime)||0,endTimeMs:Number(t.endTimeMs)||0,
         durationSec:Number(t.durationSec)||0,openTime:Number(t.openTime)||0
       };
@@ -638,22 +639,22 @@ async function _restoreRefreshSafeBalance(email){
 
 function restoreTradeBalanceSnapshot(){
   try{
-    var email=(STORE.currentUserEmail||STORE.loggedIn||'').toLowerCase();
+    var email=_canonEmail(STORE.currentUserEmail||STORE.loggedIn||'');
     if(!email || !S) return false;
-    var key='qx_trade_balance_'+email.replace(/[^a-z0-9]/gi,'_');
-    var raw=localStorage.getItem(key);
+    var raw=_readItemWithLegacySlug('qx_trade_balance_', email);
     if(!raw) return false;
     var snap=JSON.parse(raw);
     if(!snap) return false;
-    var now=Math.floor(Date.now()/1000);
-    // IMPORTANT: this journal is for OPEN TRADES only. Balance is never restored
-    // from this local snapshot because qx_user_balances is the single durable
-    // source of truth. This prevents an old $8.11 snapshot from replacing a
-    // current Firebase balance such as $5.50 after refresh/login.
+    var nowMs=Date.now();
+    var graceCutoffMs=nowMs - 15*60*1000;
+    // IMPORTANT: this journal is for OPEN TRADES only. Keep recently-expired
+    // unsettled trades (within 15 min) so refresh settles them cleanly instead of dropping them.
     var snapTrades=Array.isArray(snap.trades)?snap.trades.filter(function(t){
-      return t && t.status==='open' && t.id && !_isCancelledTrade(t.id) && Number(t.endTime||0)>now;
+      if(!t || t.status!=='open' || !t.id || _isCancelledTrade(t.id) || _isClosedTradeId(t.id)) return false;
+      var deadline=Number(t.endTimeMs||0)||(Number(t.endTime||0)*1000);
+      return !deadline || deadline > graceCutoffMs;
     }):[];
-    var current=(S.openTrades||[]).filter(function(t){return t&&t.status==='open'&&!_isCancelledTrade(t.id);});
+    var current=(S.openTrades||[]).filter(function(t){return t&&t.status==='open'&&!_isCancelledTrade(t.id)&&!_isClosedTradeId(t.id);});
     var byId={};
     current.forEach(function(t){byId[String(t.id)]=t;});
     snapTrades.forEach(function(t){ byId[String(t.id)]=Object.assign({},byId[String(t.id)]||{},t); });
@@ -1661,6 +1662,11 @@ function _flushStateBeforeUnload(){
         selectedAccUpdatedAt: Number(STORE.selectedAccUpdatedAt)||0,
         wins: S.wins||0,
         losses: S.losses||0,
+        openTrades: _serializeOpenTradesForSync(100),
+        closedTrades: _serializeClosedTradesForSync(100),
+        cancelledTradeIds: _loadCancelledTradeIds().slice(0,100),
+        dailyAnalytics: S.dailyAnalytics || null,
+        tradesUpdatedAt: Number(STORE.tradesUpdatedAt)||nowMs,
         hadDeposit: S.hadDeposit===true
       };
       fetch('/api/user/'+uKey(email)+'/sync', {
@@ -1683,40 +1689,159 @@ window.addEventListener('pagehide',_flushStateBeforeUnload);
 window.addEventListener('beforeunload',_flushStateBeforeUnload);
 
 // ── DURABLE OPEN-TRADE SNAPSHOT ──
-// Keep an in-progress entry independently from the general account payload.
-// This is intentionally written synchronously so a hard browser refresh cannot
-// erase the entry marker/count while Firebase is still bootstrapping.
+// Keep in-progress entries (both Live and Demo) independently from the general account payload.
+function _openTradeStorageKeyForEmail(email){
+  try{
+    var slug=_acctKeySlug(email);
+    return 'dolby_open_trades_'+(slug||'guest');
+  }catch(e){ return 'dolby_open_trades_guest'; }
+}
 function _openTradeStorageKey(){
   try{
-    var email=(STORE.currentUserEmail||STORE.loggedIn||'').toLowerCase();
-    return 'dolby_open_trades_'+(email?email.replace(/[^a-z0-9]/gi,'_'):'guest');
+    var email=STORE.currentUserEmail||STORE.loggedIn||'';
+    return _openTradeStorageKeyForEmail(email);
   }catch(e){ return 'dolby_open_trades_guest'; }
+}
+function _closedHistoryStorageKey(email){
+  try{
+    var slug=_acctKeySlug(email);
+    return 'dolby_closed_history_'+(slug||'guest');
+  }catch(e){ return 'dolby_closed_history_guest'; }
+}
+function _normalizeClosedTradeRecord(t, fallbackEmail){
+  if(!t || !t.id) return null;
+  var acc=(t.acc==='demo'||t.isDemo===true)?'demo':'live';
+  var amount=Number(t.amount)||0;
+  var pay=Number(t.pay!==undefined?t.pay:t.payout)||0;
+  var status=String(t.status||'loss').toLowerCase();
+  var refund=Number(t.refundAmount!==undefined?t.refundAmount:t.refund_amount)||0;
+  var closedMs=Number(t.closedAtMs||t.closed_at_ms||0)||0;
+  if(!closedMs && t.closedAt){ var p1=Date.parse(String(t.closedAt)); if(Number.isFinite(p1)&&p1>0) closedMs=p1; }
+  if(!closedMs && t.closed_at){ var p2=Date.parse(String(t.closed_at)); if(Number.isFinite(p2)&&p2>0) closedMs=p2; }
+  var openedMs=Number(t.openedAtMs||t.opened_at_ms||0)||0;
+  if(!openedMs && t.opened_at){ var po=Date.parse(String(t.opened_at)); if(Number.isFinite(po)&&po>0) openedMs=po; }
+  var profit=Number(t.profit!==undefined?t.profit:t.profit_loss);
+  if(!Number.isFinite(profit)){
+    profit=status==='cancelled'?(refund-amount):(status==='win'?(amount*(pay/100)):-amount);
+  }
+  return Object.assign({}, t, {
+    id:t.id,
+    acc:acc,
+    isDemo:(acc==='demo'),
+    asset:t.asset||'',
+    dir:t.dir||t.direction||'',
+    direction:t.dir||t.direction||'',
+    amount:amount,
+    price:Number(t.price||t.entryPrice||t.entry_price)||0,
+    entryPrice:Number(t.entryPrice||t.price||t.entry_price)||0,
+    closePrice:Number(t.closePrice!==undefined?t.closePrice:t.close_price)||0,
+    status:status,
+    pay:pay,
+    profit:profit,
+    payoutReturn:Number(t.payoutReturn)||(status==='win'?Math.round((amount*(1+pay/100))*100)/100:0),
+    refundAmount:refund,
+    cancelRefundRate:Number(t.cancelRefundRate!==undefined?t.cancelRefundRate:t.cancel_refund_rate)||0,
+    cancelled:Boolean(t.cancelled||status==='cancelled'),
+    userEmail:t.userEmail||t.user_email||fallbackEmail||'',
+    openedAt:t.openedAt||(openedMs?new Date(openedMs).toLocaleTimeString():''),
+    openedAtMs:openedMs,
+    closedAt:t.closedAt||(closedMs?new Date(closedMs).toLocaleTimeString():''),
+    closedAtMs:closedMs,
+    closed_at_ms:closedMs,
+    closedDate:t.closedDate||t.closed_date||(closedMs?new Date(closedMs).toLocaleDateString():'')
+  });
+}
+function _readClosedHistoryLocal(email){
+  var out=[], seen={};
+  try{
+    var em=_canonEmail(email||(typeof STORE!=='undefined'&&(STORE.currentUserEmail||STORE.loggedIn))||'');
+    if(!em) return out;
+    var s1=_acctKeySlug(em), s2=_rawEmailSlug(em);
+    var keys=['dolby_closed_history_'+s1];
+    if(s2 && s2!==s1) keys.push('dolby_closed_history_'+s2);
+    keys.forEach(function(k){
+      try{
+        var arr=JSON.parse(localStorage.getItem(k)||'[]');
+        if(Array.isArray(arr)){
+          arr.forEach(function(item){
+            var norm=_normalizeClosedTradeRecord(item, em);
+            if(norm && norm.id && !seen[String(norm.id)]){ seen[String(norm.id)]=1; out.push(norm); }
+          });
+        }
+      }catch(_e){}
+    });
+  }catch(e){}
+  return out;
+}
+function _sanitizeOpenTradeRec(t, email){
+  var acc=(t&&((t.acc==='demo')||(t.isDemo===true)))?'demo':'live';
+  return {
+    id:String(t.id),
+    dir:t.dir||'',
+    acc:acc,
+    isDemo:(acc==='demo'),
+    amount:Number(t.amount)||0,
+    price:Number(t.price)||0,
+    entryPrice:Number(t.entryPrice||t.price)||0,
+    asset:t.asset||'',
+    pay:Number(t.pay)||0,
+    status:'open',
+    userEmail:t.userEmail||email||'',
+    openedAt:t.openedAt||'',
+    openedAtMs:Number(t.openedAtMs)||Date.now(),
+    timeframe:String(t.timeframe||'1m'),
+    entryCandleTime:Number(t.entryCandleTime)||0,
+    endTime:Number(t.endTime)||0,
+    endTimeMs:Number(t.endTimeMs)||((Number(t.endTime)||0)*1000),
+    durationSec:Number(t.durationSec)||0,
+    openTime:Number(t.openTime)||0
+  };
+}
+function _serializeOpenTradesForSync(limit){
+  var email=_canonEmail((typeof STORE!=='undefined'&&(STORE.currentUserEmail||STORE.loggedIn))||'');
+  var maxN=Number(limit)||100;
+  var nowMs=Date.now(), graceCutoff=nowMs-15*60*1000;
+  return (typeof S!=='undefined'&&S&&Array.isArray(S.openTrades)?S.openTrades:[]).filter(function(t){
+    if(!t || t.status!=='open' || !t.id || _isCancelledTrade(t.id) || _isClosedTradeId(t.id)) return false;
+    var deadline=Number(t.endTimeMs||0)||(Number(t.endTime||0)*1000);
+    return !deadline || deadline>graceCutoff;
+  }).slice(0,maxN).map(function(t){ return _sanitizeOpenTradeRec(t, email); });
+}
+function _serializeClosedTradesForSync(limit){
+  var email=_canonEmail((typeof STORE!=='undefined'&&(STORE.currentUserEmail||STORE.loggedIn))||'');
+  var maxN=Number(limit)||100;
+  return (typeof S!=='undefined'&&S&&Array.isArray(S.closedTrades)?S.closedTrades:[])
+    .filter(function(t){ return t && t.id && (t.status==='win'||t.status==='loss'||t.status==='cancelled'); })
+    .slice(0,maxN)
+    .map(function(t){ return _normalizeClosedTradeRecord(t, email); })
+    .filter(Boolean);
 }
 function _saveOpenTradesDurable(){
   try{
-    var email=String(STORE.currentUserEmail||STORE.loggedIn||'').toLowerCase();
+    var email=_canonEmail(STORE.currentUserEmail||STORE.loggedIn||'');
     if(!email)return;
     var nowMs=Date.now();
-    var currentRows=(S&&Array.isArray(S.openTrades)?S.openTrades:[]).filter(function(t){return t&&t.status==='open'&&t.id&&t.isDemo!==true&&String(t.acc||'live')!=='demo';}).map(function(t){
-      return {id:String(t.id),dir:t.dir||'',acc:t.acc||'live',isDemo:t.isDemo===true,amount:Number(t.amount)||0,price:Number(t.price)||0,entryPrice:Number(t.entryPrice||t.price)||0,asset:t.asset||'',pay:Number(t.pay)||0,status:'open',userEmail:t.userEmail||email,openedAt:t.openedAt||'',openedAtMs:Number(t.openedAtMs)||nowMs,entryCandleTime:Number(t.entryCandleTime)||0,endTime:Number(t.endTime)||0,endTimeMs:Number(t.endTimeMs)||0,durationSec:Number(t.durationSec)||0,openTime:Number(t.openTime)||0};
-    });
+    var graceCutoff=nowMs-15*60*1000;
+    var currentRows=(S&&Array.isArray(S.openTrades)?S.openTrades:[]).filter(function(t){
+      return t&&t.status==='open'&&t.id&&!_isCancelledTrade(t.id)&&!_isClosedTradeId(t.id);
+    }).map(function(t){ return _sanitizeOpenTradeRec(t, email); });
     /* Refresh safety: a transient empty S.openTrades during bootstrap must not erase a still-running durable Entry. */
     var existing=[];
     try{
       var prev=_readDurableTradePayload();
       if(prev&&Array.isArray(prev.trades)) existing=prev.trades.filter(function(t){
-        if(!t||t.status!=='open'||!t.id||t.isDemo===true||String(t.acc||'live')==='demo'||_isCancelledTrade(t.id)||_isClosedTradeId(t.id))return false;
+        if(!t||t.status!=='open'||!t.id||_isCancelledTrade(t.id)||_isClosedTradeId(t.id))return false;
         var deadline=Number(t.endTimeMs||0)||(Number(t.endTime||0)*1000);
-        return !deadline||deadline>nowMs;
-      });
+        return !deadline||deadline>graceCutoff;
+      }).map(function(t){ return _sanitizeOpenTradeRec(t, email); });
     }catch(_ePrevDurable){}
     var byId=Object.create(null); existing.forEach(function(t){byId[String(t.id)]=t;}); currentRows.forEach(function(t){byId[String(t.id)]=t;});
     var rows=Object.keys(byId).map(function(k){return byId[k];}).filter(function(t){
       if(!t||t.status!=='open'||!t.id||_isCancelledTrade(t.id)||_isClosedTradeId(t.id))return false;
       var deadline=Number(t.endTimeMs||0)||(Number(t.endTime||0)*1000);
-      return !deadline||deadline>nowMs;
+      return !deadline||deadline>graceCutoff;
     });
-    var payload={version:4,savedAt:nowMs,revision:nowMs,email:email,trades:rows};
+    var payload={version:5,savedAt:nowMs,revision:nowMs,email:email,trades:rows};
     var key=_openTradeStorageKey();
     localStorage.setItem(key,JSON.stringify(payload)); localStorage.setItem(key+'_resume',JSON.stringify(payload));
     try{sessionStorage.setItem(key+'_resume',JSON.stringify(payload));}catch(_e){}
@@ -1724,10 +1849,16 @@ function _saveOpenTradesDurable(){
 }
 
 function _readDurableTradePayload(){
-  var key=_openTradeStorageKey(), candidates=[];
-  try{ var a=JSON.parse(localStorage.getItem(key)||'null'); if(a)candidates.push(a); }catch(e){}
-  try{ var b=JSON.parse(localStorage.getItem(key+'_resume')||'null'); if(b)candidates.push(b); }catch(e){}
-  try{ var c=JSON.parse(sessionStorage.getItem(key+'_resume')||'null'); if(c)candidates.push(c); }catch(e){}
+  var email=(typeof STORE!=='undefined'&&(STORE.currentUserEmail||STORE.loggedIn))||'';
+  var s1=_acctKeySlug(email)||'guest', s2=_rawEmailSlug(email);
+  var keys=['dolby_open_trades_'+s1];
+  if(s2 && s2!==s1) keys.push('dolby_open_trades_'+s2);
+  var candidates=[];
+  keys.forEach(function(key){
+    try{ var a=JSON.parse(localStorage.getItem(key)||'null'); if(a)candidates.push(a); }catch(e){}
+    try{ var b=JSON.parse(localStorage.getItem(key+'_resume')||'null'); if(b)candidates.push(b); }catch(e){}
+    try{ var c=JSON.parse(sessionStorage.getItem(key+'_resume')||'null'); if(c)candidates.push(c); }catch(e){}
+  });
   if(!candidates.length)return null;
   candidates.sort(function(x,y){return Number(y.revision||y.savedAt||0)-Number(x.revision||x.savedAt||0);});
   return candidates[0]||null;
@@ -1736,25 +1867,26 @@ function _loadOpenTradesDurable(){
   try{
     var d=_readDurableTradePayload();
     if(!d)return [];
-    var nowMs=Date.now();
+    var nowMs=Date.now(), graceCutoff=nowMs-15*60*1000;
     return Array.isArray(d.trades)?d.trades.filter(function(t){
       if(!t||t.status!=='open'||!t.id||_isCancelledTrade(t.id)||_isClosedTradeId(t.id))return false;
       var deadline=Number(t.endTimeMs||0)||(Number(t.endTime||0)*1000);
-      return !deadline||deadline>nowMs;
+      return !deadline||deadline>graceCutoff;
     }):[];
   }catch(e){return [];}
 }
 function _clearExpiredDurableTrades(){
   try{
     var rows=_loadOpenTradesDurable();
+    var key=_openTradeStorageKey();
     if(rows.length){
-      var key=_openTradeStorageKey(), payload={version:3,savedAt:Date.now(),revision:Date.now(),email:String(STORE.currentUserEmail||STORE.loggedIn||'').toLowerCase(),trades:rows};
+      var payload={version:5,savedAt:Date.now(),revision:Date.now(),email:_canonEmail(STORE.currentUserEmail||STORE.loggedIn||''),trades:rows};
       localStorage.setItem(key,JSON.stringify(payload));
       localStorage.setItem(key+'_resume',JSON.stringify(payload));
     }else{
-      localStorage.removeItem(_openTradeStorageKey());
-      localStorage.removeItem(_openTradeStorageKey()+'_resume');
-      try{sessionStorage.removeItem(_openTradeStorageKey()+'_resume');}catch(_e){}
+      localStorage.removeItem(key);
+      localStorage.removeItem(key+'_resume');
+      try{sessionStorage.removeItem(key+'_resume');}catch(_e){}
     }
   }catch(e){}
 }
@@ -1766,9 +1898,9 @@ function _remoteOpenTradeRef(email, id){
   return fbDb.ref('qx_open_trades/'+uKey(email)+'/'+String(id));
 }
 function _remoteOpenTradePayload(t,email){
-  return {id:String(t.id),user_email:String(email||t.userEmail||''),dir:t.dir||'',acc:t.acc||'live',isDemo:t.isDemo===true,
+  return {id:String(t.id),user_email:String(email||t.userEmail||''),dir:t.dir||'',acc:t.acc||'live',isDemo:t.isDemo===true||String(t.acc||'live')==='demo',
     amount:Number(t.amount)||0,price:Number(t.price)||0,entryPrice:Number(t.entryPrice||t.price)||0,asset:t.asset||'',pay:Number(t.pay)||0,
-    status:'open',openedAt:t.openedAt||'',openedAtMs:Number(t.openedAtMs)||0,entryCandleTime:Number(t.entryCandleTime)||0,
+    status:'open',openedAt:t.openedAt||'',openedAtMs:Number(t.openedAtMs)||0,timeframe:String(t.timeframe||'1m'),entryCandleTime:Number(t.entryCandleTime)||0,
     endTime:Number(t.endTime)||0,endTimeMs:Number(t.endTimeMs)||((Number(t.endTime)||0)*1000),durationSec:Number(t.durationSec)||0,openTime:Number(t.openTime)||0,updatedAt:Date.now()};
 }
 function _persistOpenTradeRemote(t,email){
@@ -1784,7 +1916,12 @@ function _removeOpenTradeRemote(tOrId,email){
   catch(e){return Promise.resolve(false);}
 }
 function _isClosedTradeId(id){
-  try{return (S&&Array.isArray(S.closedTrades)?S.closedTrades:[]).some(function(t){return t&&String(t.id)===String(id)&&(t.status==='win'||t.status==='loss'||t.status==='cancelled');});}catch(e){return false;}
+  try{
+    var sid=String(id);
+    if((S&&Array.isArray(S.closedTrades)?S.closedTrades:[]).some(function(t){return t&&String(t.id)===sid&&(t.status==='win'||t.status==='loss'||t.status==='cancelled');})) return true;
+    var localHist=_readClosedHistoryLocal();
+    return localHist.some(function(t){return t&&String(t.id)===sid&&(t.status==='win'||t.status==='loss'||t.status==='cancelled');});
+  }catch(e){return false;}
 }
 async function _loadRemoteOpenTrades(email){
   if(!fbDb||!email)return [];
@@ -1796,7 +1933,7 @@ async function _loadRemoteOpenTrades(email){
       var t=ch.val()||{};
       var end=Number(t.endTime||0), endMs=Number(t.endTimeMs||0)||(end*1000);
       if(t.status!=='open'||!t.id||_isCancelledTrade(t.id)||_isClosedTradeId(t.id))return;
-      if(endMs && endMs<=nowMs)return;
+      if(endMs && endMs<=nowMs-15*60*1000)return;
       out.push({id:t.id,dir:t.dir||'',acc:t.acc||'live',isDemo:t.isDemo===true,amount:Number(t.amount)||0,price:Number(t.price)||0,
         entryPrice:Number(t.entryPrice||t.price)||0,asset:t.asset||'',pay:Number(t.pay)||0,status:'open',userEmail:t.userEmail||email,
         openedAt:t.openedAt||'',openedAtMs:Number(t.openedAtMs)||0,entryCandleTime:Number(t.entryCandleTime)||0,endTime:end,endTimeMs:endMs,
@@ -1850,7 +1987,23 @@ let S = {
       return Array.isArray(legacy)?legacy:[];
     }catch(e){ return []; }
   })(),
-  closedTrades: (function(){ try{ return JSON.parse(STORE.closedTrades||'[]'); }catch(e){ return []; } })(),
+  closedTrades: (function(){
+    try{
+      var stored=JSON.parse(STORE.closedTrades||'[]');
+      var hist=_readClosedHistoryLocal(STORE.currentUserEmail||STORE.loggedIn||'');
+      var list=Array.isArray(stored)?stored:[];
+      if(hist.length){
+        var seen={}, merged=[];
+        list.concat(hist).forEach(function(t){
+          if(!t||!t.id) return;
+          var k=String(t.id);
+          if(!seen[k]){ seen[k]=1; merged.push(_normalizeClosedTradeRecord(t)||t); }
+        });
+        return merged.sort(function(a,b){return Number(b.closedAtMs||b.closed_at_ms||0)-Number(a.closedAtMs||a.closed_at_ms||0);}).slice(0,100);
+      }
+      return list;
+    }catch(e){ return []; }
+  })(),
   transactions: (function(){ try{ return JSON.parse(STORE.transactions||'[]'); }catch(e){ return []; } })(),
   accSwOpen: false,
   hadDeposit: STORE.hadDeposit==='true',
@@ -1910,8 +2063,8 @@ function saveS(){
   STORE.wins = S.wins;
   STORE.losses = S.losses;
   try{ ensureDailyAnalytics(); _persistDailyAnalytics(); }catch(e){}
-  STORE.closedTrades = JSON.stringify(S.closedTrades.slice(0,50));
-  STORE.openTrades = JSON.stringify(S.openTrades.slice(0,50));
+  STORE.closedTrades = JSON.stringify((S.closedTrades||[]).slice(0,100));
+  STORE.openTrades = JSON.stringify((S.openTrades||[]).slice(0,100));
   STORE.pendingTradeBalance = (S.openTrades||[]).length > 0;
   _saveOpenTradesDurable();
   STORE.transactions = JSON.stringify(S.transactions.slice(0,100));
@@ -5876,8 +6029,27 @@ function _renderTradeBoxResult(acc){
     '<button class="trade-box-result-close" type="button" aria-label="Close result" onclick="dismissTradeBoxResult('+JSON.stringify(String(t.id))+','+JSON.stringify(acc)+')">×</button>'+
     '</div>';
 }
-function _cancelledTradeKey(){ try{return 'dolby_cancelled_trades_'+String(STORE.currentUserEmail||STORE.loggedIn||'guest').replace(/[^a-z0-9]/gi,'_').toLowerCase();}catch(e){return 'dolby_cancelled_trades_guest';} }
-function _loadCancelledTradeIds(){ try{var a=JSON.parse(localStorage.getItem(_cancelledTradeKey())||'[]'); return Array.isArray(a)?a.map(String):[];}catch(e){return [];} }
+function _cancelledTradeKey(){
+  try{
+    var em=STORE.currentUserEmail||STORE.loggedIn||'';
+    var slug=_acctKeySlug(em);
+    return 'dolby_cancelled_trades_'+(slug||'guest');
+  }catch(e){return 'dolby_cancelled_trades_guest';}
+}
+function _loadCancelledTradeIds(){
+  try{
+    var em=STORE.currentUserEmail||STORE.loggedIn||'';
+    var s1=_acctKeySlug(em)||'guest', s2=_rawEmailSlug(em);
+    var out=[], seen={};
+    ['dolby_cancelled_trades_'+s1].concat(s2&&s2!==s1?['dolby_cancelled_trades_'+s2]:[]).forEach(function(k){
+      try{
+        var a=JSON.parse(localStorage.getItem(k)||'[]');
+        if(Array.isArray(a)) a.forEach(function(id){ var sid=String(id); if(!seen[sid]){ seen[sid]=1; out.push(sid); } });
+      }catch(_e){}
+    });
+    return out;
+  }catch(e){return [];}
+}
 function _rememberCancelledTrade(id){ try{var a=_loadCancelledTradeIds(); id=String(id); if(a.indexOf(id)<0)a.unshift(id); a=a.slice(0,100); localStorage.setItem(_cancelledTradeKey(),JSON.stringify(a));}catch(e){} }
 function _isCancelledTrade(id){ return _loadCancelledTradeIds().indexOf(String(id))>=0; }
 function _tradeOpenedMs(t){ var x=Number(t&&t.openedAtMs||0); if(x>0)return x; var sec=Number(t&&t.openTime||0); return sec>0 ? (sec<100000000000?sec*1000:sec) : 0; }
@@ -5967,18 +6139,17 @@ function _historyClosedMs(t){
 }
 function _tradeHistoryDayStart(){ var d=new Date(); d.setHours(0,0,0,0); return d.getTime(); }
 function _mergeClosedTradeHistory(){
-  // Refresh-safe history: never replace a newer local history with an older/partial
-  // Firebase payload. Merge by trade id, prefer the record with the newest close
-  // timestamp, and preserve useful fields that may be absent from older payloads.
+  // Refresh-safe history: merge both Live & Demo closed/cancelled trades by trade id,
+  // preferring the record with the newest close timestamp.
   var sources=[].slice.call(arguments), byId={};
   sources.forEach(function(list){
     if(!Array.isArray(list)) return;
-    list.forEach(function(t){
-      if(!t || !t.id || t.isDemo===true || String(t.acc||'live')==='demo') return;
+    list.forEach(function(raw){
+      if(!raw || !raw.id) return;
+      var t=_normalizeClosedTradeRecord(raw) || raw;
       var id=String(t.id), old=byId[id];
       if(!old){ byId[id]=Object.assign({},t); return; }
       var oldMs=_historyClosedMs(old), newMs=_historyClosedMs(t);
-      // Newer timestamp wins; if timestamps match, merge so fields are not lost.
       if(newMs>oldMs) byId[id]=Object.assign({},old,t);
       else byId[id]=Object.assign({},t,old);
     });
@@ -5994,20 +6165,18 @@ function _pruneClosedTradeHistory(){
   S.closedTrades=S.closedTrades.filter(function(t){
     var ms=_historyClosedMs(t);
     return ms>0 && ms>=cutoff;
-  }).sort(function(a,b){return _historyClosedMs(b)-_historyClosedMs(a);}).slice(0,50);
+  }).sort(function(a,b){return _historyClosedMs(b)-_historyClosedMs(a);}).slice(0,100);
 }
 function renderClosedTradesWidget(){
   var el=document.getElementById('closed-trade-list');
   if(!el)return;
   var acc=(S&&S.acc==='demo')?'demo':'live';
-  // Close/History: always show the latest 4 entries that were closed within the last 12 hours.
-  // Older entries are removed from the visible history automatically.
   var historyCutoff=_tradeHistoryDayStart();
   var arr=(S&&Array.isArray(S.closedTrades)?S.closedTrades:[]).filter(function(t){
     if(!t || (t.acc||'live')!==acc) return false;
     var closedMs=_historyClosedMs(t);
     return closedMs>0 && closedMs>=historyCutoff;
-  }).sort(function(a,b){return _historyClosedMs(b)-_historyClosedMs(a);}).slice(0,4);
+  }).sort(function(a,b){return _historyClosedMs(b)-_historyClosedMs(a);}).slice(0,100);
   var head=document.getElementById('closed-trade-head-count'); if(head) head.textContent=String(arr.length);
   if(!arr.length){ el.innerHTML='<div class="active-trade-empty">No closed trades</div>'; return; }
   var first=arr[0], firstWin=first.status==='win', firstAmt=Number(first.amount||0);
@@ -6089,8 +6258,9 @@ function handleCancelButtonClick(event,btn){
   return false;
 }
 function _persistClosedTradeDurable(tr, email){
-  if(!tr || tr.isDemo===true || String(tr.acc||'live')==='demo') return Promise.resolve(false);
-  if(!fbDb || !tr.id || !email) return Promise.resolve(false);
+  if(!tr || !tr.id) return Promise.resolve(false);
+  email=_canonEmail(email || tr.userEmail || (typeof STORE!=='undefined'&&(STORE.currentUserEmail||STORE.loggedIn)) || '');
+  if(!email) return Promise.resolve(false);
   var closedMs=Number(tr.closedAtMs||tr.closed_at_ms||0)||Date.now();
   var openedMs=Number(tr.openedAtMs||tr.opened_at_ms||0)||0;
   var amount=Number(tr.amount||0)||0;
@@ -6099,35 +6269,46 @@ function _persistClosedTradeDurable(tr, email){
   var direction=String(tr.dir||tr.direction||'');
   var entryPrice=Number(tr.entryPrice||tr.price||tr.entry_price||0)||0;
   var closePrice=Number(tr.closePrice||tr.close_price||0)||0;
+  var pay=Number(tr.pay!==undefined?tr.pay:tr.payout)||0;
+  var acc=(tr.acc==='demo'||tr.isDemo===true)?'demo':'live';
   var profit=Number(tr.profit);
-  if(!Number.isFinite(profit)) profit=status==='cancelled' ? refund-amount : (status==='win' ? amount*(Number(tr.pay||80)/100) : -amount);
+  if(!Number.isFinite(profit)) profit=status==='cancelled' ? refund-amount : (status==='win' ? amount*(pay/100) : -amount);
   var payload={
-    id:String(tr.id), user_email:email, asset:tr.asset||'', direction:direction,
-    amount:amount, entry_price:entryPrice, close_price:closePrice, status:status,
-    acc:tr.acc||'live', isDemo:(tr.acc||'live')==='demo', payout:Number(tr.pay||0)||0,
-    profit_loss:profit, refund_amount:refund, cancel_refund_rate:Number(tr.cancelRefundRate||0)||0,
+    id:String(tr.id), user_email:email, userEmail:email, asset:tr.asset||'',
+    dir:direction, direction:direction,
+    amount:amount, price:entryPrice, entryPrice:entryPrice, entry_price:entryPrice,
+    closePrice:closePrice, close_price:closePrice, status:status,
+    acc:acc, isDemo:(acc==='demo'), pay:pay, payout:pay,
+    profit:profit, profit_loss:profit,
+    payoutReturn:Number(tr.payoutReturn)||(status==='win'?Math.round((amount*(1+pay/100))*100)/100:0),
+    refundAmount:refund, refund_amount:refund,
+    cancelRefundRate:Number(tr.cancelRefundRate||0)||0, cancel_refund_rate:Number(tr.cancelRefundRate||0)||0,
+    cancelled:Boolean(tr.cancelled||status==='cancelled'),
+    openedAt:tr.openedAt||(openedMs?new Date(openedMs).toLocaleTimeString():''),
     opened_at:openedMs?new Date(openedMs).toISOString():(tr.openedAt||new Date().toISOString()),
-    opened_at_ms:openedMs, closed_at:tr.closedAt||new Date(closedMs).toISOString(),
-    closed_at_ms:closedMs, closed_date:tr.closedDate||new Date(closedMs).toLocaleDateString(),
+    openedAtMs:openedMs, opened_at_ms:openedMs,
+    closedAt:tr.closedAt||(closedMs?new Date(closedMs).toLocaleTimeString():''),
+    closed_at:tr.closedAt||new Date(closedMs).toISOString(),
+    closedAtMs:closedMs, closed_at_ms:closedMs,
+    closedDate:tr.closedDate||new Date(closedMs).toLocaleDateString(),
+    closed_date:tr.closedDate||new Date(closedMs).toLocaleDateString(),
     updated_at_ms:Date.now()
   };
-  // Keep a per-user history record as the authoritative refresh-safe source.
-  // The legacy qx_trades record is retained for compatibility with existing data.
+  // Always keep a durable local copy (Live & Demo) even when Firebase is not used.
+  try{
+    var lk=_closedHistoryStorageKey(email);
+    var rows=_readClosedHistoryLocal(email);
+    var idx=rows.findIndex(function(x){return x && String(x.id)===String(tr.id);});
+    if(idx>=0) rows[idx]=Object.assign({},rows[idx],payload); else rows.unshift(payload);
+    var cutoff=_tradeHistoryDayStart();
+    rows=rows.filter(function(x){return Number(x.closedAtMs||x.closed_at_ms||0)>=cutoff;}).slice(0,100);
+    localStorage.setItem(lk,JSON.stringify(rows));
+  }catch(_e){}
+  if(!fbDb || acc==='demo') return Promise.resolve(true);
   var userKey=uKey(email);
   var writes=[];
   writes.push(fbDb.ref('qx_trades/'+String(tr.id)).set(payload));
   writes.push(fbDb.ref('qx_trade_history/'+userKey+'/'+String(tr.id)).set(payload));
-  // Also keep a small local durable copy so an immediate hard refresh can render
-  // the just-closed trade before Firebase finishes its network write.
-  try{
-    var lk='dolby_closed_history_'+String(email).toLowerCase().replace(/[^a-z0-9]/gi,'_');
-    var raw=localStorage.getItem(lk), rows=[];
-    try{ rows=JSON.parse(raw||'[]'); if(!Array.isArray(rows)) rows=[]; }catch(_e){ rows=[]; }
-    var idx=rows.findIndex(function(x){return x && String(x.id)===String(tr.id);});
-    if(idx>=0) rows[idx]=Object.assign({},rows[idx],payload); else rows.unshift(payload);
-    rows=rows.filter(function(x){return Number(x.closed_at_ms||0)>=Date.now()-12*60*60*1000;}).slice(0,50);
-    localStorage.setItem(lk,JSON.stringify(rows));
-  }catch(_e){}
   return Promise.all(writes).then(function(){ return true; }).catch(function(e){ console.warn('[Trade] durable history save error:',e.message); return false; });
 }
 
@@ -6139,14 +6320,16 @@ function cancelTrade(tradeId){
   if(!_canCancelTrade(tr)){ toast('Cancel window closed — only the first 20 seconds are cancellable','down'); renderActiveTradesWidget(); return false; }
   _cancelBusy=true;
   var terms=_cancelTerms(tr), refund=terms.refund, tradeAcc=tr.acc||'live', amount=Number(tr.amount||0);
-  // Mark the trade cancelled before changing the balance so a Firebase listener
+  // Mark the trade cancelled before changing the balance so a sync listener
   // cannot resurrect the same open trade while the cancellation is being saved.
   tr.status='cancelled'; tr.cancelled=true; tr.cancelRefundRate=terms.rate; tr.refundAmount=refund;
   tr.closePrice=S.price; tr.closedAt=new Date().toLocaleTimeString(); tr.closedAtMs=Date.now(); tr.closedDate=new Date().toLocaleDateString();
   tr.profit=refund-amount;
   _rememberCancelledTrade(tr.id);
   S.openTrades.splice(idx,1);
-  try{localStorage.removeItem(_openTradeStorageKey()); localStorage.removeItem(_openTradeStorageKey()+'_resume');}catch(e){}
+  STORE.tradesUpdatedAt=Date.now();
+  // Keep all OTHER open trades intact in durable storage; only remove this cancelled trade.
+  _saveOpenTradesDurable();
   if(fbDb && typeof _removeOpenTradeRemote==='function') _removeOpenTradeRemote(tr.id,STORE.currentUserEmail||STORE.loggedIn);
   if(!Number.isFinite(Number(S.bals[tradeAcc])))S.bals[tradeAcc]=0;
   S.bals[tradeAcc]=Math.round((Number(S.bals[tradeAcc])+refund)*100)/100;
@@ -6162,12 +6345,11 @@ function cancelTrade(tradeId){
   // Remove any marker for this trade immediately.
   if(typeof openTradeMarkers!=='undefined' && Array.isArray(openTradeMarkers)) openTradeMarkers=openTradeMarkers.filter(function(m){return !m || !m.tradeRef || String(m.tradeRef.id)!==String(tr.id);});
   STORE.pendingTradeBalance=(S.openTrades||[]).length>0;
-  saveTradeBalanceSnapshot(); try{ _saveBalanceGuard(STORE.currentUserEmail||STORE.loggedIn); }catch(_eGuardCancel){} updateBal(); updateActiveTradesWidget(); renderTrades('all'); renderClosedTradesWidget(); saveS();
+  var _cancelEmail=_canonEmail(STORE.currentUserEmail||STORE.loggedIn||'');
+  if(_cancelEmail) _persistClosedTradeDurable(tr,_cancelEmail);
+  saveTradeBalanceSnapshot(); try{ _saveBalanceGuard(_cancelEmail); }catch(_eGuardCancel){} updateBal(); updateActiveTradesWidget(); renderTrades('all'); renderClosedTradesWidget(); saveS();
   if(fbDb){
-    var _cancelEmail=STORE.currentUserEmail||STORE.loggedIn;
     if(_cancelEmail && typeof _applyAuthoritativeBalanceDelta==='function'){
-      // Entry stake was already deducted when the trade was opened.
-      // Cancellation therefore credits ONLY the allowed refund, once.
       var _cancelOp='cancel:'+String(tr.id);
       _savePendingBalanceOp(_cancelEmail,tradeAcc,refund,_cancelOp);
       _applyAuthoritativeBalanceDelta(_cancelEmail,tradeAcc,refund,_cancelOp)
@@ -6182,13 +6364,9 @@ function cancelTrade(tradeId){
           }
         }).catch(function(e){console.warn('[TRADE] authoritative cancel refund:',e&&e.message||e);});
     }
-    // Persist the closed/cancelled trade in its own durable collection immediately.
-    // This prevents a fast refresh from showing an older Last History payload.
-    _persistClosedTradeDurable(tr,_cancelEmail);
   }
   if(typeof sbSaveUserData==='function'){
-    var _cEm=_canonEmail(STORE.currentUserEmail||STORE.loggedIn||'');
-    if(_cEm) sbSaveUserData(_cEm);
+    if(_cancelEmail) sbSaveUserData(_cancelEmail);
   }
   drawChart();
   _cancelBusy=false;
@@ -7066,6 +7244,7 @@ function placeTrade(dir){
     openTradeMarkers.push(marker);
     STORE.pendingTradeBalance=true;
 
+    STORE.tradesUpdatedAt = Date.now();
     // Persist the exact local state immediately. These are local writes only;
     // Firebase/network work remains asynchronous and can never block another tap.
     try{ saveTradeBalanceSnapshot(); }catch(_eSnap){}
@@ -7149,10 +7328,8 @@ function settleTrade(tr, suppressResult){
     tr._resultEntryPrice = Number(settleMarker.entryPrice || tr.price || 0);
   }
   S.openTrades = S.openTrades.filter(t => t.id !== tr.id);
-  // Do not perform synchronous localStorage/Firebase writes on the timer's hot
-  // path. The result and local balance are updated first; persistence follows
-  // asynchronously so the countdown never freezes at expiry.
-  setTimeout(function(){ try{ _saveOpenTradesDurable(); }catch(_eOpenSave){} },0);
+  STORE.tradesUpdatedAt = Date.now();
+  try{ _saveOpenTradesDurable(); }catch(_eOpenSave){}
   if(fbDb && typeof _removeOpenTradeRemote==='function') setTimeout(function(){ try{ _removeOpenTradeRemote(tr.id,STORE.currentUserEmail||STORE.loggedIn); }catch(_eRemove){} },0);
   // IMPORTANT: settle against the exact market/asset that was entered, at the
   // exact expiry timestamp. Never use the currently selected S.price when the
@@ -7228,7 +7405,13 @@ function settleTrade(tr, suppressResult){
   // entry; LOSS adds $0; WIN adds the complete payout (entry + net profit).
   // Example: $10 entry at 80% => +$18 at settlement.
   var _settleDelta = won ? Math.max(0, Number(tr.payoutReturn||0)) : 0;
-  var _settleEmail = STORE.currentUserEmail||STORE.loggedIn||'';
+  var _settleEmail = _canonEmail(STORE.currentUserEmail||STORE.loggedIn||'');
+  STORE.pendingTradeBalance=(S.openTrades||[]).some(function(t){return t&&t.status==='open';});
+  try{ if(_settleEmail) _persistClosedTradeDurable(tr,_settleEmail); }catch(_eClosedSave){}
+  try{ saveS(); }catch(_eSaveNow){}
+  try{ updateActiveTradesWidget(); }catch(_eWidgetNow){}
+  try{ renderClosedTradesWidget(); }catch(_eClosedWidget){}
+  try{ renderTrades('all'); }catch(_eTradesNow){}
   if(fbDb && _fbRtdbAlive === true && _settleEmail && typeof _applyAuthoritativeBalanceDelta==='function'){
     var _settleOp='settle:'+String(tr.id);
     _savePendingBalanceOp(_settleEmail,tradeAcc,_settleDelta,_settleOp);
@@ -7238,22 +7421,11 @@ function settleTrade(tr, suppressResult){
       }).catch(function(e){ console.warn('[TRADE] authoritative settlement:',e&&e.message||e); setTimeout(function(){try{sbSaveUserData(_settleEmail);}catch(_eFallbackSync){}},0); });
   } else {
     setTimeout(function(){
-      try{ saveS(); }catch(_eSaveFallback){}
       try{ if(_settleEmail && typeof sbSaveUserData==='function') sbSaveUserData(_settleEmail); }catch(_eSrvSettleFallback){}
     },0);
   }
-  setTimeout(function(){
-    try{ updateActiveTradesWidget(); }catch(_eWidget){}
-    try{ renderTrades('all'); }catch(_eTrades){}
-    try{ saveS(); saveStore(STORE); }catch(_eLocalPersist){}
-    STORE.pendingTradeBalance=(S.openTrades||[]).some(function(t){return t&&t.status==='open';});
-  },0);
   // Persist Force Win/Loss counters after each real trade so admin and user stay in sync.
   if(fbDb && tradeAcc !== 'demo' && typeof sbSaveAdminSettings==='function'){ sbSaveAdminSettings(); }
-  if(fbDb){
-    var _trEmail = STORE.currentUserEmail || STORE.loggedIn;
-    if(_trEmail){ _persistClosedTradeDurable(tr,_trEmail); }
-  }
 }
 
 // ── DEPOSIT ──
@@ -8399,14 +8571,13 @@ function initTopTraders(){
   }
   function computeLocalTodayStats(accMode, emailFilter){
     var targetAcc=(String(accMode||'live').toLowerCase()==='demo')?'demo':'live';
-    var me=String(emailFilter||STORE.currentUserEmail||STORE.loggedIn||'').toLowerCase();
+    var me=_canonEmail(emailFilter||STORE.currentUserEmail||STORE.loggedIn||'');
     var cycleStart=bdCycleStartMs();
     var list=(Array.isArray(S&&S.closedTrades)?S.closedTrades:[]).slice();
-    if(targetAcc==='live' && me){
+    if(me){
       try{
-        var lk='dolby_closed_history_'+me.replace(/[^a-z0-9]/gi,'_');
-        var lr=JSON.parse(localStorage.getItem(lk)||'[]');
-        if(Array.isArray(lr)) list=list.concat(lr);
+        var lr=_readClosedHistoryLocal(me);
+        if(Array.isArray(lr) && lr.length) list=list.concat(lr);
       }catch(_e){}
     }
     var seen={}, net=0, entries=0, wins=0, profitTotal=0, lossTotal=0, minAmt=0, maxAmt=0;
@@ -10167,11 +10338,35 @@ function _hydrateUserLocalState(email, isAccountSwitch){
     if(destStore.selectedAcc==='demo'||destStore.selectedAcc==='live') STORE.selectedAcc=destStore.selectedAcc;
     if(Number(destStore.selectedAccUpdatedAt)>0) STORE.selectedAccUpdatedAt=Math.max(Number(STORE.selectedAccUpdatedAt)||0, Number(destStore.selectedAccUpdatedAt)||0);
     if(destStore.adminBalUpdatedAt) STORE.adminBalUpdatedAt=Math.max(Number(STORE.adminBalUpdatedAt)||0, Number(destStore.adminBalUpdatedAt)||0);
+    if(Number(destStore.tradesUpdatedAt)>0) STORE.tradesUpdatedAt=Math.max(Number(STORE.tradesUpdatedAt)||0, Number(destStore.tradesUpdatedAt)||0);
     try{
+      var _destClosed=[];
       if(destStore.closedTrades){
         var _dc=JSON.parse(destStore.closedTrades);
-        if(Array.isArray(_dc) && _dc.length) S.closedTrades=_dc;
+        if(Array.isArray(_dc) && _dc.length) _destClosed=_dc;
       }
+      var _histLocal=_readClosedHistoryLocal(norm);
+      var _mergedClosed=_mergeClosedTradeHistory(S.closedTrades, _destClosed, _histLocal);
+      if(_mergedClosed.length){
+        S.closedTrades=_mergedClosed;
+        _pruneClosedTradeHistory();
+      }
+      var _destOpen=[];
+      if(destStore.openTrades){
+        var _do=JSON.parse(destStore.openTrades);
+        if(Array.isArray(_do) && _do.length) _destOpen=_do;
+      }
+      var _durableLocal=_loadOpenTradesDurable();
+      var _seenO={}, _openCand=[];
+      (S.openTrades||[]).concat(_destOpen, _durableLocal).forEach(function(t){
+        if(!t || t.status!=='open' || !t.id || _isCancelledTrade(t.id) || _isClosedTradeId(t.id) || _seenO[String(t.id)]) return;
+        var dl=Number(t.endTimeMs||0)||(Number(t.endTime||0)*1000);
+        if(dl>0 && dl<=Date.now()-15*60*1000) return;
+        _seenO[String(t.id)]=1;
+        _openCand.push(_sanitizeOpenTradeRec(t, norm));
+      });
+      S.openTrades=_openCand;
+      STORE.pendingTradeBalance=S.openTrades.length>0;
       if(destStore.transactions){
         var _dt=JSON.parse(destStore.transactions);
         if(Array.isArray(_dt) && _dt.length) S.transactions=_dt;
@@ -13834,6 +14029,8 @@ async function _syncUserFromServer(email){
       var liveEntryBusy=liveMutationsBusy || (hasOpenLiveTrade && !adminJustCredited);
       var hasOpenDemoTrade=(S.openTrades||[]).some(function(t){ return t && t.status==='open' && (t.isDemo===true || String(t.acc||'')==='demo') && (!t.endTime || Number(t.endTime) > nowSec - 5); });
       var demoEntryBusy=liveMutationsBusy || hasOpenDemoTrade;
+      if(liveEntryBusy && !adminJustCredited && localLiveTs > srvLiveTs) _needPushLocalToSrv=true;
+      if(demoEntryBusy && localDemoTs > srvDemoTs) _needPushLocalToSrv=true;
       if(!liveEntryBusy && Number.isFinite(srvLive)){
         var shouldApplyLive=adminJustCredited || (srvLiveTs > localLiveTs) || (d.balance.source==='admin' && srvLiveTs >= localLiveTs) || (STORE._authoritativeBalancesLoaded!==true && srvLiveTs >= localLiveTs) || (localLiveTs === srvLiveTs && srvLive > 0 && Number(S.bals.live) === 0);
         if(shouldApplyLive){
@@ -13865,6 +14062,102 @@ async function _syncUserFromServer(email){
       }
       STORE._authoritativeBalancesLoaded=true;
     }
+
+    // Merge cancelled, closed, and open trades between local storage and Express backend.
+    try{
+      if(Array.isArray(payloadData.cancelledTradeIds)){
+        payloadData.cancelledTradeIds.forEach(function(cid){ if(cid!==undefined && cid!==null) _rememberCancelledTrade(cid); });
+      }
+      var _localHistSrv=_readClosedHistoryLocal(norm);
+      var _srvClosed=Array.isArray(payloadData.closedTrades)?payloadData.closedTrades:[];
+      var _srvClosedIds={};
+      _srvClosed.forEach(function(t){ if(t&&t.id) _srvClosedIds[String(t.id)]=1; });
+      var _mergedClosedSrv=_mergeClosedTradeHistory(S.closedTrades, _localHistSrv, _srvClosed);
+      if(_mergedClosedSrv.length){
+        S.closedTrades=_mergedClosedSrv;
+        _pruneClosedTradeHistory();
+        try{
+          var _lkSrv=_closedHistoryStorageKey(norm);
+          localStorage.setItem(_lkSrv, JSON.stringify((S.closedTrades||[]).slice(0,100)));
+        }catch(_eLkSrv){}
+        if((S.closedTrades||[]).some(function(t){ return t && t.id && !_srvClosedIds[String(t.id)]; })){
+          _needPushLocalToSrv=true;
+        }
+      }
+
+      var _srvWins=Number(payloadData.wins)||0, _srvLosses=Number(payloadData.losses)||0;
+      if((Number(S.wins)||0) > _srvWins || (Number(S.losses)||0) > _srvLosses) _needPushLocalToSrv=true;
+      S.wins=Math.max(Number(S.wins)||0, _srvWins);
+      S.losses=Math.max(Number(S.losses)||0, _srvLosses);
+      STORE.wins=S.wins; STORE.losses=S.losses;
+
+      if(payloadData.dailyAnalytics && payloadData.dailyAnalytics.date){
+        ensureDailyAnalytics();
+        var _daSrv=payloadData.dailyAnalytics;
+        if(String(_daSrv.date) === String(S.dailyAnalytics.date)){
+          if(Number(_daSrv.entries||0) > Number(S.dailyAnalytics.entries||0)){
+            S.dailyAnalytics=_normalizeDailyAnalytics(_daSrv, S.dailyAnalytics.date);
+            _persistDailyAnalytics();
+          }else if(Number(S.dailyAnalytics.entries||0) > Number(_daSrv.entries||0)){
+            _needPushLocalToSrv=true;
+          }
+        }
+      }
+
+      var _srvTradesTs=Number(payloadData.tradesUpdatedAt)||0;
+      var _localTradesTs=Number(STORE.tradesUpdatedAt)||0;
+      var _srvOpen=Array.isArray(payloadData.openTrades)?payloadData.openTrades:[];
+      var _durableOpenSrv=_loadOpenTradesDurable();
+      var _nowSrvMs=Date.now(), _graceSrvMs=_nowSrvMs-15*60*1000;
+      var _localOpenList=(S.openTrades||[]).concat(_durableOpenSrv);
+      var _srvOpenIds={}; _srvOpen.forEach(function(t){ if(t&&t.id) _srvOpenIds[String(t.id)]=1; });
+      var _openMergedMap={}, _openChanged=false;
+      if(_localTradesTs > _srvTradesTs){
+        _needPushLocalToSrv=true;
+        _localOpenList.forEach(function(t){
+          if(!t || t.status!=='open' || !t.id || _isCancelledTrade(t.id) || _isClosedTradeId(t.id)) return;
+          var dl=Number(t.endTimeMs||0)||(Number(t.endTime||0)*1000);
+          if(dl>0 && dl<=_graceSrvMs) return;
+          _openMergedMap[String(t.id)]=_sanitizeOpenTradeRec(t, norm);
+        });
+        _srvOpen.forEach(function(t){
+          if(!t || t.status!=='open' || !t.id || _isCancelledTrade(t.id) || _isClosedTradeId(t.id)) return;
+          if(Number(t.openedAtMs||0) > _localTradesTs && !_openMergedMap[String(t.id)]){
+            _openMergedMap[String(t.id)]=_sanitizeOpenTradeRec(t, norm);
+            _openChanged=true;
+          }
+        });
+      }else{
+        var _curOpenIds={};
+        (S.openTrades||[]).forEach(function(t){ if(t&&t.id) _curOpenIds[String(t.id)]=1; });
+        var _srcList=(_srvTradesTs > _localTradesTs || _localOpenList.length===0) ? _srvOpen : _localOpenList.concat(_srvOpen);
+        _srcList.forEach(function(t){
+          if(!t || t.status!=='open' || !t.id || _isCancelledTrade(t.id) || _isClosedTradeId(t.id)) return;
+          var dl=Number(t.endTimeMs||0)||(Number(t.endTime||0)*1000);
+          if(dl>0 && dl<=_graceSrvMs) return;
+          _openMergedMap[String(t.id)]=_sanitizeOpenTradeRec(t, norm);
+          if(!_curOpenIds[String(t.id)]) _openChanged=true;
+        });
+        // Preserve any brand-new local open trade placed locally whose ID isn't yet on server
+        _localOpenList.forEach(function(t){
+          if(!t || t.status!=='open' || !t.id || _isCancelledTrade(t.id) || _isClosedTradeId(t.id)) return;
+          if(!_srvOpenIds[String(t.id)] && Number(t.openedAtMs||0) > _srvTradesTs){
+            _openMergedMap[String(t.id)]=_sanitizeOpenTradeRec(t, norm);
+            _needPushLocalToSrv=true;
+          }
+        });
+      }
+      var _nextOpenArr=Object.keys(_openMergedMap).map(function(k){ return _openMergedMap[k]; });
+      if(_openChanged || _nextOpenArr.length !== (S.openTrades||[]).length){
+        S.openTrades=_nextOpenArr;
+        STORE.pendingTradeBalance=S.openTrades.length>0;
+        _saveOpenTradesDurable();
+        saveTradeBalanceSnapshot();
+        try{ _restoreOpenTradeMarkers(); }catch(_eM){}
+      }else if(S.openTrades.some(function(t){ return t && t.status==='open' && t.id && !_srvOpenIds[String(t.id)]; })){
+        _needPushLocalToSrv=true;
+      }
+    }catch(_eSrvTrades){}
 
     if(Array.isArray(d.transactions)){
       var byId={};
@@ -13909,8 +14202,10 @@ async function _syncUserFromServer(email){
     STORE.demoBal=S.bals.demo;
     STORE.selectedAcc=(S.acc==='demo'?'demo':'live');
     STORE.hadDeposit=S.hadDeposit;
+    STORE.closedTrades=JSON.stringify((S.closedTrades||[]).slice(0,100));
+    STORE.openTrades=JSON.stringify((S.openTrades||[]).slice(0,100));
     saveStore(STORE);
-    try{ updateBal(); updateWithdrawalSection(); renderPaymentsPage(); renderWithdrawalRecent(); }catch(_eUi){}
+    try{ updateBal(); updateActiveTradesWidget(); renderClosedTradesWidget(); renderTrades('all'); updateAnalytics(); updateWithdrawalSection(); renderPaymentsPage(); renderWithdrawalRecent(); }catch(_eUi){}
     if(_needPushLocalToSrv && typeof sbSaveUserData==='function'){
       setTimeout(function(){ try{ sbSaveUserData(norm); }catch(_ePushUp){} }, 0);
     }
@@ -13949,6 +14244,11 @@ async function _sbSaveUserDataNow(email){
       selectedAccUpdatedAt: Number(STORE.selectedAccUpdatedAt)||0,
       wins: S.wins||0,
       losses: S.losses||0,
+      openTrades: isMe ? _serializeOpenTradesForSync(100) : [],
+      closedTrades: isMe ? _serializeClosedTradesForSync(100) : [],
+      cancelledTradeIds: isMe ? _loadCancelledTradeIds().slice(0,100) : [],
+      dailyAnalytics: isMe ? (function(){ try{ ensureDailyAnalytics(); return S.dailyAnalytics||_newDailyAnalytics(); }catch(e){ return null; } })() : null,
+      tradesUpdatedAt: Number(STORE.tradesUpdatedAt)||0,
       hadDeposit: S.hadDeposit===true,
       nickname: String(STORE.nickname||'').trim().slice(0,24),
       profileFname: String(STORE.profileFname||''),
@@ -13960,25 +14260,24 @@ async function _sbSaveUserDataNow(email){
       verified: STORE.verified===true,
       selfieVerified: STORE.selfieVerified===true
     };
-    _qxApi('/api/user/'+uKey(email)+'/sync','POST',syncPayload,false,10000).then(async function(syncRes){
-      if(syncRes && (syncRes.status===401 || syncRes.status===403)){
-        var okSess=await _ensureUserServerSession(email, true);
-        if(okSess) syncRes=await _qxApi('/api/user/'+uKey(email)+'/sync','POST',syncPayload,false,10000);
+    var syncRes = await _qxApi('/api/user/'+uKey(email)+'/sync','POST',syncPayload,false,10000);
+    if(syncRes && (syncRes.status===401 || syncRes.status===403)){
+      var okSess=await _ensureUserServerSession(email, true);
+      if(okSess) syncRes=await _qxApi('/api/user/'+uKey(email)+'/sync','POST',syncPayload,false,10000);
+    }
+    if(syncRes && syncRes.ok && syncRes.data && syncRes.data.balance && isMe){
+      var sb=syncRes.data.balance;
+      var sbAdminTs=Number(sb.adminCreditedAt||0);
+      if(sbAdminTs>Number(STORE.adminBalUpdatedAt||0) && Number.isFinite(Number(sb.liveBal))){
+        S.bals.live=Number(sb.liveBal);
+        STORE.liveBal=S.bals.live;
+        STORE.liveBalUpdatedAt=Math.max(Number(STORE.liveBalUpdatedAt)||0, Number(sb.liveBalUpdatedAt)||sbAdminTs);
+        STORE.adminBalUpdatedAt=sbAdminTs;
+        _persistLiveBalance(email, S.bals.live, STORE.liveBalUpdatedAt);
+        saveStore(STORE);
+        try{ updateBal(); updateWithdrawalSection(); }catch(_eSyncBalUi){}
       }
-      if(syncRes && syncRes.ok && syncRes.data && syncRes.data.balance && isMe){
-        var sb=syncRes.data.balance;
-        var sbAdminTs=Number(sb.adminCreditedAt||0);
-        if(sbAdminTs>Number(STORE.adminBalUpdatedAt||0) && Number.isFinite(Number(sb.liveBal))){
-          S.bals.live=Number(sb.liveBal);
-          STORE.liveBal=S.bals.live;
-          STORE.liveBalUpdatedAt=Math.max(Number(STORE.liveBalUpdatedAt)||0, Number(sb.liveBalUpdatedAt)||sbAdminTs);
-          STORE.adminBalUpdatedAt=sbAdminTs;
-          _persistLiveBalance(email, S.bals.live, STORE.liveBalUpdatedAt);
-          saveStore(STORE);
-          try{ updateBal(); updateWithdrawalSection(); }catch(_eSyncBalUi){}
-        }
-      }
-    }).catch(function(){});
+    }
   }catch(_eSrvSync){}
   if(!fbDb || _fbRtdbAlive === false) return;
   var me = STORE.currentUserEmail || STORE.loggedIn || '';
@@ -14332,9 +14631,8 @@ async function sbLoadTradesLazy(email){
     var remoteArr=[];
     // Immediate-refresh source: a per-user local copy written at close time.
     try{
-      var lk='dolby_closed_history_'+String(email).toLowerCase().replace(/[^a-z0-9]/gi,'_');
-      var lr=JSON.parse(localStorage.getItem(lk)||'[]');
-      if(Array.isArray(lr)) remoteArr=remoteArr.concat(lr.filter(function(t){return t && t.isDemo!==true && String(t.acc||'live')!=='demo';}));
+      var lr=_readClosedHistoryLocal(email);
+      if(Array.isArray(lr) && lr.length) remoteArr=remoteArr.concat(lr);
     }catch(_e){}
     // Authoritative per-user Firebase collection. Unlike the old qx_trades query,
     // this cannot return another user's records or an older lexicographic slice.
@@ -14371,7 +14669,7 @@ async function sbLoadTradesLazy(email){
     var cutoff=_tradeHistoryDayStart();
     var merged=_mergeClosedTradeHistory(localArr,remoteArr).filter(function(t){
       var ms=_historyClosedMs(t); return ms>0 && ms>=cutoff;
-    }).slice(0,50);
+    }).slice(0,100);
     S.closedTrades=merged;
     try{ _pruneClosedTradeHistory(); saveS(); }catch(_eSaveHist){}
     S.wins=merged.filter(function(t){return t.status==='win';}).length;
@@ -14467,8 +14765,7 @@ function sbApplyUserData(email, data){
   // Recover the newest local durable history before applying the compact payload.
   try{
     var _he=STORE.currentUserEmail||STORE.loggedIn||email;
-    var _hk='dolby_closed_history_'+String(_he).toLowerCase().replace(/[^a-z0-9]/gi,'_');
-    var _hr=JSON.parse(localStorage.getItem(_hk)||'[]');
+    var _hr=_readClosedHistoryLocal(_he);
     if(Array.isArray(_hr) && _hr.length) S.closedTrades=_mergeClosedTradeHistory(S.closedTrades,_hr);
   }catch(_e){}
   if(Array.isArray(data.closedTrades)) {

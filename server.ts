@@ -1407,6 +1407,135 @@ async function startServer(): Promise<void> {
           : incomingAcc || 'live';
     const nextAccTs = incomingAcc && incomingAccTs >= prevAccTs ? incomingAccTs : prevAccTs;
 
+    const sanitizeTradeRec = (t: unknown, isOpen: boolean): Record<string, unknown> | null => {
+      if (!t || typeof t !== 'object') return null;
+      const r = t as Record<string, unknown>;
+      if (r.id === undefined || r.id === null || String(r.id).trim() === '') return null;
+      const acc = r.acc === 'demo' || r.isDemo === true ? 'demo' : 'live';
+      const rawStatus = String(r.status || (isOpen ? 'open' : 'loss')).toLowerCase();
+      const status = isOpen
+        ? 'open'
+        : rawStatus === 'win' || rawStatus === 'loss' || rawStatus === 'cancelled'
+          ? rawStatus
+          : 'loss';
+      const endTime = Number(r.endTime) || 0;
+      const endTimeMs = Number(r.endTimeMs) || (endTime > 0 ? endTime * 1000 : 0);
+      const openedAtMs = Number(r.openedAtMs ?? r.opened_at_ms) || 0;
+      const closedAtMs = Number(r.closedAtMs ?? r.closed_at_ms) || 0;
+      return {
+        id: String(r.id).slice(0, 64),
+        dir: r.dir === 'up' || r.dir === 'down' ? r.dir : r.direction === 'up' || r.direction === 'down' ? r.direction : '',
+        acc,
+        isDemo: acc === 'demo',
+        amount: Number(r.amount) || 0,
+        price: Number(r.price ?? r.entryPrice ?? r.entry_price) || 0,
+        entryPrice: Number(r.entryPrice ?? r.price ?? r.entry_price) || 0,
+        closePrice: Number(r.closePrice ?? r.close_price) || 0,
+        asset: String(r.asset || '').slice(0, 80),
+        pay: Number(r.pay ?? r.payout) || 0,
+        status,
+        profit: Number(r.profit ?? r.profit_loss) || 0,
+        payoutReturn: Number(r.payoutReturn) || 0,
+        refundAmount: Number(r.refundAmount ?? r.refund_amount) || 0,
+        cancelRefundRate: Number(r.cancelRefundRate ?? r.cancel_refund_rate) || 0,
+        cancelled: Boolean(r.cancelled || status === 'cancelled'),
+        userEmail: String(r.userEmail || r.user_email || user.email || '').slice(0, 120),
+        openedAt: String(r.openedAt || '').slice(0, 48),
+        openedAtMs,
+        closedAt: String(r.closedAt || '').slice(0, 48),
+        closedAtMs,
+        closedDate: String(r.closedDate || r.closed_date || '').slice(0, 48),
+        timeframe: String(r.timeframe || '1m').slice(0, 16),
+        entryCandleTime: Number(r.entryCandleTime) || 0,
+        endTime,
+        endTimeMs,
+        durationSec: Number(r.durationSec) || 0,
+        openTime: Number(r.openTime) || 0,
+      };
+    };
+
+    const cancelledSet = new Set<string>();
+    if (Array.isArray(prevPayload.cancelledTradeIds)) {
+      for (const cid of prevPayload.cancelledTradeIds) {
+        if (cid !== undefined && cid !== null && String(cid).trim()) cancelledSet.add(String(cid).slice(0, 64));
+      }
+    }
+    if (Array.isArray(body.cancelledTradeIds)) {
+      for (const cid of body.cancelledTradeIds) {
+        if (cid !== undefined && cid !== null && String(cid).trim()) cancelledSet.add(String(cid).slice(0, 64));
+      }
+    }
+
+    const closedMap = new Map<string, Record<string, unknown>>();
+    const ingestClosed = (arr: unknown) => {
+      if (!Array.isArray(arr)) return;
+      for (const item of arr) {
+        const clean = sanitizeTradeRec(item, false);
+        if (!clean) continue;
+        const cid = String(clean.id);
+        if (clean.status === 'cancelled') cancelledSet.add(cid);
+        const existing = closedMap.get(cid);
+        if (!existing || Number(clean.closedAtMs || 0) >= Number(existing.closedAtMs || 0)) {
+          closedMap.set(cid, existing ? { ...existing, ...clean } : clean);
+        }
+      }
+    };
+    ingestClosed(prevPayload.closedTrades);
+    ingestClosed(body.closedTrades);
+    const mergedClosedTrades = Array.from(closedMap.values())
+      .sort((a, b) => (Number(b.closedAtMs || 0) || Number(b.openedAtMs || 0)) - (Number(a.closedAtMs || 0) || Number(a.openedAtMs || 0)))
+      .slice(0, 100);
+    const closedIdSet = new Set<string>(mergedClosedTrades.map((t) => String(t.id)));
+
+    const incomingTradesTs = Number(body.tradesUpdatedAt) || 0;
+    const prevTradesTs = Number(prevPayload.tradesUpdatedAt) || 0;
+    const rawOpenSource =
+      Array.isArray(body.openTrades) && incomingTradesTs >= prevTradesTs
+        ? body.openTrades
+        : Array.isArray(prevPayload.openTrades)
+          ? prevPayload.openTrades
+          : Array.isArray(body.openTrades)
+            ? body.openTrades
+            : [];
+    const openMap = new Map<string, Record<string, unknown>>();
+    for (const item of rawOpenSource) {
+      const clean = sanitizeTradeRec(item, true);
+      if (!clean) continue;
+      const oid = String(clean.id);
+      if (closedIdSet.has(oid) || cancelledSet.has(oid)) continue;
+      const deadline = Number(clean.endTimeMs || 0) || (Number(clean.endTime || 0) * 1000);
+      if (deadline > 0 && deadline < now - 24 * 60 * 60 * 1000) continue;
+      openMap.set(oid, clean);
+    }
+    const mergedOpenTrades = Array.from(openMap.values()).slice(0, 100);
+    const mergedCancelledIds = Array.from(cancelledSet).slice(0, 100);
+    const nextTradesTs = Math.max(prevTradesTs, incomingTradesTs);
+
+    let nextDailyAnalytics = prevPayload.dailyAnalytics || null;
+    if (body.dailyAnalytics && typeof body.dailyAnalytics === 'object' && body.dailyAnalytics.date) {
+      const incDa = body.dailyAnalytics as Record<string, unknown>;
+      const prevDa =
+        prevPayload.dailyAnalytics && typeof prevPayload.dailyAnalytics === 'object'
+          ? (prevPayload.dailyAnalytics as Record<string, unknown>)
+          : null;
+      if (!prevDa || String(incDa.date) > String(prevDa.date || '')) {
+        nextDailyAnalytics = incDa;
+      } else if (String(incDa.date) === String(prevDa.date)) {
+        if (Number(incDa.entries || 0) >= Number(prevDa.entries || 0)) {
+          nextDailyAnalytics = incDa;
+        }
+      }
+    }
+
+    const nextWins = Math.max(
+      Number(prevPayload.wins) || 0,
+      Number.isFinite(Number(body.wins)) ? Number(body.wins) : 0,
+    );
+    const nextLosses = Math.max(
+      Number(prevPayload.losses) || 0,
+      Number.isFinite(Number(body.losses)) ? Number(body.losses) : 0,
+    );
+
     db.usersData[key] = {
       email: user.email,
       updated_at: new Date(now).toISOString(),
@@ -1421,8 +1550,13 @@ async function startServer(): Promise<void> {
         balanceSource: curBal.source || 'user',
         selectedAcc: nextAcc,
         selectedAccUpdatedAt: nextAccTs,
-        wins: Number.isFinite(Number(body.wins)) ? Number(body.wins) : Number(prevPayload.wins) || 0,
-        losses: Number.isFinite(Number(body.losses)) ? Number(body.losses) : Number(prevPayload.losses) || 0,
+        wins: nextWins,
+        losses: nextLosses,
+        openTrades: mergedOpenTrades,
+        closedTrades: mergedClosedTrades,
+        cancelledTradeIds: mergedCancelledIds,
+        dailyAnalytics: nextDailyAnalytics,
+        tradesUpdatedAt: nextTradesTs,
         hadDeposit: Boolean(prevPayload.hadDeposit || body.hadDeposit),
         nickname: user.nickname || '',
         verified: Boolean(user.verified),
@@ -1432,7 +1566,7 @@ async function startServer(): Promise<void> {
     };
 
     saveDb();
-    res.json({ ok: true, balance: curBal, user: sanitizeUserForClient(user) });
+    res.json({ ok: true, balance: curBal, user: sanitizeUserForClient(user), userData: db.usersData[key] });
   });
 
   app.use('/api', (_err: unknown, _req: Request, res: Response, _next: NextFunction) => {
