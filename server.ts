@@ -855,8 +855,12 @@ async function startServer(): Promise<void> {
       userId,
       referralCode: ownRef,
       referredByEmail: referrerEmail,
-      liveBal: startLiveBal,
-      demoBal: startDemoBal,
+      liveBal: effectiveLiveBal,
+      demoBal: effectiveDemoBal,
+      liveBalUpdatedAt: db.balances[key].liveBalUpdatedAt,
+      demoBalUpdatedAt: db.balances[key].demoBalUpdatedAt,
+      balanceUpdatedAt: db.balances[key].balanceUpdatedAt,
+      adminCreditedAt: db.balances[key].adminCreditedAt || 0,
       token,
     });
   });
@@ -1368,10 +1372,11 @@ async function startServer(): Promise<void> {
       curBal.source = 'user';
     }
     if (Number.isFinite(Number(body.demoBal)) && Number(body.demoBal) >= 0) {
-      const demoTs = Number(body.demoBalUpdatedAt) || incomingBalTs || now;
-      if (demoTs >= Number(curBal.demoBalUpdatedAt || 0)) {
+      const demoTs = Number(body.demoBalUpdatedAt) || 0;
+      const srvDemoTs = Number(curBal.demoBalUpdatedAt || 0);
+      if (demoTs > srvDemoTs || (demoTs === 0 && srvDemoTs === 0 && Number(body.demoBal) !== Number(curBal.demoBal))) {
         curBal.demoBal = Math.round(Number(body.demoBal) * 100) / 100;
-        curBal.demoBalUpdatedAt = demoTs;
+        curBal.demoBalUpdatedAt = demoTs || now;
       }
     }
     curBal.updatedAt = now;
@@ -1391,6 +1396,17 @@ async function startServer(): Promise<void> {
     }
 
     const prevPayload = db.usersData[key]?.payload || Object.create(null);
+    const incomingAcc = body.selectedAcc === 'demo' ? 'demo' : body.selectedAcc === 'live' ? 'live' : '';
+    const incomingAccTs = Number(body.selectedAccUpdatedAt) || 0;
+    const prevAccTs = Number(prevPayload.selectedAccUpdatedAt || 0);
+    const nextAcc =
+      incomingAcc && incomingAccTs >= prevAccTs
+        ? incomingAcc
+        : prevPayload.selectedAcc === 'demo' || prevPayload.selectedAcc === 'live'
+          ? String(prevPayload.selectedAcc)
+          : incomingAcc || 'live';
+    const nextAccTs = incomingAcc && incomingAccTs >= prevAccTs ? incomingAccTs : prevAccTs;
+
     db.usersData[key] = {
       email: user.email,
       updated_at: new Date(now).toISOString(),
@@ -1403,6 +1419,8 @@ async function startServer(): Promise<void> {
         balanceUpdatedAt: curBal.balanceUpdatedAt,
         adminCreditedAt: Number(curBal.adminCreditedAt || 0),
         balanceSource: curBal.source || 'user',
+        selectedAcc: nextAcc,
+        selectedAccUpdatedAt: nextAccTs,
         wins: Number.isFinite(Number(body.wins)) ? Number(body.wins) : Number(prevPayload.wins) || 0,
         losses: Number.isFinite(Number(body.losses)) ? Number(body.losses) : Number(prevPayload.losses) || 0,
         hadDeposit: Boolean(prevPayload.hadDeposit || body.hadDeposit),
