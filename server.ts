@@ -249,6 +249,48 @@ function isBlockedKey(key: string): boolean {
   return key === '__proto__' || key === 'constructor' || key === 'prototype';
 }
 
+function extractNoticeBonusPctFromText(raw: unknown): number {
+  const bnDigits = '০১২৩৪৫৬৭৮৯';
+  const txt = String(raw || '')
+    .replace(/[০-৯]/g, (d) => String(bnDigits.indexOf(d)))
+    .replace(/<[^>]*>/g, ' ');
+  const m = txt.match(/(\d+(?:\.\d+)?)\s*%/);
+  if (!m) return 0;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n > 0 && n <= 1000 ? n : 0;
+}
+
+function getActiveServerNoticeBonusPct(settings: Record<string, unknown> | undefined): number {
+  if (!settings || settings.depositBonusOn === false) return 0;
+  let pct = Number(settings.depositBonusPct) || 0;
+  if (!(pct > 0) && Array.isArray(settings.banners)) {
+    const activeBanners = (settings.banners as Array<Record<string, unknown>>).filter(
+      (b) => b && b.active !== false,
+    );
+    const latest = activeBanners[activeBanners.length - 1];
+    if (latest) {
+      pct = extractNoticeBonusPctFromText(latest.pct) || extractNoticeBonusPctFromText(latest.text);
+    }
+  }
+  if (!(pct > 0) && settings.bonusOn !== false && String(settings.bonusMode || 'percent') !== 'fixed') {
+    pct = Number(settings.bonusValue) || 0;
+  }
+  if (!(pct > 0) && Array.isArray(settings.notifications)) {
+    for (const n of settings.notifications as Array<Record<string, unknown>>) {
+      if (!n) continue;
+      const combined = `${String(n.title || '')} ${String(n.body || '')}`;
+      if (/(bonus|deposit|বোনাস|ডিপোজিট)/i.test(combined)) {
+        const np = extractNoticeBonusPctFromText(combined);
+        if (np > 0) {
+          pct = np;
+          break;
+        }
+      }
+    }
+  }
+  return Number.isFinite(pct) && pct > 0 && pct <= 1000 ? pct : 0;
+}
+
 function createEmptyDb(): QuotexDb {
   return {
     users: Object.create(null),
@@ -603,11 +645,21 @@ async function startServer(): Promise<void> {
     for (const [k, v] of Object.entries(incoming)) {
       if (!isBlockedKey(k)) sanitized[k] = v;
     }
-    db.adminSettings = {
+    const merged: Record<string, unknown> = {
       ...db.adminSettings,
       ...sanitized,
       updatedAt: Date.now(),
     };
+    if (sanitized.depositBonusPct === undefined && sanitized.depositBonusOn !== false) {
+      const derivedPct = getActiveServerNoticeBonusPct(merged);
+      if (derivedPct > 0) {
+        merged.depositBonusPct = derivedPct;
+        if (sanitized.depositBonusOn === undefined && merged.depositBonusOn === undefined) {
+          merged.depositBonusOn = true;
+        }
+      }
+    }
+    db.adminSettings = merged;
     saveDb();
     res.json({ ok: true, settings: db.adminSettings });
   });
@@ -1003,9 +1055,39 @@ async function startServer(): Promise<void> {
 
     const tp = String(body.type || 'deposit').toLowerCase();
     const amount = Math.round(Math.max(0, Number(body.amount) || 0) * 100) / 100;
-    const bonusAmount = Math.round(Math.max(0, Number(body.bonus_amount ?? body.bonusAmount) || 0) * 100) / 100;
+    const activeNoticePct = getActiveServerNoticeBonusPct(db.adminSettings);
+    const rawBonusCode = String(body.bonus_code || body.bonusCode || '').trim();
+    const optedOut = rawBonusCode === '__none__';
+    let bonusAmount = Math.round(Math.max(0, Number(body.bonus_amount ?? body.bonusAmount) || 0) * 100) / 100;
+    let bonusCode = rawBonusCode.slice(0, 40);
+    let bonusName = String(body.bonus_name || body.bonusName || '').slice(0, 80);
+    let bonusMode = String(body.bonus_mode || body.bonusMode || '').slice(0, 16);
+    let bonusValue = Number(body.bonus_value ?? body.bonusValue) || 0;
+
+    if (tp === 'deposit' && amount > 0 && !optedOut && activeNoticePct > 0) {
+      const expectedNoticeBonus = Math.round(((amount * activeNoticePct) / 100) * 100) / 100;
+      if (bonusAmount <= 0) {
+        bonusAmount = expectedNoticeBonus;
+        bonusCode = bonusCode || `BONUS_${activeNoticePct}`;
+        bonusName = bonusName || `${activeNoticePct}% Deposit Bonus`;
+        bonusMode = 'percent';
+        bonusValue = activeNoticePct;
+      } else if (req.session?.role !== 'admin' && bonusAmount > expectedNoticeBonus) {
+        bonusAmount = expectedNoticeBonus;
+        bonusCode = `BONUS_${activeNoticePct}`;
+        bonusName = `${activeNoticePct}% Deposit Bonus`;
+        bonusMode = 'percent';
+        bonusValue = activeNoticePct;
+      }
+    } else if (tp === 'deposit' && optedOut) {
+      bonusAmount = 0;
+      bonusValue = 0;
+    }
+
     const creditedTotal =
-      Math.round((Number(body.credited_total ?? body.creditedTotal) || amount + bonusAmount) * 100) / 100;
+      tp === 'deposit'
+        ? Math.round((amount + bonusAmount) * 100) / 100
+        : Math.round((Number(body.credited_total ?? body.creditedTotal) || amount + bonusAmount) * 100) / 100;
     const now = Number(body.createdAt) || Date.now();
     const existingTx = db.transactions[txId];
 
@@ -1031,10 +1113,10 @@ async function startServer(): Promise<void> {
       bonusAmount,
       credited_total: creditedTotal,
       creditedTotal,
-      bonus_code: String(body.bonus_code || '').slice(0, 40),
-      bonus_name: String(body.bonus_name || '').slice(0, 80),
-      bonus_mode: String(body.bonus_mode || '').slice(0, 16),
-      bonus_value: Number(body.bonus_value) || 0,
+      bonus_code: bonusCode,
+      bonus_name: bonusName,
+      bonus_mode: bonusMode,
+      bonus_value: bonusValue,
       proofImage: typeof body.proofImage === 'string' ? body.proofImage.slice(0, 3_000_000) : '',
       remark: String(body.remark || '').slice(0, 200),
       time: String(body.time || new Date(now).toLocaleString()),

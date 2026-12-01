@@ -3257,22 +3257,74 @@ function dismissBonusBanner(e){
   }
   return false;
 }
+function _extractBonusPctFromText(raw){
+  try{
+    var txt=String(raw||'')
+      .replace(/[০-৯]/g,function(d){ return String('০১২৩৪৫৬৭৮৯'.indexOf(d)); })
+      .replace(/<[^>]*>/g,' ');
+    var m=txt.match(/(\d+(?:\.\d+)?)\s*%/);
+    if(!m) return 0;
+    var n=parseFloat(m[1]);
+    return (isFinite(n) && n>0 && n<=1000) ? n : 0;
+  }catch(_e){ return 0; }
+}
+function _getActiveNoticeBanner(){
+  var banners=Array.isArray(S&&S.adm&&S.adm.banners)?S.adm.banners:[];
+  var active=banners.filter(function(b){ return b && b.active!==false; });
+  return active.length ? active[active.length-1] : null;
+}
+function _getActiveNoticeBonusPct(){
+  if(!S||!S.adm) return 0;
+  if(S.adm.depositBonusOn===false) return 0;
+  var pct=Number(S.adm.depositBonusPct)||0;
+  if(!(pct>0)){
+    var activeBanner=_getActiveNoticeBanner();
+    if(activeBanner) pct=_extractBonusPctFromText(activeBanner.pct)||_extractBonusPctFromText(activeBanner.text);
+  }
+  if(!(pct>0) && S.adm.bonusOn!==false && String(S.adm.bonusMode||'percent')!=='fixed'){
+    pct=Number(S.adm.bonusValue)||0;
+  }
+  if(!(pct>0)){
+    var notifs=Array.isArray(S.adm.notifications)?S.adm.notifications:[];
+    for(var i=0;i<notifs.length;i++){
+      var n=notifs[i]||{};
+      var combined=String(n.title||'')+' '+String(n.body||'');
+      if(/(bonus|deposit|বোনাস|ডিপোজিট)/i.test(combined)){
+        var np=_extractBonusPctFromText(combined);
+        if(np>0){ pct=np; break; }
+      }
+    }
+  }
+  return (isFinite(pct) && pct>0 && pct<=1000) ? pct : 0;
+}
 function updateBonusBanner(){
   const bar=document.getElementById('bonus-bar'); if(!bar)return;
-  /* Show the saved/default banner immediately on refresh. Firebase Admin state
+  /* Show the saved/default banner immediately on refresh. Admin state
      remains authoritative and can hide it later if the Admin has turned it off. */
   bar.classList.remove('bonus-awaiting-admin-state');
-  if(bonusBannerDismissed){ bar.style.display='none'; return; }
-  const pct=Number(S.adm.depositBonusPct)||Number(S.adm.bonusValue)||95;
-  const on=(S.adm.depositBonusOn === true);
+  const activeBanner=_getActiveNoticeBanner();
+  const pct=_getActiveNoticeBonusPct();
+  const on=(S.adm.depositBonusOn!==false && pct>0);
+  if(bonusBannerDismissed){
+    bar.style.display='none';
+    if(typeof updatePaymentsTopbar==='function') updatePaymentsTopbar();
+    return;
+  }
   if(on && pct>0){
+    const rawBg=String((activeBanner&&activeBanner.color)||'#0d2e1a,#1a4a2a').trim();
+    const bg=rawBg.includes(',')?rawBg:'#0d2e1a,#1a4a2a';
+    const bannerPctText=(activeBanner&&activeBanner.pct)?String(activeBanner.pct):(pct+'%');
+    const bannerParsedPct=activeBanner?(_extractBonusPctFromText(activeBanner.pct)||_extractBonusPctFromText(activeBanner.text)):0;
+    const bannerHtml=(activeBanner&&activeBanner.text&&(!bannerParsedPct||bannerParsedPct===pct))
+      ? String(activeBanner.text)
+      : ('Get a <b>'+pct+'% bonus</b> on your deposit!');
     bar.style.display='flex';
     bar.style.visibility='visible';
     bar.style.opacity='1';
     bar.style.pointerEvents='auto';
-    bar.style.background='linear-gradient(90deg,#0d2e1a,#1a4a2a)';
-    const txt=bar.querySelector('.bonus-txt'); if(txt)txt.innerHTML='Get a <b>'+pct+'% bonus</b> on your deposit!';
-    const p=bar.querySelector('.bonus-pct'); if(p)p.textContent=pct+'%';
+    bar.style.background='linear-gradient(90deg,'+bg+')';
+    const txt=bar.querySelector('.bonus-txt'); if(txt)txt.innerHTML=bannerHtml;
+    const p=bar.querySelector('.bonus-pct'); if(p)p.textContent=(bannerParsedPct===pct&&bannerPctText)?bannerPctText:(pct+'%');
     bar.setAttribute('aria-label','Get a '+pct+'% bonus on your deposit');
   }else{
     bar.style.setProperty('display','none','important');
@@ -3280,6 +3332,7 @@ function updateBonusBanner(){
     bar.style.setProperty('opacity','0','important');
     bar.style.setProperty('pointer-events','none','important');
   }
+  if(typeof updatePaymentsTopbar==='function') updatePaymentsTopbar();
 }
 
 // ── CHART ENGINE ──
@@ -7645,9 +7698,9 @@ function initDepContent(tab){
 }
 
 function getDepositBonusOptions(){
-  const pct=Number(S.adm.depositBonusPct)||0;
-  if(S.adm.depositBonusOn===true && pct>0){
-    return [{code:'BONUS_'+pct,name:pct+'% Deposit Bonus',value:pct,mode:'percent',enabled:true}];
+  const pct=_getActiveNoticeBonusPct();
+  if(S.adm.depositBonusOn!==false && pct>0){
+    return [{code:'BONUS_'+pct,name:pct+'% Deposit Bonus',value:pct,mode:'percent',enabled:true,autoFromNotice:true}];
   }
   return [];
 }
@@ -7685,14 +7738,27 @@ function formatBanglaTaka(usdAmount){
   const taka=Math.max(0,Number(usdAmount)||0)*130;
   return taka.toLocaleString('en-US',{maximumFractionDigits:2})+' টাকা';
 }
+function _resolveSelectedDepositBonus(){
+  const sel=document.getElementById('dep-bonus-code');
+  const opts=getDepositBonusOptions();
+  if(!opts.length) return null;
+  const selVal=sel?String(sel.value||''):'';
+  if(selVal==='__none__') return null;
+  return opts.find(x=>String(x.code)===selVal)||opts[0]||null;
+}
 function updateDepositSummary(){
   const amt=Math.max(0,parseFloat(document.getElementById('dep-amount-inp')?.value)||0);
-  const sel=document.getElementById('dep-bonus-code');
-  const opts=getDepositBonusOptions(); const code=opts.find(x=>String(x.code)===String(sel?.value));
+  const code=_resolveSelectedDepositBonus();
   let bonus=0;
-  if(code){ bonus=String(code.mode||'percent')==='fixed'?Number(code.value)||0:amt*(Number(code.value)||0)/100; }
+  if(code){
+    bonus=String(code.mode||'percent')==='fixed'?Number(code.value)||0:amt*(Number(code.value)||0)/100;
+    bonus=Math.round(bonus*100)/100;
+  }
+  const total=Math.round((amt+bonus)*100)/100;
+  const lbl=document.getElementById('dep-bonus-label');
+  if(lbl) lbl.textContent=code?`Bonus (${code.value}${String(code.mode||'percent')==='fixed'?'$':'%'} Notice)`:'Bonus';
   const b=document.getElementById('dep-bonus-preview'),t=document.getElementById('dep-total-preview'),d=document.getElementById('dep-deposit-preview');
-  if(d)d.textContent='$'+amt.toFixed(2); if(b)b.textContent='$'+bonus.toFixed(2); if(t)t.textContent='$'+(amt+bonus).toFixed(2);
+  if(d)d.textContent='$'+amt.toFixed(2); if(b)b.textContent=(bonus>0?'+$':'$')+bonus.toFixed(2); if(t)t.textContent='$'+total.toFixed(2);
 }
 async function openDepForm(id,name){
   if(String(id)!=='binance'){
@@ -7719,6 +7785,8 @@ async function openDepForm(id,name){
   document.getElementById('dep-form-title').textContent='Deposit';
   const p=S.adm.payments||{}; const min=parseFloat(String(method.min||'$10').replace(/[^0-9.]/g,''))||10;
   const suggestions=getDepositSuggestions(id,min); const bonuses=getDepositBonusOptions();
+  const defaultBonus=bonuses[0]||null;
+  const defaultBonusLabel=defaultBonus?`Deposit Bonus ${defaultBonus.value||0}${String(defaultBonus.mode||'percent')==='fixed'?'$':'%'}`:'Select Bonus';
   const body=document.getElementById('dep-form-body');
   const isBinance=String(id)==='binance';
   const bAddr=String((Object.prototype.hasOwnProperty.call(p,'num_binance')?p['num_binance']:(p['addr_binance']||method.address||ADDRESSES.binance||''))||'').trim();
@@ -7738,17 +7806,17 @@ async function openDepForm(id,name){
       <div><span class="bonus-icon bonus-gift-image" aria-hidden="true">🎁</span><b>Deposit Bonus</b></div>
       <div class="bonus-dropdown" id="bonus-dropdown">
         <select id="dep-bonus-code" class="bonus-native-select" onchange="updateDepositSummary()">
-          <option value="">No Bonus · 0%</option>
-          ${bonuses.map(x=>`<option value="${String(x.code||x.name||'BONUS').replace(/"/g,'&quot;')}">${x.name||x.code||'Deposit Bonus'} · ${x.value||0}${String(x.mode||'percent')==='fixed'?'$':'%'}</option>`).join('')}
+          ${bonuses.map((x,idx)=>`<option value="${String(x.code||x.name||'BONUS').replace(/"/g,'&quot;')}"${idx===0?' selected':''}>${x.name||x.code||'Deposit Bonus'} · ${x.value||0}${String(x.mode||'percent')==='fixed'?'$':'%'}</option>`).join('')}
+          <option value="__none__">No Bonus · 0%</option>
         </select>
-        <button type="button" class="bonus-dropdown-btn" onclick="toggleBonusDropdown()">Select Bonus</button>
+        <button type="button" class="bonus-dropdown-btn" onclick="toggleBonusDropdown()">${defaultBonusLabel}</button>
         <div class="bonus-dropdown-menu">
-          <button type="button" class="bonus-option selected" data-value="" onclick="chooseBonusOption(this,'Select Bonus')"><span class="bonus-option-text"><strong>Select Bonus</strong></span></button>
-          ${bonuses.map(x=>{const v=String(x.code||x.name||'BONUS').replace(/'/g,"&#39;"); const pct=`${x.value||0}${String(x.mode||'percent')==='fixed'?'$':'%'}`; const display=`Deposit Bonus ${pct}`; return `<button type="button" class="bonus-option" data-value="${v}" onclick="chooseBonusOption(this,'${display}')"><span class="bonus-option-text"><strong>${display}</strong></span></button>`}).join('')}
+          ${bonuses.map((x,idx)=>{const v=String(x.code||x.name||'BONUS').replace(/'/g,"&#39;"); const pct=`${x.value||0}${String(x.mode||'percent')==='fixed'?'$':'%'}`; const display=`Deposit Bonus ${pct}`; return `<button type="button" class="bonus-option${idx===0?' selected':''}" data-value="${v}" onclick="chooseBonusOption(this,'${display}')"><span class="bonus-option-text"><strong>${display}</strong></span></button>`}).join('')}
+          <button type="button" class="bonus-option" data-value="__none__" onclick="chooseBonusOption(this,'No Bonus')"><span class="bonus-option-text"><strong>No Bonus · 0%</strong></span></button>
         </div>
       </div>
     </div>`:''}
-    <div class="premium-summary"><div><span>Deposit amount</span><b id="dep-deposit-preview">$${min.toFixed(2)}</b></div><div><span>Bonus</span><b id="dep-bonus-preview">$0.00</b></div><div class="total"><span>Total received</span><b id="dep-total-preview">$${min.toFixed(2)}</b></div></div>
+    <div class="premium-summary"><div><span>Deposit amount</span><b id="dep-deposit-preview">$${min.toFixed(2)}</b></div><div><span id="dep-bonus-label">${defaultBonus?`Bonus (${defaultBonus.value||0}${String(defaultBonus.mode||'percent')==='fixed'?'$':'%'} Notice)`:'Bonus'}</span><b id="dep-bonus-preview">$0.00</b></div><div class="total"><span>Total received</span><b id="dep-total-preview">$${min.toFixed(2)}</b></div></div>
     <button class="btn-full btn-green premium-pay-btn" onclick="proceedToPayment('${String(id).replace(/'/g,"\\'")}','${String(name).replace(/'/g,"\\'")}')">Proceed to Pay</button>
     <div class="account-badge ${S.acc==='demo'?'demo':'live'}">${S.acc==='demo'?'DEMO ACCOUNT':'LIVE ACCOUNT'} · Deposit will be credited to this balance after processing</div>
   </div>`;
@@ -7827,9 +7895,13 @@ function _proceedToPaymentCore(id,name){
   const amt=Math.max(0,parseFloat(document.getElementById('dep-amount-inp')?.value)||0);
   const min=parseFloat(String(method.min||'$0').replace(/[^0-9.]/g,''))||0;
   if(amt<min){toast('Minimum deposit is $'+min.toFixed(2),'down');return;}
-  const sel=document.getElementById('dep-bonus-code'); const opts=getDepositBonusOptions(); const code=opts.find(x=>String(x.code)===String(sel?.value));
-  window._pendingDepositBonus = code || null;
-  const bonus=code?(String(code.mode||'percent')==='fixed'?Number(code.value)||0:amt*(Number(code.value)||0)/100):0;
+  const sel=document.getElementById('dep-bonus-code');
+  const code=_resolveSelectedDepositBonus();
+  const bonus=code?Math.round((String(code.mode||'percent')==='fixed'?(Number(code.value)||0):(amt*(Number(code.value)||0)/100))*100)/100:0;
+  const creditedTotal=Math.round((amt+bonus)*100)/100;
+  window._pendingDepositBonus = code
+    ? Object.assign({}, code, { computedBonus: bonus, baseAmount: amt, creditedTotal: creditedTotal })
+    : { code: '__none__', name: 'No Bonus', mode: 'percent', value: 0, explicitNone: true, computedBonus: 0, baseAmount: amt, creditedTotal: amt };
   const p=S.adm.payments||{};
   const rawAddr=Object.prototype.hasOwnProperty.call(p,'num_'+id)
     ? p['num_'+id]
@@ -7845,7 +7917,7 @@ function _proceedToPaymentCore(id,name){
   body.innerHTML=`<div class="dep-form premium-payment-page" data-dep-method="${_admEsc(id)}">
     <div class="payment-countdown">Complete payment <small class="payment-expiry-label">Payment expires in <span id="payment-expiry-timer" class="payment-expiry-timer">15:00</span></small></div>
     ${effectiveQr?`<div class="qr-card"><img id="qx-dep-qr-img" src="${effectiveQr}" alt="Payment QR"><div class="payment-send-caption"><span>Scan QR to pay</span>${isBanglaMobileDeposit(id)?`<b>${formatBanglaTaka(amt)}</b>`:''}</div></div>`:(()=>{const brandLogo=method.logo||defaultPaymentLogo(id);const paySettings=S.adm.payments||{};const transferType=String(paySettings['transferType_'+id]||'').trim();const instruction=String(paySettings['instruction_'+id]||'').trim();const safeText=v=>v.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');return brandLogo?`<div class="qr-placeholder brand-logo-placeholder"><img src="${brandLogo}" alt="${name} logo">${`<div class="payment-send-caption"><span>${safeText(transferType||'Send Money')}</span>${isBanglaMobileDeposit(id)?`<b>${formatBanglaTaka(amt)}</b>`:''} </div>`}${transferType&&instruction?`<small class="brand-payment-instruction">${safeText(instruction)}</small>`:''}</div>`:`<div class="qr-placeholder">QR code will be provided by Admin Panel</div>`;})()}
-    <div class="pay-detail-card"><div><span>Payment method</span><b>${name}</b></div><div><span>Amount to send</span><b>${isBanglaMobileDeposit(id)?formatBanglaTaka(amt):'$'+amt.toFixed(2)}</b></div>${bonus>0?`<div><span>Bonus balance</span><b>+$${bonus.toFixed(2)}</b></div>`:''}<div class="total"><span>Total you will receive</span><b>$${(amt+bonus).toFixed(2)}</b></div></div>
+    <div class="pay-detail-card"><div><span>Payment method</span><b>${name}</b></div><div><span>Amount to send</span><b>${isBanglaMobileDeposit(id)?formatBanglaTaka(amt):'$'+amt.toFixed(2)}</b></div>${bonus>0?`<div><span>Bonus balance (${code.value||0}${String(code.mode||'percent')==='fixed'?'$':'%'})</span><b>+$${bonus.toFixed(2)}</b></div>`:''}<div class="total"><span>Total you will receive</span><b>$${creditedTotal.toFixed(2)}</b></div></div>
     <div class="address-card"><label>${id==='binance'?'Binance Pay ID / UID':'Wallet / Payment Address'}</label><div class="address-line"><b id="qx-dep-addr-val">${addr?_admEsc(addr):'Not set'}</b>${addr?`<button onclick="copyAddr(this.parentElement,'${String(addr).replace(/'/g,"\\'")}')">COPY</button>`:''}</div></div>
     <div class="premium-upload"><label>Payment Screenshot</label><input id="dep-proof" type="file" accept="image/*" onchange="var s=this.parentElement&&this.parentElement.querySelector('small');if(s)s.textContent=(this.files&&this.files[0])?('Selected: '+this.files[0].name):'';"><small></small></div>
     <input id="txid-inp" class="premium-input" placeholder="Transaction ID" oninput="this.placeholder='Transaction ID';this.classList.remove('txid-error')">
@@ -7866,7 +7938,9 @@ function _proceedToPaymentCore(id,name){
   // page refresh can restore the same payment address/QR even before admin
   // settings finish reconnecting. These cached values are session-only.
   const paymentSession={
-    id:String(id),name:String(name),amount:String(amt),bonus:String(sel?.value||''),expiresAt:paymentExpiresAt,
+    id:String(id),name:String(name),amount:String(amt),bonus:code?String(code.code):'__none__',
+    bonusAmount:bonus,bonusValue:code?(Number(code.value)||0):0,bonusMode:code?String(code.mode||'percent'):'percent',bonusName:code?String(code.name||''):'',
+    expiresAt:paymentExpiresAt,
     paymentAddress:String(addr||''),paymentQr:String(effectiveQr||''),paymentLogo:String(method.logo||defaultPaymentLogo(id)||''),
     transferType:String((p['transferType_'+id]||'')||''),paymentInstruction:String((p['instruction_'+id]||'')||'')
   };
@@ -7977,12 +8051,42 @@ async function submitDeposit(methodId,methodName){
   const proofEl=document.getElementById('dep-proof'); const file=proofEl&&proofEl.files&&proofEl.files[0];
   const finish=async (proof)=>{
     try{
+      const roundedAmt=Math.round(amt*100)/100;
+      const pend=window._pendingDepositBonus;
       const bonusLine=[...document.querySelectorAll('.pay-detail-card div')].find(x=>x.textContent.includes('Bonus balance'));
-      const bonus=bonusLine?parseFloat(bonusLine.querySelector('b')?.textContent.replace(/[^0-9.]/g,''))||0:0;
+      const domBonus=bonusLine?parseFloat(bonusLine.querySelector('b')?.textContent.replace(/[^0-9.]/g,''))||0:0;
+      let activeBonusObj=(pend && pend.explicitNone)?null:pend;
+      if(!activeBonusObj && !(pend && pend.explicitNone)){
+        const opts=getDepositBonusOptions();
+        activeBonusObj=opts[0]||null;
+      }
+      let bonus=0;
+      if(activeBonusObj){
+        bonus=String(activeBonusObj.mode||'percent')==='fixed'
+          ?(Number(activeBonusObj.value)||0)
+          :(roundedAmt*(Number(activeBonusObj.value)||0)/100);
+        bonus=Math.round(bonus*100)/100;
+      }
+      if(!(bonus>0) && domBonus>0 && !(pend && pend.explicitNone)){
+        bonus=Math.round(domBonus*100)/100;
+      }
+      const creditedTotal=Math.round((roundedAmt+bonus)*100)/100;
       const depInternalId='DEP_'+Date.now();
       const userEmail=normalizeLoginEmail(STORE.currentUserEmail||STORE.loggedIn||S.adm.email||'')||(STORE.currentUserEmail||STORE.loggedIn||S.adm.email||'');
       const userId=STORE.userId||S.adm.userId||'';
-      const tx={id:depInternalId,type:'deposit',method:methodName,methodId,amount:amt,txid,historyId:_makePaymentHistoryId(depInternalId+Math.random()),status:'pending',remark:'',account:'live',accountLabel:'Live Account',bonus_amount:bonus,credited_total:amt+bonus,bonus_code:window._pendingDepositBonus?.code||'',bonus_name:window._pendingDepositBonus?.name||'',bonus_mode:window._pendingDepositBonus?.mode||'',bonus_value:parseFloat(window._pendingDepositBonus?.value)||0,user_email:userEmail,userEmail:userEmail,userId:userId,proofImage:proof||'',_srvSynced:false,time:new Date().toLocaleString(),created_at:new Date().toISOString(),createdAt:Date.now()};
+      const tx={
+        id:depInternalId,type:'deposit',method:methodName,methodId,amount:roundedAmt,txid,
+        historyId:_makePaymentHistoryId(depInternalId+Math.random()),status:'pending',remark:'',
+        account:'live',accountLabel:'Live Account',
+        bonus_amount:bonus,bonusAmount:bonus,
+        credited_total:creditedTotal,creditedTotal:creditedTotal,
+        bonus_code:activeBonusObj?.code||(pend?.explicitNone?'__none__':''),
+        bonus_name:activeBonusObj?.name||'',
+        bonus_mode:activeBonusObj?.mode||'',
+        bonus_value:parseFloat(activeBonusObj?.value)||0,
+        user_email:userEmail,userEmail:userEmail,userId:userId,proofImage:proof||'',
+        _srvSynced:false,time:new Date().toLocaleString(),created_at:new Date().toISOString(),createdAt:Date.now()
+      };
       S.transactions.unshift(tx);
       _savePaymentHistoryCache(userEmail,S.transactions);
       saveS();
@@ -9259,7 +9363,14 @@ function updatePaymentsTopbar(){
     var acc=S.acc||'live', bal=Number(S.bals&&S.bals[acc]||0);
     var type=document.getElementById('payments-acc-type'), tb=document.getElementById('payments-top-bal'), lb=document.getElementById('payments-live-bal'), db=document.getElementById('payments-demo-bal'), em=document.getElementById('payments-balance-email');
     if(type) type.textContent=acc==='demo'?'DEMO':'LIVE'; if(tb) tb.textContent='$'+bal.toFixed(2); if(lb) lb.textContent='$'+Number(S.bals?.live||0).toFixed(2); if(db) db.textContent='$'+Number(S.bals?.demo||0).toFixed(2); if(em) em.textContent=STORE.currentUserEmail||STORE.loggedIn||'user@example.com';
-    var pct=Number(S.adm?.depositBonusPct)||Number(S.adm?.bonusValue)||0; if(!pct) pct=95; var bt=document.getElementById('payments-bonus-text'), bp=document.getElementById('payments-bonus-pct'); if(bt) bt.innerHTML='Get a <b>'+pct+'% bonus</b> on your deposit!'; if(bp) bp.textContent=pct+'%';
+    var activeBanner=_getActiveNoticeBanner();
+    var pct=_getActiveNoticeBonusPct();
+    var bt=document.getElementById('payments-bonus-text'), bp=document.getElementById('payments-bonus-pct');
+    if(bt){
+      var bParsed=activeBanner?(_extractBonusPctFromText(activeBanner.pct)||_extractBonusPctFromText(activeBanner.text)):0;
+      bt.innerHTML=(activeBanner&&activeBanner.text&&(!bParsed||bParsed===pct))?String(activeBanner.text):('Get a <b>'+(pct||95)+'% bonus</b> on your deposit!');
+    }
+    if(bp) bp.textContent=(pct||95)+'%';
     var ns=getNotifs(); var unread=ns.filter(function(n){return n.unread}).length; var nc=document.getElementById('payments-notif-count'); if(nc) nc.textContent=unread>99?'99+':String(unread);
   }catch(e){}
 }
@@ -9331,11 +9442,15 @@ function renderPaymentsPage(){
     var st=String(tx.status||'pending').toLowerCase();
     var statusClass=st==='approved'||st==='confirmed'||st==='success'?'success':st==='rejected'||st==='failed'?'failed':'pending';
     var statusText=statusClass==='success'?(isBonus?'Credited':'Succeeded'):statusClass==='failed'?'Failed':'Pending';
-    var amt=Math.abs(parseFloat(tx.amount)||0).toFixed(2);
+    var amtNum=Math.abs(parseFloat(tx.amount)||0);
+    var amt=amtNum.toFixed(2);
+    var bonusAmt=Math.max(0,parseFloat(tx.bonus_amount??tx.bonusAmount)||0);
+    var creditTotal=Math.max(amtNum,parseFloat(tx.credited_total??tx.creditedTotal)||(amtNum+bonusAmt));
+    var bonusSub=(isD && bonusAmt>0)?('<div style="font-size:10px;color:#34d399;font-weight:700;margin-top:2px">+$'+bonusAmt.toFixed(2)+' bonus → $'+creditTotal.toFixed(2)+'</div>'):'';
     var method=tx.method||tx.methodName||(isBonus?(String(tx.reason||'').indexOf('signup')!==-1?'Registration Bonus':'Referral Bonus'):'Payment');
     var title=isBonus?(String(tx.reason||'').indexOf('signup')!==-1?'Registration Bonus':'Referral Bonus'):(isD?'Deposit':'Withdrawal');
     var positive=isD||isBonus;
-    return '<div class="payment-row"><div class="payment-left"><div class="payment-id">'+_paymentHistoryId(tx)+'</div><div class="payment-time">'+_formatPaymentTime(tx)+'</div><div class="payment-status '+statusClass+'">'+statusText+'</div></div><div class="payment-right"><div class="payment-amount '+(positive?'deposit':'withdrawal')+'">'+(positive?'+':'-')+'$'+amt+'</div><div class="payment-method">'+String(method)+'</div><div class="payment-type">'+title+'</div></div></div>';
+    return '<div class="payment-row"><div class="payment-left"><div class="payment-id">'+_paymentHistoryId(tx)+'</div><div class="payment-time">'+_formatPaymentTime(tx)+'</div><div class="payment-status '+statusClass+'">'+statusText+'</div></div><div class="payment-right"><div class="payment-amount '+(positive?'deposit':'withdrawal')+'">'+(positive?'+':'-')+'$'+amt+'</div>'+bonusSub+'<div class="payment-method">'+String(method)+'</div><div class="payment-type">'+title+'</div></div></div>';
   }).join('');
   updatePaymentsPager(totalPages);
   var sc=document.querySelector('body.payments-open .payments-page>.ov-body');
@@ -9423,10 +9538,13 @@ function renderTransactionHistory(){
     const sCol=(st==='approved'||st==='confirmed'||st==='success')?'#0ecb81':(st==='rejected'||st==='failed')?'#f6465d':'#f0b90b';
     const sIcon=(st==='approved'||st==='confirmed'||st==='success')?'✅':(st==='rejected'||st==='failed')?'❌':'⏳';
     const sLbl=isBonus?(st==='approved'||st==='confirmed'||st==='success'?'Bonus Credited':st==='rejected'?'Bonus Rejected':'Bonus Pending'):(st==='approved'?(isD?'Deposit Completed':'Withdrawal Successful'):st==='rejected'?(isD?'Deposit Rejected':'Withdrawal Rejected'):(isD?'Deposit Pending':'Withdrawal Pending'));
-    const approvedAmt=parseFloat(tx.approvedAmount||0)||0; const bonusAmt=parseFloat(tx.bonusAmount??tx.bonus_amount)||0; const creditTotal=parseFloat(tx.creditedTotal??tx.credited_total)||0;
+    const approvedAmt=parseFloat(tx.approvedAmount||tx.amount||0)||0; const bonusAmt=parseFloat(tx.bonusAmount??tx.bonus_amount)||0; const creditTotal=parseFloat(tx.creditedTotal??tx.credited_total)||(approvedAmt+bonusAmt);
     const title=isBonus?(String(tx.reason||'').indexOf('signup')!==-1?'Registration Bonus':'Referral Bonus'):(isD?'Deposit':'Withdrawal');
     const signed=(isD||isBonus)?'+':'-';
-    html+=`<div style="padding:12px 16px;border-bottom:1px solid rgba(255,255,255,.04)"><div style="display:flex;align-items:flex-start"><div style="flex:1;min-width:0"><div style="font-size:13px;font-weight:600;color:var(--text);font-family:monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${tx.id}</div><div style="font-size:11px;color:var(--text2);margin-top:3px">${tx.time||''} · ${tx.method||title}</div><div style="display:inline-flex;align-items:center;gap:5px;margin-top:6px;padding:4px 10px;border-radius:20px;background:${sCol}15;border:1px solid ${sCol}30"><span style="font-size:12px">${sIcon}</span><span style="font-size:12px;font-weight:700;color:${sCol}">${sLbl}</span></div>${isD&&st==='approved'?`<div style="font-size:10px;color:var(--text2);margin-top:6px">Credited $${approvedAmt.toFixed(2)}${bonusAmt>0?` + Bonus $${bonusAmt.toFixed(2)} = <b style="color:var(--up)">$${creditTotal.toFixed(2)}</b>`:''}</div>`:''}</div><div style="text-align:right;flex-shrink:0;margin-left:12px"><div style="font-size:16px;font-weight:800;color:${(isD||isBonus)?'var(--up)':sCol};font-family:monospace">${signed}$${Math.abs(parseFloat(tx.amount)||0).toFixed(2)}</div><div style="font-size:11px;color:var(--text2);margin-top:3px">${title}</div></div></div></div>`;
+    const depBonusNote=(isD && bonusAmt>0)
+      ? `<div style="font-size:10px;color:var(--text2);margin-top:6px">${st==='approved'?'Credited':'With bonus'} $${approvedAmt.toFixed(2)} + Bonus $${bonusAmt.toFixed(2)} = <b style="color:var(--up)">$${creditTotal.toFixed(2)}</b></div>`
+      : (isD && st==='approved' ? `<div style="font-size:10px;color:var(--text2);margin-top:6px">Credited $${approvedAmt.toFixed(2)}</div>` : '');
+    html+=`<div style="padding:12px 16px;border-bottom:1px solid rgba(255,255,255,.04)"><div style="display:flex;align-items:flex-start"><div style="flex:1;min-width:0"><div style="font-size:13px;font-weight:600;color:var(--text);font-family:monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${tx.id}</div><div style="font-size:11px;color:var(--text2);margin-top:3px">${tx.time||''} · ${tx.method||title}</div><div style="display:inline-flex;align-items:center;gap:5px;margin-top:6px;padding:4px 10px;border-radius:20px;background:${sCol}15;border:1px solid ${sCol}30"><span style="font-size:12px">${sIcon}</span><span style="font-size:12px;font-weight:700;color:${sCol}">${sLbl}</span></div>${depBonusNote}</div><div style="text-align:right;flex-shrink:0;margin-left:12px"><div style="font-size:16px;font-weight:800;color:${(isD||isBonus)?'var(--up)':sCol};font-family:monospace">${signed}$${Math.abs(parseFloat(tx.amount)||0).toFixed(2)}</div><div style="font-size:11px;color:var(--text2);margin-top:3px">${title}</div></div></div></div>`;
   });
   if(totalPages>1){
     html+=`<div style="display:flex;align-items:center;justify-content:center;gap:16px;padding:16px 14px"><button onclick="txPageNav(-1)" style="padding:11px 22px;background:rgba(255,255,255,.07);border:1px solid var(--border);border-radius:8px;color:var(--text);font-size:13px;font-weight:600;cursor:pointer;font-family:var(--font)">‹ Prev</button><span style="font-size:13px;font-weight:700;color:var(--text2)">${page+1}/${totalPages}</span><button onclick="txPageNav(1)" style="padding:11px 22px;background:rgba(255,255,255,.07);border:1px solid var(--border);border-radius:8px;color:var(--text);font-size:13px;font-weight:600;cursor:pointer;font-family:var(--font)">Next ›</button></div>`;
@@ -12949,24 +13067,105 @@ function admAddSignal(){
   initSignals(); saveS(); renderAdm('signals'); toast('Signal added','up');
 }
 function admRemoveSignal(i){ S.adm.signals.splice(i,1); initSignals(); saveS(); renderAdm('signals'); }
-function admSendNotif(){
+function _syncNoticeBonusFromPct(pct, on, bannerText, bannerPct, bannerColor){
+  var v=Math.max(0,Math.min(1000,parseFloat(pct)||0));
+  var active=!!on && v>0;
+  S.adm.depositBonusPct=v;
+  S.adm.depositBonusOn=active;
+  S.adm.bonusOn=active;
+  S.adm.bonusMode='percent';
+  S.adm.bonusValue=active?v:0;
+  S.adm.payments=S.adm.payments||{};
+  S.adm.payments.bonusCodes=active?[{code:'BONUS_'+v,name:v+'% Deposit Bonus',value:v,mode:'percent',enabled:true}]:[];
+  if(!Array.isArray(S.adm.banners)) S.adm.banners=[];
+  if(bannerText!==undefined){
+    S.adm.banners.push({
+      id:Date.now(),
+      text:bannerText,
+      pct:bannerPct||(v+'%'),
+      color:bannerColor||'#0d2e1a,#1a4a2a',
+      active:true
+    });
+  }else{
+    if(!S.adm.banners.length && v>0){
+      S.adm.banners=[{id:1,text:'Get a <b>'+v+'% bonus</b> on your deposit!',pct:v+'%',active:active,color:'#0d2e1a,#1a4a2a'}];
+    }else if(S.adm.banners.length){
+      var idx=S.adm.banners.findIndex(function(b){ return b && b.active!==false; });
+      if(idx<0) idx=S.adm.banners.length-1;
+      S.adm.banners[idx]=Object.assign({},S.adm.banners[idx],{
+        text:'Get a <b>'+v+'% bonus</b> on your deposit!',
+        pct:v+'%',
+        active:active
+      });
+    }
+  }
+}
+async function admSendNotif(){
   const title=document.getElementById('n-title').value.trim();
   const body=document.getElementById('n-body').value.trim();
   const icon=document.getElementById('n-icon').value||'📢';
   if(!title){ toast('Enter notification title','down'); return; }
   S.adm.notifications.unshift({ title, body, icon, iconBg:'rgba(24,144,255,.15)', time:'Just now', unread:true });
-  initNotifList(); saveS(); renderAdm('notifs'); toast('Notification sent!','up');
+  const combined=title+' '+body;
+  const parsedPct=/(bonus|deposit|বোনাস|ডিপোজিট)/i.test(combined)?_extractBonusPctFromText(combined):0;
+  if(parsedPct>0){
+    _syncNoticeBonusFromPct(parsedPct,true);
+    updateBonusBanner();
+  }
+  initNotifList(); saveS(); renderAdm('notifs');
+  try{ await sbSaveAdminSettings(); toast(parsedPct>0?('Notification sent & '+parsedPct+'% bonus activated!'):'Notification sent!','up'); }
+  catch(_e){ toast('Notification sent!','up'); }
 }
-function admRemoveNotif(i){ S.adm.notifications.splice(i,1); initNotifList(); saveS(); renderAdm('notifs'); }
-function admClearNotifs(){ S.adm.notifications=[]; initNotifList(); saveS(); renderAdm('notifs'); }
-function admAddBanner(){
+async function admRemoveNotif(i){
+  S.adm.notifications.splice(i,1); initNotifList(); saveS(); renderAdm('notifs');
+  try{ await sbSaveAdminSettings(); }catch(_e){}
+}
+async function admClearNotifs(){
+  S.adm.notifications=[]; initNotifList(); saveS(); renderAdm('notifs');
+  try{ await sbSaveAdminSettings(); }catch(_e){}
+}
+async function admAddBanner(){
   const text=document.getElementById('b-text').value.trim();
   if(!text){ toast('Enter banner text','down'); return; }
-  S.adm.banners.push({ id:Date.now(), text, pct:document.getElementById('b-pct').value, color:document.getElementById('b-color').value, active:true });
-  saveS(); updateBonusBanner(); renderAdm('banners'); toast('Banner added','up');
+  const pctStr=document.getElementById('b-pct').value.trim();
+  const colorStr=document.getElementById('b-color').value.trim()||'#0d2e1a,#1a4a2a';
+  const parsedPct=_extractBonusPctFromText(pctStr)||_extractBonusPctFromText(text);
+  if(parsedPct>0){
+    _syncNoticeBonusFromPct(parsedPct,true,text,pctStr||(parsedPct+'%'),colorStr);
+  }else{
+    S.adm.banners.push({ id:Date.now(), text, pct:pctStr, color:colorStr, active:true });
+  }
+  saveS(); updateBonusBanner(); renderAdm('banners');
+  try{ await sbSaveAdminSettings(); toast(parsedPct>0?('Banner added & '+parsedPct+'% bonus active'):'Banner added','up'); }
+  catch(_e){ toast('Banner added','up'); }
 }
-function admRemoveBanner(i){ S.adm.banners.splice(i,1); saveS(); updateBonusBanner(); renderAdm('banners'); }
-function toggleBanner(i, el){ S.adm.banners[i].active=!S.adm.banners[i].active; el.className='a-sw '+(S.adm.banners[i].active?'on':'off'); saveS(); updateBonusBanner(); }
+async function admRemoveBanner(i){
+  S.adm.banners.splice(i,1);
+  const active=S.adm.banners.filter(function(b){ return b && b.active!==false; });
+  const latest=active.length?active[active.length-1]:null;
+  const parsedPct=latest?(_extractBonusPctFromText(latest.pct)||_extractBonusPctFromText(latest.text)):0;
+  if(latest && parsedPct>0){
+    S.adm.depositBonusPct=parsedPct; S.adm.depositBonusOn=true; S.adm.bonusOn=true; S.adm.bonusValue=parsedPct;
+  }else if(!active.length){
+    S.adm.depositBonusOn=false; S.adm.bonusOn=false; S.adm.bonusValue=0;
+  }
+  saveS(); updateBonusBanner(); renderAdm('banners');
+  try{ await sbSaveAdminSettings(); }catch(_e){}
+}
+async function toggleBanner(i, el){
+  S.adm.banners[i].active=!S.adm.banners[i].active;
+  el.className='a-sw '+(S.adm.banners[i].active?'on':'off');
+  const active=S.adm.banners.filter(function(b){ return b && b.active!==false; });
+  const latest=S.adm.banners[i].active?S.adm.banners[i]:(active.length?active[active.length-1]:null);
+  const parsedPct=latest?(_extractBonusPctFromText(latest.pct)||_extractBonusPctFromText(latest.text)):0;
+  if(latest && parsedPct>0){
+    S.adm.depositBonusPct=parsedPct; S.adm.depositBonusOn=true; S.adm.bonusOn=true; S.adm.bonusValue=parsedPct;
+  }else if(!active.length){
+    S.adm.depositBonusOn=false; S.adm.bonusOn=false; S.adm.bonusValue=0;
+  }
+  saveS(); updateBonusBanner();
+  try{ await sbSaveAdminSettings(); }catch(_e){}
+}
 function getAdmDepositBonusCodes(){
   S.adm.payments=S.adm.payments||{};
   return Array.isArray(S.adm.payments.bonusCodes)?S.adm.payments.bonusCodes:[];
@@ -12974,10 +13173,7 @@ function getAdmDepositBonusCodes(){
 async function persistAdmDepositBonuses(){
   var inp=document.getElementById('adm-new-bonus-pct');
   var v=Math.max(0,Math.min(1000,parseFloat(inp?.value)||0));
-  S.adm.depositBonusPct=v; S.adm.depositBonusOn=!!S.adm.depositBonusOn;
-  S.adm.bonusOn=S.adm.depositBonusOn; S.adm.bonusMode='percent'; S.adm.bonusValue=S.adm.depositBonusOn?v:0;
-  S.adm.payments=S.adm.payments||{};
-  S.adm.payments.bonusCodes=S.adm.depositBonusOn&&v>0?[{code:'BONUS_'+v,name:v+'% Deposit Bonus',value:v,mode:'percent',enabled:true}]:[];
+  _syncNoticeBonusFromPct(v,!!S.adm.depositBonusOn);
   saveS(); updateBonusBanner();
   try{await sbSaveAdminSettings();toast('✓ Bonus updated','up');}catch(e){toast('Bonus saved locally','info');}
 }
@@ -14919,6 +15115,17 @@ function sbApplyAdminSettings(p){
   if(p.bonusValue !== undefined) S.adm.bonusValue = Math.max(0, parseFloat(p.bonusValue)||0);
   if(p.depositBonusPct !== undefined) S.adm.depositBonusPct = Math.max(0, Math.min(1000, parseFloat(p.depositBonusPct)||0));
   if(p.depositBonusOn !== undefined) S.adm.depositBonusOn = p.depositBonusOn === true;
+  if(p.depositBonusPct === undefined && Array.isArray(p.banners)){
+    var _ab = p.banners.filter(function(b){ return b && b.active !== false; });
+    var _lb = _ab.length ? _ab[_ab.length - 1] : null;
+    if(_lb){
+      var _bp = _extractBonusPctFromText(_lb.pct) || _extractBonusPctFromText(_lb.text);
+      if(_bp > 0){
+        S.adm.depositBonusPct = _bp;
+        if(p.depositBonusOn === undefined) S.adm.depositBonusOn = true;
+      }
+    }
+  }
   if(p.premiumAppLink !== undefined) S.adm.premiumAppLink = String(p.premiumAppLink || '').trim();
   // Admin ON/OFF is authoritative for the banner. A remote OFF hides it immediately.
   if(p.depositBonusOn !== undefined){
@@ -14966,6 +15173,7 @@ function sbApplyAdminSettings(p){
   saveStore(STORE);
   if(typeof initNotifList==='function') initNotifList();
   if(typeof updateBonusBanner==='function') updateBonusBanner();
+  if(typeof updateDepositSummary==='function' && document.getElementById('dep-amount-inp')) updateDepositSummary();
   if(typeof initSignals==='function') initSignals();
   if(typeof renderSupportContacts==='function') renderSupportContacts();
   if(p.payments){
