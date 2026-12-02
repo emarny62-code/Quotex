@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { Component, type ErrorInfo, type ReactNode, useEffect, useState } from 'react';
+import './firebase';
 
 type DialogState =
   | {
@@ -17,6 +18,44 @@ declare global {
   }
 }
 
+interface ErrorBoundaryState {
+  hasError: boolean;
+  message: string;
+}
+
+class AppErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryState> {
+  state: ErrorBoundaryState = { hasError: false, message: '' };
+
+  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+    return { hasError: true, message: error?.message || 'Unexpected application error' };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo): void {
+    console.error('[AppErrorBoundary]', error, info);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="fixed inset-0 z-[2147483646] flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-sm rounded-xl border border-white/10 bg-[#252b3a] p-5 text-[#eaecef] shadow-2xl">
+            <div className="mb-2 text-base font-bold text-white">Connection Error</div>
+            <div className="mb-4 break-words text-xs text-[#c6ccd8]">{this.state.message}</div>
+            <button
+              type="button"
+              onClick={() => this.setState({ hasError: false, message: '' })}
+              className="w-full rounded-lg bg-[#0ecb81] px-4 py-2 text-sm font-bold text-white transition hover:bg-[#0ab36e]"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 function makeFallbackBadgeSvg(altText: string): string {
   const label = (altText || 'FX')
     .replace(/[^a-zA-Z0-9]/g, '')
@@ -26,7 +65,7 @@ function makeFallbackBadgeSvg(altText: string): string {
   return `data:image/svg+xml;charset=UTF-8,${encodeURIComponent(svg)}`;
 }
 
-export default function App() {
+function BridgeOverlay() {
   const [dialog, setDialog] = useState<DialogState>(null);
 
   useEffect(() => {
@@ -131,5 +170,13 @@ export default function App() {
         </div>
       </div>
     </div>
+  );
+}
+
+export default function App() {
+  return (
+    <AppErrorBoundary>
+      <BridgeOverlay />
+    </AppErrorBoundary>
   );
 }

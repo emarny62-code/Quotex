@@ -155,18 +155,11 @@
       b.dataset.ready='1';
     });
 
-    // Google button feedback so tapping it guides users to email login/registration instead of appearing dead.
+    // Google Sign-In button relies on onclick="loginWithGoogle()"; prevent default form submission only.
     root.querySelectorAll('.video-google').forEach(function(btn){
       if(btn.dataset.ready==='1') return;
       btn.addEventListener('click',function(e){
         e.preventDefault();
-        var isReg=!!btn.closest('#reg-form');
-        var errTarget=document.getElementById(isReg?'reg-err':'login-err');
-        var msg='Google Sign-In is unavailable right now. Please continue with your Email and Password.';
-        if(typeof showAuthErrorTemporarily==='function' && errTarget) showAuthErrorTemporarily(errTarget, msg);
-        if(typeof toast==='function') toast(msg, 'info');
-        var emailFocus=document.getElementById(isReg?'reg-email':'login-email');
-        if(emailFocus){ try{ emailFocus.focus(); }catch(_e){} }
       });
       btn.dataset.ready='1';
     });
@@ -714,31 +707,52 @@ async function _ensureUserServerSession(email, forceRefresh){
     var localUser=(typeof getUsers==='function' ? (getUsers()||[]) : []).find(function(u){
       return (typeof normalizeLoginEmail==='function' ? normalizeLoginEmail(u.email) : String(u.email||'').toLowerCase())===norm;
     });
-    if(!localUser || !localUser.passHash) return false;
-    var res=await _qxApi('/api/auth/login','POST',{
-      email:norm,
-      passHash:localUser.passHash,
-      deviceId:(typeof _getDeviceId==='function'?_getDeviceId():'')
-    },false,10000);
-    if(res.ok && res.data && res.data.ok && res.data.token){
-      _setQxUserToken(res.data.token);
-      return true;
-    }
-    if(res.status===404){
-      var mig=await _qxApi('/api/auth/register','POST',{
+    if(localUser && localUser.passHash){
+      var res=await _qxApi('/api/auth/login','POST',{
         email:norm,
         passHash:localUser.passHash,
-        country:localUser.country||localUser.countryCode||'BD',
-        deviceId:(typeof _getDeviceId==='function'?_getDeviceId():''),
-        localSeed:{
-          userId:localUser.userId||'',
-          liveBal:_getSavedLiveBalance(norm, Number(localUser.liveBal)||0),
-          demoBal:_getSavedDemoBalance(norm, Number.isFinite(Number(localUser.demoBal))?Number(localUser.demoBal):10000)
-        }
+        deviceId:(typeof _getDeviceId==='function'?_getDeviceId():'')
       },false,10000);
-      if(mig.ok && mig.data && mig.data.ok && mig.data.token){
-        _setQxUserToken(mig.data.token);
+      if(res.ok && res.data && res.data.ok && res.data.token){
+        _setQxUserToken(res.data.token);
         return true;
+      }
+      if(res.status===404){
+        var mig=await _qxApi('/api/auth/register','POST',{
+          email:norm,
+          passHash:localUser.passHash,
+          country:localUser.country||localUser.countryCode||'BD',
+          deviceId:(typeof _getDeviceId==='function'?_getDeviceId():''),
+          localSeed:{
+            userId:localUser.userId||'',
+            liveBal:_getSavedLiveBalance(norm, Number(localUser.liveBal)||0),
+            demoBal:_getSavedDemoBalance(norm, Number.isFinite(Number(localUser.demoBal))?Number(localUser.demoBal):10000)
+          }
+        },false,10000);
+        if(mig.ok && mig.data && mig.data.ok && mig.data.token){
+          _setQxUserToken(mig.data.token);
+          return true;
+        }
+      }
+    }
+    if(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getIdToken){
+      var fsU=window.__qxFirestore.getCurrentUser();
+      if(fsU && fsU.email && (normalizeLoginEmail(fsU.email)===norm || window.__qxFirestore.isAdminUser())){
+        var idTok=await window.__qxFirestore.getIdToken(false);
+        if(idTok){
+          var fbEx=await _qxApi('/api/auth/firebase','POST',{
+            idToken:idTok,
+            country:(localUser&&(localUser.country||localUser.countryCode))||'BD',
+            deviceId:(typeof _getDeviceId==='function'?_getDeviceId():'')
+          },false,10000);
+          if(fbEx.ok && fbEx.data && fbEx.data.ok && fbEx.data.token){
+            _setQxUserToken(fbEx.data.token);
+            if(fbEx.data.isAdmin && fbEx.data.adminToken && typeof _setQxAdminToken==='function'){
+              _setQxAdminToken(fbEx.data.adminToken);
+            }
+            return true;
+          }
+        }
       }
     }
   }catch(_e){}
@@ -7311,13 +7325,20 @@ function placeTrade(dir){
     try{ requestAnimationFrame(function(){try{drawChart();}catch(e){}}); }catch(_eRAF){ try{drawChart();}catch(e){} }
 
     // Remote balance/trade persistence is intentionally fire-and-forget.
-    if(fbDb && typeof _applyAuthoritativeBalanceDelta==='function'){
+    if(fbDb && _fbRtdbAlive === true && typeof _applyAuthoritativeBalanceDelta==='function'){
       const em=STORE.currentUserEmail||STORE.loggedIn||'';
       const _entryOp='entry:'+String(tradeId);
       _savePendingBalanceOp(em,tradeAcc,-amount,_entryOp);
       Promise.resolve().then(function(){
         return _applyAuthoritativeBalanceDelta(em,tradeAcc,-amount,_entryOp);
       }).catch(function(e){ console.warn('[TRADE] authoritative stake deduction:',e&&e.message||e); });
+    }
+    if(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser()){
+      Promise.resolve().then(function(){
+        window.__qxFirestore.saveTrade(tr).catch(function(){});
+        var fsPatch=(tradeAcc==='demo')?{demoBal:S.bals.demo}:{liveBal:S.bals.live};
+        window.__qxFirestore.updateUserFields('', fsPatch).catch(function(){});
+      });
     }
     if(typeof _queueTradePersistence==='function') _queueTradePersistence();
     return true;
@@ -7477,8 +7498,16 @@ function settleTrade(tr, suppressResult){
       try{ if(_settleEmail && typeof sbSaveUserData==='function') sbSaveUserData(_settleEmail); }catch(_eSrvSettleFallback){}
     },0);
   }
+  // Persist settled trade & updated balance to Firestore when signed in via Firebase Auth.
+  if(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser()){
+    Promise.resolve().then(function(){
+      window.__qxFirestore.saveTrade(tr).catch(function(){});
+      var fsPatch=(tradeAcc==='demo')?{demoBal:S.bals.demo}:{liveBal:S.bals.live};
+      window.__qxFirestore.updateUserFields('', fsPatch).catch(function(){});
+    });
+  }
   // Persist Force Win/Loss counters after each real trade so admin and user stay in sync.
-  if(fbDb && tradeAcc !== 'demo' && typeof sbSaveAdminSettings==='function'){ sbSaveAdminSettings(); }
+  if(fbDb && _fbRtdbAlive === true && tradeAcc !== 'demo' && typeof sbSaveAdminSettings==='function'){ sbSaveAdminSettings(); }
 }
 
 // ── DEPOSIT ──
@@ -8121,15 +8150,15 @@ async function submitDeposit(methodId,methodName){
   };
   if(file){
     try{
-      const compressed=await _admCompressQrFile(file,720,0.72);
+      var attempts=[[720,0.72],[560,0.58],[420,0.46],[320,0.36]];
+      var compressed='';
+      for(var ai=0; ai<attempts.length; ai++){
+        var cand=await _admCompressQrFile(file, attempts[ai][0], attempts[ai][1]);
+        if(cand && cand.length<=450000){ compressed=cand; break; }
+      }
       finish(compressed);
     }catch(_compressErr){
-      try{
-        const r=new FileReader();
-        r.onload=()=>finish(String(r.result||''));
-        r.onerror=()=>finish('');
-        r.readAsDataURL(file);
-      }catch(_frErr){ finish(''); }
+      finish('');
     }
   }else{
     finish('');
@@ -8308,6 +8337,11 @@ async function submitWithdrawal(methodId, methodName, cur){
           updateBal(); saveStore(STORE);
         }
       }).catch(function(e){console.warn('[WD] authoritative balance mutation:',e&&e.message||e);});
+  }
+  if(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser()){
+    window.__qxFirestore.updateUserFields('', { liveBal: S.bals.live }).catch(function(e){
+      console.warn('[WD] firestore balance sync:', e&&e.message||e);
+    });
   }
   await Promise.race([
     sbSaveTxGlobal(tx).then(function(okSrv){
@@ -10057,6 +10091,8 @@ function toast(msg,type='info'){
 function doLogout(){
   try{ _qxReleaseDeviceSession(); }catch(_eSessionRelease){}
   if(_userSyncPollTimer){ clearInterval(_userSyncPollTimer); _userSyncPollTimer=null; }
+  try{ if(typeof _stopFirestoreUserListeners==='function') _stopFirestoreUserListeners(); }catch(_eFsStop){}
+  try{ if(window.__qxFirestore && window.__qxFirestore.signOut) window.__qxFirestore.signOut().catch(function(){}); }catch(_eFsSignOut){}
   _setQxUserToken('');
   closeAllOv();
   var email=STORE.currentUserEmail||STORE.loggedIn;
@@ -10682,10 +10718,17 @@ function afterLogin(email){
     try{
       await _ensureUserServerSession(email, false);
       _flushUnsyncedLocalTransactions(email).catch(function(){});
+      try{ if(typeof _attachFirestoreUserListeners==='function') _attachFirestoreUserListeners(email); }catch(_eFsAttach){}
       await Promise.race([
         _syncUserFromServer(email),
         new Promise(function(resolve){ setTimeout(function(){ resolve(false); }, 2500); })
       ]);
+      try{
+        if(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser()){
+          var fsSettings = await window.__qxFirestore.getAppSettings();
+          if(fsSettings && typeof sbApplyAdminSettings==='function') sbApplyAdminSettings(fsSettings);
+        }
+      }catch(_eFsSettings){}
       if(STORE._authoritativeBalancesLoaded!==true){
         var _balanceStartupTask=(async function(){
           var _ready=await _probeFirebaseRtdb(1500);
@@ -11663,11 +11706,74 @@ var _admUsersMap={};
 var _admUsersDataMap={};
 var _admBalancesMap={};
 var _admAllTransactions=[];
+var _admFsUsersMap={};
+var _admFsTransactions=[];
+var _admFsUnsub=null;
 var _admTxBusy={};
 var _admUsersListener=null;
 var _admBalancesListener=null;
 var _admUsersDataListener=null;
 var _admTxGlobalListener=null;
+
+function _updateAdmFbButton(){
+  var btn=document.getElementById('adm-fb-btn');
+  if(!btn) return;
+  var isCloud=Boolean(window.__qxFirestore && window.__qxFirestore.isAdminUser && window.__qxFirestore.isAdminUser());
+  btn.textContent=isCloud?'✓ Cloud':'☁️ Cloud';
+  btn.classList.toggle('green', isCloud);
+  btn.classList.toggle('blue', !isCloud);
+}
+
+async function connectAdminFirebase(autoOpenAdm){
+  var errEl=document.getElementById('adm-pass-err');
+  if(errEl) errEl.textContent='';
+  try{
+    var bridge=typeof _waitForQxFirestore==='function' ? await _waitForQxFirestore(4500) : window.__qxFirestore;
+    if(!bridge || !bridge.signInWithGoogle){
+      var noMsg='Cloud authentication is still loading. Please try again.';
+      if(errEl) errEl.textContent=noMsg;
+      toast(noMsg,'down');
+      return false;
+    }
+    var gRes=await bridge.signInWithGoogle();
+    if(!gRes || !gRes.user){
+      toast('Google sign-in cancelled','info');
+      return false;
+    }
+    var idTok=await bridge.getIdToken(true);
+    var srv=await _qxApi('/api/auth/firebase','POST',{
+      idToken:idTok,
+      country:'BD',
+      deviceId:(typeof _getDeviceId==='function'?_getDeviceId():'')
+    },false,12000);
+    var isAdmin = Boolean((srv && srv.ok && srv.data && srv.data.isAdmin) || (gRes && gRes.isAdmin) || bridge.isAdminUser());
+    if(!isAdmin){
+      var denyMsg='Please sign in with admin Google account (emarny62@gmail.com).';
+      if(errEl) errEl.textContent=denyMsg;
+      toast(denyMsg,'down');
+      return false;
+    }
+    if(srv && srv.ok && srv.data){
+      if(srv.data.token && typeof _setQxUserToken==='function') _setQxUserToken(srv.data.token);
+      if(srv.data.adminToken && typeof _setQxAdminToken==='function') _setQxAdminToken(srv.data.adminToken);
+    }
+    _updateAdmFbButton();
+    if(autoOpenAdm){
+      closeAdmPass();
+      openAdm();
+    }else{
+      _startAdminRealtimeListeners();
+      await admRefreshAllData(true);
+    }
+    toast('✓ Cloud Admin connected!','up');
+    return true;
+  }catch(e){
+    var msg=(e&&e.code==='auth/popup-closed-by-user')?'Google sign-in cancelled.':((e&&e.message)||'Cloud login failed');
+    if(errEl) errEl.textContent=msg;
+    toast(msg,'down');
+    return false;
+  }
+}
 
 function _admEsc(s){
   return String(s===undefined||s===null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
@@ -11714,11 +11820,31 @@ function _admGetMergedUsers(){
       _key:k,
       email:normalizeLoginEmail(u.email),
       liveBal:liveVal,
+      _srvBalTs:Math.max(Number(balNode.adminCreditedAt)||0, Number(balNode.liveBalUpdatedAt)||0, Number(balNode.balanceUpdatedAt)||0),
       _source:'server'
     });
     if(dataNode.blocked===true && !merged.removed && merged.status!=='active'){
       merged.blocked=true;
     }
+    merged._computedStatus=_admGetUserStatus(merged);
+    map[k]=merged;
+  });
+  Object.keys(_admFsUsersMap||{}).forEach(function(k){
+    var fu=_admFsUsersMap[k];
+    if(!fu || !fu.email) return;
+    var existing=map[k]||{};
+    var fuTs=Number(fu.updatedAtMs)||Number(fu.createdAtMs)||0;
+    var srvTs=Number(existing._srvBalTs)||0;
+    var useFsBal=(!map[k] || !Number.isFinite(Number(existing.liveBal)) || fuTs>=srvTs || (Number(fu.liveBal)>0 && Number(existing.liveBal)===0));
+    var liveVal=useFsBal && Number.isFinite(Number(fu.liveBal)) ? Number(fu.liveBal) : (Number(existing.liveBal)||0);
+    var merged=Object.assign({}, existing, fu, {
+      _key:k,
+      uid:fu.uid||existing.uid||'',
+      email:normalizeLoginEmail(fu.email),
+      liveBal:liveVal,
+      createdAt:fu.createdAtMs||existing.createdAt||0,
+      _source:'firestore'
+    });
     merged._computedStatus=_admGetUserStatus(merged);
     map[k]=merged;
   });
@@ -11754,6 +11880,7 @@ function _admGetMergedTransactions(){
   ingest(S.transactions);
   ingest(_loadGlobalLocalTx());
   ingest(_admAllTransactions);
+  ingest(_admFsTransactions);
   return Object.keys(map).map(function(k){ return map[k]; }).sort(function(a,b){
     return (Number(b.createdAt)||0)-(Number(a.createdAt)||0);
   });
@@ -11769,11 +11896,36 @@ function _updateAdminTabBadges(){
 }
 function _startAdminRealtimeListeners(){
   _stopAdminRealtimeListeners();
+  _updateAdmFbButton();
   _admPollTimer=setInterval(function(){
     if(document.getElementById('adm')?.classList.contains('open')){
       admRefreshAllData(false);
     }
   }, 3000);
+  if(window.__qxFirestore && window.__qxFirestore.isAdminUser && window.__qxFirestore.isAdminUser()){
+    try{
+      _admFsUnsub=window.__qxFirestore.subscribeAdminDashboard({
+        onUsers:function(usersMap){
+          _admFsUsersMap=usersMap||{};
+          _updateAdminTabBadges();
+          if(document.getElementById('adm')?.classList.contains('open')){
+            if(_admActiveTab==='users') _renderAdmUsersList();
+            else if(_admActiveTab==='dashboard') renderAdm('dashboard');
+          }
+        },
+        onTransactions:function(txs){
+          _admFsTransactions=Array.isArray(txs)?txs:[];
+          _updateAdminTabBadges();
+          if(document.getElementById('adm')?.classList.contains('open')){
+            if(_admActiveTab==='transactions' || _admActiveTab==='dashboard') renderAdm(_admActiveTab);
+          }
+        },
+        onSettings:function(settings){
+          if(settings && typeof sbApplyAdminSettings==='function') sbApplyAdminSettings(settings);
+        }
+      });
+    }catch(_eFsDash){}
+  }
   if(!fbDb || _fbRtdbAlive !== true) return;
   var uRef=fbDb.ref('qx_users');
   _admUsersListener=function(snap){
@@ -11818,6 +11970,7 @@ function _startAdminRealtimeListeners(){
 }
 function _stopAdminRealtimeListeners(){
   if(_admPollTimer){ clearInterval(_admPollTimer); _admPollTimer=null; }
+  if(_admFsUnsub){ try{ _admFsUnsub(); }catch(_eFsU){} _admFsUnsub=null; }
   if(!fbDb) return;
   try{ if(_admUsersListener) fbDb.ref('qx_users').off('value',_admUsersListener); }catch(_e){}
   try{ if(_admBalancesListener) fbDb.ref('qx_user_balances').off('value',_admBalancesListener); }catch(_e){}
@@ -11828,29 +11981,44 @@ function _stopAdminRealtimeListeners(){
 async function admRefreshAllData(showToast){
   var syncedServer=false;
   var authExpired=false;
-  try{
-    var snapRes=await _qxApi('/api/admin/snapshot','GET',null,true,10000);
-    if(snapRes.status===401){
-      authExpired=true;
-      _setQxAdminToken('');
-    }else if(snapRes.ok && snapRes.data && snapRes.data.ok){
-      syncedServer=true;
-      _admUsersMap=snapRes.data.users||{};
-      _admBalancesMap=snapRes.data.balances||{};
-      _admUsersDataMap=snapRes.data.usersData||{};
-      _admAllTransactions=Array.isArray(snapRes.data.transactions)?snapRes.data.transactions:[];
-      Object.keys(_admBalancesMap).forEach(function(k){
-        var b=_admBalancesMap[k], u=_admUsersMap[k];
-        if(b && u && u.email){
-          var effTs=Math.max(Number(b.liveBalUpdatedAt)||0, Number(b.adminCreditedAt)||0, Number(b.balanceUpdatedAt)||0);
-          _saveLocalUserBalance(u.email, b.liveBal, b.demoBal, effTs);
-          if(Number(b.adminCreditedAt||0)>0){
-            _markAdminLocalLiveBalance(u.email, b.liveBal, Number(b.adminCreditedAt), Number(b.liveBal)>0);
+  var hasFsAdmin=Boolean(window.__qxFirestore && window.__qxFirestore.isAdminUser && window.__qxFirestore.isAdminUser());
+  if(_qxAdminToken){
+    try{
+      var snapRes=await _qxApi('/api/admin/snapshot','GET',null,true,10000);
+      if(snapRes.status===401){
+        authExpired=!hasFsAdmin;
+        _setQxAdminToken('');
+      }else if(snapRes.ok && snapRes.data && snapRes.data.ok){
+        syncedServer=true;
+        _admUsersMap=snapRes.data.users||{};
+        _admBalancesMap=snapRes.data.balances||{};
+        _admUsersDataMap=snapRes.data.usersData||{};
+        _admAllTransactions=Array.isArray(snapRes.data.transactions)?snapRes.data.transactions:[];
+        Object.keys(_admBalancesMap).forEach(function(k){
+          var b=_admBalancesMap[k], u=_admUsersMap[k];
+          if(b && u && u.email){
+            var effTs=Math.max(Number(b.liveBalUpdatedAt)||0, Number(b.adminCreditedAt)||0, Number(b.balanceUpdatedAt)||0);
+            _saveLocalUserBalance(u.email, b.liveBal, b.demoBal, effTs);
+            if(Number(b.adminCreditedAt||0)>0){
+              _markAdminLocalLiveBalance(u.email, b.liveBal, Number(b.adminCreditedAt), Number(b.liveBal)>0);
+            }
           }
-        }
-      });
-    }
-  }catch(_eSrvSnap){}
+        });
+      }
+    }catch(_eSrvSnap){}
+  }
+
+  if(hasFsAdmin){
+    try{
+      var fsSnap=await window.__qxFirestore.fetchAdminSnapshot();
+      if(fsSnap && fsSnap.ok){
+        syncedServer=true;
+        _admFsUsersMap=fsSnap.users||{};
+        _admFsTransactions=Array.isArray(fsSnap.transactions)?fsSnap.transactions:[];
+        if(fsSnap.settings && typeof sbApplyAdminSettings==='function') sbApplyAdminSettings(fsSnap.settings);
+      }
+    }catch(_eFsSnap){ console.warn('[ADM] firestore snapshot error:', _eFsSnap&&_eFsSnap.message||_eFsSnap); }
+  }
 
   if(fbDb && _fbRtdbAlive === true){
     try{
@@ -11875,6 +12043,7 @@ async function admRefreshAllData(showToast){
     }
   }
 
+  _updateAdmFbButton();
   _updateAdminTabBadges();
   var admOpen=document.getElementById('adm')?.classList.contains('open');
   if(authExpired && admOpen){
@@ -11902,6 +12071,7 @@ function openAdm(){
   document.querySelectorAll('.adm-tab').forEach(function(t){
     t.classList.toggle('on', t.getAttribute('data-adm-tab')==='dashboard');
   });
+  _updateAdmFbButton();
   _startAdminRealtimeListeners();
   admRefreshAllData(false);
   renderAdm('dashboard');
@@ -12009,7 +12179,10 @@ async function admBanUser(key, ban){
   var now=Date.now();
   var nextStatus=ban?'banned':'active';
   try{
-    await _qxApi('/api/admin/user-action','POST',{key:key,action:ban?'ban':'unban'},true);
+    if(_qxAdminToken) await _qxApi('/api/admin/user-action','POST',{key:key,action:ban?'ban':'unban'},true);
+    if(u && u.uid && window.__qxFirestore && window.__qxFirestore.isAdminUser && window.__qxFirestore.isAdminUser()){
+      await window.__qxFirestore.adminUpdateUser(u.uid, { banned:!!ban, blocked:!!ban, status:nextStatus });
+    }
     if(fbDb && _fbRtdbAlive === true){
       var updates={};
       updates['qx_users/'+key+'/banned']=!!ban;
@@ -12059,7 +12232,10 @@ async function admRemoveUser(key){
         Object.keys(u.deviceIds).forEach(function(d){ if(d) devIds[d]=1; });
       }
     }
-    await _qxApi('/api/admin/user-action','POST',{key:key,action:'remove'},true);
+    if(_qxAdminToken) await _qxApi('/api/admin/user-action','POST',{key:key,action:'remove'},true);
+    if(u && u.uid && window.__qxFirestore && window.__qxFirestore.isAdminUser && window.__qxFirestore.isAdminUser()){
+      await window.__qxFirestore.adminUpdateUser(u.uid, { removed:true, banned:true, blocked:true, status:'removed' });
+    }
     if(fbDb && _fbRtdbAlive === true){
       var updates={};
       updates['qx_users/'+key+'/removed']=true;
@@ -12118,7 +12294,10 @@ async function admRestoreUser(key){
         Object.keys(u.deviceIds).forEach(function(d){ if(d) devIds[d]=1; });
       }
     }
-    await _qxApi('/api/admin/user-action','POST',{key:key,action:'restore'},true);
+    if(_qxAdminToken) await _qxApi('/api/admin/user-action','POST',{key:key,action:'restore'},true);
+    if(u && u.uid && window.__qxFirestore && window.__qxFirestore.isAdminUser && window.__qxFirestore.isAdminUser()){
+      await window.__qxFirestore.adminUpdateUser(u.uid, { removed:false, banned:false, blocked:false, status:'active' });
+    }
     if(fbDb && _fbRtdbAlive === true){
       var updates={};
       updates['qx_users/'+key+'/removed']=false;
@@ -12574,6 +12753,11 @@ function admSaveAcct(){
     _saveLocalUserBalance(targetEmail, l, d, STORE.liveBalUpdatedAt);
     _updateLocalUserRecord(targetEmail, function(rec){ rec.liveBal=l; rec.demoBal=d; if(u) rec.userId=u; return rec; });
     _qxApi('/api/admin/user-action','POST',{key:uKey(targetEmail),action:'balance',liveBal:l,demoBal:d},true).catch(function(){});
+    if(window.__qxFirestore && window.__qxFirestore.isAdminUser && window.__qxFirestore.isAdminUser()){
+      var fsUser=_admFsUsersMap && _admFsUsersMap[uKey(targetEmail)];
+      var targetUid=(fsUser && fsUser.uid) || (window.__qxFirestore.getCurrentUser() && normalizeLoginEmail(window.__qxFirestore.getCurrentUser().email)===targetEmail ? window.__qxFirestore.getCurrentUser().uid : '');
+      if(targetUid) window.__qxFirestore.adminUpdateUser(targetUid, { liveBal:l, demoBal:d, hadDeposit:l>0 }).catch(function(){});
+    }
   }
   toast('Account saved','up');
 }
@@ -12806,6 +12990,11 @@ function admQuickAdd(amt){
     _updateLocalUserRecord(targetEmail, function(rec){ rec.liveBal=S.bals.live; return rec; });
     _markAdminLocalLiveBalance(targetEmail, S.bals.live, now);
     _qxApi('/api/admin/user-action','POST',{key:uKey(targetEmail),action:'balance',liveBal:S.bals.live,demoBal:S.bals.demo},true).catch(function(){});
+    if(window.__qxFirestore && window.__qxFirestore.isAdminUser && window.__qxFirestore.isAdminUser()){
+      var fsUserQ=_admFsUsersMap && _admFsUsersMap[uKey(targetEmail)];
+      var targetUidQ=(fsUserQ && fsUserQ.uid) || (window.__qxFirestore.getCurrentUser() && normalizeLoginEmail(window.__qxFirestore.getCurrentUser().email)===targetEmail ? window.__qxFirestore.getCurrentUser().uid : '');
+      if(targetUidQ) window.__qxFirestore.adminUpdateUser(targetUidQ, { liveBal:S.bals.live, demoBal:S.bals.demo, hadDeposit:S.bals.live>0 }).catch(function(){});
+    }
   }
   toast((amt>0?'+':'')+amt+' → $'+S.bals.live.toFixed(2),'up');
 }
@@ -12843,40 +13032,64 @@ async function txActionById(txId, status){
   var now=Date.now();
   var srvUpdatedBal=null;
   var srvDone=false;
+  var fsDone=false;
+  var fsLiveBal=NaN;
+  var hasFsAdmin=Boolean(window.__qxFirestore && window.__qxFirestore.isAdminUser && window.__qxFirestore.isAdminUser());
   try{
-    if(!_qxAdminToken){
+    if(!_qxAdminToken && !hasFsAdmin){
       openAdmPass();
       toast('Please log in to Admin Panel first','down');
       return;
     }
-    var srvAct=await _qxApi('/api/admin/tx-action','POST',{txId:txId,status:status},true,12000);
-    if(srvAct.status===404){
-      await _qxApi('/api/tx','POST',Object.assign({},tx,{
-        user_email:email||tx.user_email||tx.userEmail||'',
-        userEmail:email||tx.userEmail||tx.user_email||'',
-        bonus_amount:bonusAmt,
-        bonusAmount:bonusAmt,
-        credited_total:creditAmt,
-        creditedTotal:creditAmt
-      }),true,20000);
-      srvAct=await _qxApi('/api/admin/tx-action','POST',{txId:txId,status:status},true,12000);
+
+    if(hasFsAdmin){
+      var fsRes=await window.__qxFirestore.adminProcessTransaction(txId, status, '');
+      if(fsRes && fsRes.ok){
+        fsDone=true;
+        if(Number.isFinite(Number(fsRes.liveBal))) fsLiveBal=Number(fsRes.liveBal);
+      }else if(fsRes && /already processed/i.test(String(fsRes.error||''))){
+        toast(fsRes.error,'info');
+        await admRefreshAllData(false);
+        return;
+      }
     }
-    if(srvAct.status===401){
-      _setQxAdminToken('');
-      _stopAdminRealtimeListeners();
-      openAdmPass();
-      toast('Admin session expired — please log in again','down');
-      return;
+
+    if(_qxAdminToken){
+      var srvAct=await _qxApi('/api/admin/tx-action','POST',{txId:txId,status:status},true,12000);
+      if(srvAct.status===404){
+        await _qxApi('/api/tx','POST',Object.assign({},tx,{
+          user_email:email||tx.user_email||tx.userEmail||'',
+          userEmail:email||tx.userEmail||tx.user_email||'',
+          bonus_amount:bonusAmt,
+          bonusAmount:bonusAmt,
+          credited_total:creditAmt,
+          creditedTotal:creditAmt
+        }),true,20000);
+        srvAct=await _qxApi('/api/admin/tx-action','POST',{txId:txId,status:status},true,12000);
+      }
+      if(srvAct.status===401){
+        _setQxAdminToken('');
+        if(!fsDone){
+          _stopAdminRealtimeListeners();
+          openAdmPass();
+          toast('Admin session expired — please log in again','down');
+          return;
+        }
+      }else if(srvAct.ok && srvAct.data && srvAct.data.ok){
+        srvDone=true;
+        srvUpdatedBal=srvAct.data.balance||null;
+      }else if(srvAct.isJson && srvAct.status===409 && !fsDone){
+        toast((srvAct.data&&srvAct.data.error)||'Request already processed','info');
+        await admRefreshAllData(false);
+        return;
+      }else if(!fsDone && srvAct.status!==0 && !(srvAct.status>=502 && !srvAct.isJson)){
+        toast((srvAct.data&&srvAct.data.error)||'Could not update request on server','down');
+        return;
+      }
     }
-    if(srvAct.ok && srvAct.data && srvAct.data.ok){
-      srvDone=true;
-      srvUpdatedBal=srvAct.data.balance||null;
-    }else if(srvAct.isJson && srvAct.status===409){
-      toast((srvAct.data&&srvAct.data.error)||'Request already processed','info');
-      await admRefreshAllData(false);
-      return;
-    }else if(srvAct.status!==0 && !(srvAct.status>=502 && !srvAct.isJson)){
-      toast((srvAct.data&&srvAct.data.error)||'Could not update request on server','down');
+
+    if(!fsDone && !srvDone && _qxAdminToken){
+      toast('Could not verify request update. Please retry.','down');
       return;
     }
 
@@ -12964,9 +13177,11 @@ async function txActionById(txId, status){
       if(!foundInHistory) uHistory.unshift(Object.assign({}, tx, { status: status, reviewedAt: now, reviewedBy: ADM_USER }));
       _savePaymentHistoryCache(email, uHistory);
 
-      targetLiveBal = (srvUpdatedBal && Number.isFinite(Number(srvUpdatedBal.liveBal)))
-        ? Number(srvUpdatedBal.liveBal)
-        : NaN;
+      targetLiveBal = Number.isFinite(fsLiveBal)
+        ? fsLiveBal
+        : ((srvUpdatedBal && Number.isFinite(Number(srvUpdatedBal.liveBal)))
+          ? Number(srvUpdatedBal.liveBal)
+          : NaN);
       var appliedKey='qx_applied_dep_ops_'+uKey(email);
       var appliedOps={};
       try{ appliedOps=JSON.parse(localStorage.getItem(appliedKey)||'{}')||{}; }catch(_eOps){ appliedOps={}; }
@@ -13028,6 +13243,7 @@ async function txActionById(txId, status){
       renderWithdrawalRecent();
     }
     (_admAllTransactions||[]).forEach(function(t){ if(t && String(t.id)===txId) t.status=status; });
+    (_admFsTransactions||[]).forEach(function(t){ if(t && String(t.id)===txId) t.status=status; });
     if(status==='approved' && tp==='deposit') toast('✓ Deposit accepted: +$'+creditAmt.toFixed(2),'up');
     else if(status==='rejected' && tp==='withdrawal') toast('✗ Withdrawal rejected: refunded $'+amt.toFixed(2),'info');
     else if(status==='approved') toast('✓ Withdrawal accepted ($'+amt.toFixed(2)+')','up');
@@ -13656,48 +13872,247 @@ function _fbWithTimeout(promise, ms){
   ]);
 }
 
-async function _probeFirebaseRtdb(timeoutMs){
-  if(_fbRtdbAlive === false) return false;
-  if(_fbRtdbAlive === true && fbDb) return true;
-  if(_fbRtdbProbePromise) return _fbRtdbProbePromise;
-  _fbRtdbProbePromise = (async function(){
-    var max=Math.min(Number(timeoutMs)||3500, 3500);
-    try{
-      var ready=await _ensureFirebaseReady(max);
-      if(!ready || !fbDb){ _fbRtdbAlive=false; fbEnabled=false; return false; }
-      var cfg=getFbCfg();
-      var base=String((cfg && cfg.databaseURL) || '').replace(/\/+$/,'');
-      if(base && typeof fetch==='function'){
-        var ctrl=(typeof AbortController!=='undefined') ? new AbortController() : null;
-        var tid=setTimeout(function(){ if(ctrl) ctrl.abort(); }, Math.min(max, 2500));
-        try{
-          var resp=await fetch(base + '/qx_state/main/updatedAt.json?shallow=true', { cache:'no-store', signal: ctrl ? ctrl.signal : undefined });
-          clearTimeout(tid);
-          if(resp.status===404 || (!resp.ok && resp.status!==401 && resp.status!==403)){
-            _fbRtdbAlive=false; fbEnabled=false;
-            return false;
-          }
-        }catch(_eFetch){
-          clearTimeout(tid);
-          await _fbWithTimeout(fbDb.ref('qx_state/main/updatedAt').get(), 2500);
-        }
-      } else {
-        await _fbWithTimeout(fbDb.ref('qx_state/main/updatedAt').get(), 2500);
-      }
-      _fbRtdbAlive=true;
-      fbEnabled=true;
-      return true;
-    }catch(e){
-      console.warn('[FB] RTDB unreachable, using local fallback:', e && e.message || e);
-      _fbRtdbAlive=false;
-      fbEnabled=false;
-      return false;
-    }finally{
-      _fbRtdbProbePromise=null;
-    }
-  })();
-  return _fbRtdbProbePromise;
+async function _probeFirebaseRtdb(){
+  _fbRtdbAlive=false;
+  fbEnabled=false;
+  return false;
 }
+
+var _fsUserProfileUnsub=null;
+var _fsUserTxUnsub=null;
+var _fsSettingsUnsub=null;
+var _fsActiveUid='';
+var _googleAuthBusy=false;
+
+function _waitForQxFirestore(maxMs){
+  if(window.__qxFirestore) return Promise.resolve(window.__qxFirestore);
+  var limit=Number(maxMs)||4000;
+  return new Promise(function(resolve){
+    var start=Date.now();
+    var timer=setInterval(function(){
+      if(window.__qxFirestore || Date.now()-start>=limit){
+        clearInterval(timer);
+        resolve(window.__qxFirestore||null);
+      }
+    }, 50);
+  });
+}
+
+function _stopFirestoreUserListeners(){
+  try{ if(_fsUserProfileUnsub) _fsUserProfileUnsub(); }catch(_e1){}
+  try{ if(_fsUserTxUnsub) _fsUserTxUnsub(); }catch(_e2){}
+  try{ if(_fsSettingsUnsub) _fsSettingsUnsub(); }catch(_e3){}
+  _fsUserProfileUnsub=null;
+  _fsUserTxUnsub=null;
+  _fsSettingsUnsub=null;
+  _fsActiveUid='';
+}
+
+function _attachFirestoreUserListeners(email){
+  var bridge=window.__qxFirestore;
+  if(!bridge || !bridge.getCurrentUser) return;
+  var cur=bridge.getCurrentUser();
+  if(!cur || !cur.uid) return;
+  var norm=normalizeLoginEmail(email||cur.email||'');
+  if(cur.email && norm && normalizeLoginEmail(cur.email)!==norm) return;
+  if(_fsActiveUid===cur.uid && _fsUserProfileUnsub && _fsUserTxUnsub) return;
+  _stopFirestoreUserListeners();
+  _fsActiveUid=cur.uid;
+
+  try{
+    _fsUserProfileUnsub=bridge.subscribeUserProfile(cur.uid, function(uDoc){
+      if(!uDoc) return;
+      var activeEmail=normalizeLoginEmail(STORE.currentUserEmail||STORE.loggedIn||'');
+      if(!activeEmail || normalizeLoginEmail(uDoc.email)!==activeEmail) return;
+      if(uDoc.removed===true || uDoc.status==='removed'){
+        _activateDeviceRemovalLock(activeEmail, uDoc);
+        return;
+      }
+      var isBlk=(uDoc.blocked===true || uDoc.banned===true || uDoc.status==='banned');
+      if(STORE.blocked!==isBlk){
+        STORE.blocked=isBlk;
+        saveStore(STORE);
+        if(!isBlk && typeof closeBlockedAccountModal==='function') closeBlockedAccountModal();
+      }
+      var docTs=Number(uDoc.updatedAtMs)||Number(uDoc.createdAtMs)||0;
+      var localTs=Math.max(Number(STORE.liveBalUpdatedAt)||0, Number(STORE.balanceUpdatedAt)||0);
+      var srvLive=Number(uDoc.liveBal);
+      if(Number.isFinite(srvLive) && (uDoc.hadDeposit || docTs>localTs) && Math.abs(srvLive-Number(S.bals.live||0))>0.001){
+        S.bals.live=srvLive;
+        STORE.liveBal=srvLive;
+        if(docTs) STORE.liveBalUpdatedAt=docTs;
+        _persistLiveBalance(activeEmail, srvLive, docTs||Date.now());
+        _saveLocalUserBalance(activeEmail, srvLive, S.bals.demo, docTs||Date.now());
+        if(uDoc.hadDeposit) S.hadDeposit=true;
+        saveS();
+        try{ updateBal(); updateWithdrawalSection(); }catch(_eBalUi){}
+      }
+      if(uDoc.hadDeposit && !S.hadDeposit){ S.hadDeposit=true; STORE.hadDeposit=true; saveStore(STORE); }
+      if(uDoc.userId && String(uDoc.userId).startsWith('QX') && S.adm.userId!==uDoc.userId){
+        S.adm.userId=uDoc.userId; STORE.userId=uDoc.userId;
+      }
+      if(uDoc.referralCode && !STORE.referralCode){
+        STORE.referralCode=uDoc.referralCode;
+        var disp=document.getElementById('my-referral-code'); if(disp) disp.textContent=uDoc.referralCode;
+      }
+    });
+  }catch(_eProf){}
+
+  try{
+    _fsUserTxUnsub=bridge.subscribeUserTransactions(cur.uid, function(list){
+      if(!Array.isArray(list) || !list.length) return;
+      var activeEmail=normalizeLoginEmail(STORE.currentUserEmail||STORE.loggedIn||'');
+      if(!activeEmail) return;
+      S.transactions=_mergePaymentTransactions(S.transactions, list);
+      _savePaymentHistoryCache(activeEmail, S.transactions);
+      if(S.transactions.some(function(t){ return String(t.type||'').toLowerCase()==='deposit' && ['approved','confirmed','success'].indexOf(String(t.status||'').toLowerCase())>=0; })){
+        S.hadDeposit=true; STORE.hadDeposit=true;
+      }
+      saveS();
+      try{ renderPaymentsPage(); renderWithdrawalRecent(); }catch(_eTxUi){}
+    });
+  }catch(_eTxSub){}
+
+  try{
+    _fsSettingsUnsub=bridge.subscribeAppSettings(function(settings){
+      if(settings && typeof sbApplyAdminSettings==='function') sbApplyAdminSettings(settings);
+    });
+  }catch(_eSetSub){}
+}
+
+async function loginWithGoogle(){
+  if(_googleAuthBusy) return;
+  if(_isDeviceLockedLocally()){
+    _showDeviceLockScreen(_getDeviceLockInfo());
+    return;
+  }
+  var isReg=Boolean(document.getElementById('reg-form')?.classList.contains('active'));
+  var errEl=document.getElementById(isReg?'reg-err':'login-err');
+  _googleAuthBusy=true;
+  try{
+    if(typeof setAuthStatus==='function') setAuthStatus(errEl, 'Connecting Google account...', '#94a3b8');
+    var bridge=await _waitForQxFirestore(5000);
+    if(!bridge || !bridge.signInWithGoogle){
+      showAuthErrorTemporarily(errEl, 'Google Sign-In is still initializing. Please try again.');
+      return;
+    }
+    var gRes=await bridge.signInWithGoogle();
+    if(!gRes || !gRes.user){
+      if(typeof setAuthStatus==='function') setAuthStatus(errEl, '');
+      return;
+    }
+    var regCountry=(document.getElementById('reg-country')||{}).value||'BD';
+    var idTok=await bridge.getIdToken(true);
+    var srvRes=await _qxApi('/api/auth/firebase','POST',{
+      idToken:idTok,
+      country:regCountry,
+      deviceId:(typeof _getDeviceId==='function'?_getDeviceId():'')
+    },false,12000);
+    if(srvRes && srvRes.status===403 && srvRes.data && srvRes.data.removed){
+      _activateDeviceRemovalLock(gRes.user.email||'', srvRes.data);
+      return;
+    }
+    if(srvRes && srvRes.isJson && srvRes.status>=400 && srvRes.status<500 && srvRes.data && srvRes.data.error){
+      showAuthErrorTemporarily(errEl, srvRes.data.error);
+      return;
+    }
+    var email=normalizeLoginEmail((srvRes&&srvRes.data&&srvRes.data.email)||gRes.user.email||'');
+    if(!email){
+      showAuthErrorTemporarily(errEl, 'Could not read email from Google account.');
+      return;
+    }
+    if(srvRes && srvRes.ok && srvRes.data){
+      if(srvRes.data.token && typeof _setQxUserToken==='function') _setQxUserToken(srvRes.data.token);
+      if(srvRes.data.isAdmin && srvRes.data.adminToken && typeof _setQxAdminToken==='function'){
+        _setQxAdminToken(srvRes.data.adminToken);
+      }
+    }
+    var uDoc=gRes.userDoc||{};
+    if(uDoc.removed===true || uDoc.status==='removed'){
+      _activateDeviceRemovalLock(email, uDoc);
+      return;
+    }
+    var fsTs=Number(uDoc.updatedAtMs)||Number(uDoc.createdAtMs)||0;
+    var srvTs=Math.max(Number(srvRes&&srvRes.data&&srvRes.data.liveBalUpdatedAt)||0, Number(srvRes&&srvRes.data&&srvRes.data.balanceUpdatedAt)||0);
+    var gLive=(Number.isFinite(Number(uDoc.liveBal)) && (fsTs>=srvTs || Number(uDoc.liveBal)>0 && Number(srvRes?.data?.liveBal||0)===0))
+      ? Number(uDoc.liveBal)
+      : (Number(srvRes&&srvRes.data&&srvRes.data.liveBal)||0);
+    var gDemo=Number.isFinite(Number(uDoc.demoBal))
+      ? Number(uDoc.demoBal)
+      : (Number.isFinite(Number(srvRes&&srvRes.data&&srvRes.data.demoBal))?Number(srvRes.data.demoBal):10000);
+    var gUid=uDoc.userId||(srvRes&&srvRes.data&&srvRes.data.userId)||uniqueUserId();
+    var gRef=uDoc.referralCode||(srvRes&&srvRes.data&&srvRes.data.referralCode)||'';
+    var gBlocked=Boolean(uDoc.blocked || uDoc.banned || uDoc.status==='banned' || (srvRes&&srvRes.data&&srvRes.data.blocked));
+
+    var users=getUsers().filter(function(u){ return normalizeLoginEmail(u.email)!==email; });
+    users.push({
+      email:email,
+      passHash:'',
+      userId:gUid,
+      liveBal:gLive,
+      demoBal:gDemo,
+      hadDeposit:Boolean(uDoc.hadDeposit || gLive>0),
+      referralCode:gRef,
+      country:uDoc.country||regCountry,
+      countryCode:uDoc.countryCode||regCountry,
+      status:gBlocked?'banned':'active',
+      active:!gBlocked,
+      banned:gBlocked,
+      blocked:gBlocked,
+      createdAt:Date.now()
+    });
+    saveUsers(users);
+    var effTs=Math.max(fsTs, srvTs, Date.now());
+    _saveLocalUserBalance(email, gLive, gDemo, effTs);
+    _persistLiveBalance(email, gLive, effTs);
+    _persistDemoBalance(email, gDemo, effTs);
+    STORE.userId=gUid; S.adm.userId=gUid;
+    if(gRef) STORE.referralCode=gRef;
+    if(uDoc.hadDeposit || gLive>0){ S.hadDeposit=true; STORE.hadDeposit=true; }
+    STORE.liveBal=gLive; STORE.demoBal=gDemo;
+    STORE.liveBalUpdatedAt=effTs;
+    STORE.currentUserEmail=email;
+    STORE.blocked=gBlocked;
+    if(typeof setAuthStatus==='function') setAuthStatus(errEl, '');
+    afterLogin(email);
+    _attachFirestoreUserListeners(email);
+    _updateAdmFbButton();
+  }catch(e){
+    var code=String((e&&e.code)||'');
+    if(code==='auth/popup-closed-by-user' || code==='auth/cancelled-popup-request'){
+      if(typeof setAuthStatus==='function') setAuthStatus(errEl, '');
+    }else if(code==='auth/popup-blocked'){
+      showAuthErrorTemporarily(errEl, 'Popup was blocked. Allow popups to continue with Google.');
+    }else{
+      showAuthErrorTemporarily(errEl, (e&&e.message)||'Google Sign-In failed. Please try again.');
+    }
+  }finally{
+    _googleAuthBusy=false;
+  }
+}
+
+(function _initFirestoreAuthBridge(){
+  function bind(bridge){
+    if(!bridge || !bridge.onAuthChange) return;
+    bridge.onAuthChange(function(user, isAdmin){
+      _updateAdmFbButton();
+      if(user){
+        var curEmail=normalizeLoginEmail(STORE.currentUserEmail||STORE.loggedIn||'');
+        if(curEmail && normalizeLoginEmail(user.email||'')===curEmail){
+          _attachFirestoreUserListeners(curEmail);
+        }
+        if(isAdmin && document.getElementById('adm')?.classList.contains('open')){
+          _startAdminRealtimeListeners();
+          admRefreshAllData(false);
+        }
+      }else{
+        _stopFirestoreUserListeners();
+      }
+    });
+  }
+  if(window.__qxFirestore) bind(window.__qxFirestore);
+  else _waitForQxFirestore(6000).then(bind);
+})();
 
 // Normalize email addresses consistently across registration, login and Firebase keys.
 // This also removes invisible/accidental whitespace that some mobile keyboards
@@ -14475,6 +14890,14 @@ async function _sbSaveUserDataNow(email){
       }
     }
   }catch(_eSrvSync){}
+  if(isMe && window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser()){
+    window.__qxFirestore.updateUserFields('', {
+      nickname: String(STORE.nickname||'').trim().slice(0,24),
+      country: String(STORE.profileCountry||'BD').slice(0,12),
+      liveBal: lBalSync,
+      demoBal: dBalSync
+    }).catch(function(){});
+  }
   if(!fbDb || _fbRtdbAlive === false) return;
   var me = STORE.currentUserEmail || STORE.loggedIn || '';
   var isMe = me.toLowerCase() === email.toLowerCase();
@@ -15026,6 +15449,9 @@ async function sbSaveAdminSettings(){
   };
   try{ localStorage.setItem('qx_admin_settings_cache', JSON.stringify({payments:S.adm.payments||{}, customMethods:S.adm.customMethods||[], updatedAt:payload.updatedAt})); }catch(_e){}
   try{ await _qxApi('/api/admin/settings','POST',payload,true); }catch(_eSrvAdm){}
+  if(window.__qxFirestore && window.__qxFirestore.isAdminUser && window.__qxFirestore.isAdminUser()){
+    try{ await window.__qxFirestore.saveAppSettings(payload); }catch(_eFsAdmSave){ console.warn('[FS] admin settings save error:', _eFsAdmSave&&_eFsAdmSave.message||_eFsAdmSave); }
+  }
   if(!fbDb || _fbRtdbAlive !== true) return;
   try{
     await _fbWithTimeout(fbDb.ref('qx_state/main').transaction(function(current){
@@ -15049,6 +15475,15 @@ async function sbLoadAdminSettings(){
       _lastAdminSync = Date.now();
     }
   }catch(_eSrvLoad){}
+  if(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser()){
+    try{
+      var fsSet=await window.__qxFirestore.getAppSettings();
+      if(fsSet){
+        sbApplyAdminSettings(fsSet);
+        _lastAdminSync = Date.now();
+      }
+    }catch(_eFsSetLoad){}
+  }
   if(!fbDb || _fbRtdbAlive !== true) return;
   try{
     var snap = await _fbWithTimeout(fbDb.ref('qx_state/main').get(), 1500);
@@ -15221,6 +15656,7 @@ async function sbSaveTxGlobal(tx){
   };
   _saveGlobalLocalTx(row);
   var srvSaved = false;
+  var fsSaved = false;
   try{
     if(email) await _ensureUserServerSession(email, false);
     var postRes=await _qxApi('/api/tx','POST',row,false,20000);
@@ -15240,6 +15676,16 @@ async function sbSaveTxGlobal(tx){
       }
     }
   }catch(_eSrvTx){ console.warn('[TX] server save warning:', _eSrvTx&&_eSrvTx.message||_eSrvTx); }
+  if(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser()){
+    try{
+      var fsTx=await window.__qxFirestore.submitTransaction(row);
+      if(fsTx && fsTx.id){
+        fsSaved = true;
+        row._srvSynced = true;
+        _saveGlobalLocalTx(Object.assign({}, row, fsTx, { _srvSynced: true }));
+      }
+    }catch(_eFsTx){ console.warn('[TX] firestore save warning:', _eFsTx&&_eFsTx.message||_eFsTx); }
+  }
   if(fbDb && _fbRtdbAlive === true){
     try{
       await _fbWithTimeout(Promise.all([
@@ -15252,7 +15698,7 @@ async function sbSaveTxGlobal(tx){
       console.warn('[TX] save error:', e && e.message || e);
     }
   }
-  return srvSaved;
+  return srvSaved || fsSaved;
 }
 
 // ── AUTH FIREBASE INTEGRATION ──

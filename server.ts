@@ -121,6 +121,20 @@ const PRIMARY_DATA_DIR = path.resolve(process.cwd(), '.data');
 const TMP_DATA_DIR = path.resolve('/tmp', 'quotex-data');
 let activeDataDir = PRIMARY_DATA_DIR;
 const DB_FILE_NAME = 'quotex-db.json';
+const FIREBASE_ADMIN_EMAIL = 'emarny62@gmail.com';
+
+function loadFirebaseWebApiKey(): string {
+  try {
+    const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+    if (fs.existsSync(cfgPath)) {
+      const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as { apiKey?: string };
+      return String(parsed?.apiKey || '').trim();
+    }
+  } catch {}
+  return '';
+}
+
+const FIREBASE_WEB_API_KEY = loadFirebaseWebApiKey();
 
 function resolveSessionSecret(): string {
   const envSecret = String(process.env.SESSION_SECRET || '').trim();
@@ -1008,6 +1022,193 @@ async function startServer(): Promise<void> {
       referralCode: user.referralCode || '',
       token,
     });
+  });
+
+  app.post('/api/auth/firebase', async (req: Request, res: Response) => {
+    const idToken = String(req.body?.idToken || '').trim();
+    const country = String(req.body?.country || 'BD').toUpperCase().slice(0, 8);
+    const deviceId = String(req.body?.deviceId || '').slice(0, 80);
+
+    if (!idToken || !FIREBASE_WEB_API_KEY) {
+      res.status(400).json({ ok: false, error: 'Firebase authentication token unavailable.' });
+      return;
+    }
+
+    if (deviceId && db.removedDevices[deviceId]?.locked === true) {
+      res.status(403).json({ ok: false, removed: true, error: 'This device is permanently locked.' });
+      return;
+    }
+
+    try {
+      const lookupRes = await fetch(
+        `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(FIREBASE_WEB_API_KEY)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ idToken }),
+        },
+      );
+      if (!lookupRes.ok) {
+        res.status(401).json({ ok: false, error: 'Invalid or expired Firebase session.' });
+        return;
+      }
+      const lookupData = (await lookupRes.json()) as {
+        users?: Array<{
+          localId?: string;
+          email?: string;
+          emailVerified?: boolean;
+          displayName?: string;
+        }>;
+      };
+      const fbUser = lookupData?.users?.[0];
+      const email = normalizeEmail(fbUser?.email || '');
+      if (!fbUser || !email || !isValidEmail(email) || fbUser.emailVerified !== true) {
+        res.status(401).json({ ok: false, error: 'Verified Google account required.' });
+        return;
+      }
+
+      const key = makeUserKey(email);
+      if (!SAFE_KEY_RE.test(key) || isBlockedKey(key)) {
+        res.status(400).json({ ok: false, error: 'Invalid account identifier.' });
+        return;
+      }
+      if (db.deletedEmails[key]) {
+        res.status(403).json({
+          ok: false,
+          error: 'This account has been deleted.',
+        });
+        return;
+      }
+
+      let user = db.users[key];
+      const now = Date.now();
+      if (user && (user.removed || user.status === 'removed')) {
+        res.status(403).json({
+          ok: false,
+          removed: true,
+          error: 'Your account has been removed by Admin. This device is permanently locked.',
+        });
+        return;
+      }
+
+      if (!user) {
+        let ownRef = randomReferralCode();
+        while (db.referralCodes[ownRef]) ownRef = randomReferralCode();
+        const userId = generateUserId();
+        const createdAtIso = new Date(now).toISOString();
+        const devMap: Record<string, boolean> = Object.create(null);
+        if (deviceId) devMap[deviceId] = true;
+        user = {
+          id: key,
+          email,
+          userId,
+          country,
+          countryCode: country,
+          profileCountry: 'Bangladesh',
+          status: 'active',
+          active: true,
+          banned: false,
+          blocked: false,
+          removed: false,
+          deviceId,
+          lastDeviceId: deviceId,
+          deviceIds: devMap,
+          verified: false,
+          selfieVerified: false,
+          nickname: String(fbUser.displayName || '').trim().slice(0, 24),
+          referralCode: ownRef,
+          referredByEmail: '',
+          referredByCode: '',
+          created_at: createdAtIso,
+          createdAt: now,
+        };
+        db.users[key] = user;
+        db.referralCodes[ownRef] = { email, userKey: key, createdAt: now };
+        if (!db.balances[key]) {
+          db.balances[key] = {
+            liveBal: 0,
+            demoBal: 10000,
+            liveBalUpdatedAt: now,
+            demoBalUpdatedAt: now,
+            balanceUpdatedAt: now,
+            adminCreditedAt: 0,
+            source: 'google',
+            updatedAt: now,
+          };
+        }
+        if (!db.usersData[key]) {
+          db.usersData[key] = {
+            email,
+            updated_at: createdAtIso,
+            payload: {
+              liveBal: db.balances[key].liveBal,
+              demoBal: db.balances[key].demoBal,
+              hadDeposit: false,
+              wins: 0,
+              losses: 0,
+              userId,
+              country,
+              countryCode: country,
+              transactions: [],
+              closedTrades: [],
+              verified: false,
+              status: 'active',
+              active: true,
+              banned: false,
+              blocked: false,
+              removed: false,
+              referralCode: ownRef,
+              updatedAt: now,
+            },
+          };
+        }
+      } else if (deviceId) {
+        user.lastDeviceId = deviceId;
+        const devIds = user.deviceIds || Object.create(null);
+        devIds[deviceId] = true;
+        user.deviceIds = devIds;
+      }
+
+      saveDb();
+      const bal = db.balances[key] || {
+        liveBal: 0,
+        demoBal: 10000,
+        liveBalUpdatedAt: 0,
+        demoBalUpdatedAt: 0,
+        balanceUpdatedAt: 0,
+        adminCreditedAt: 0,
+        source: 'google',
+      };
+      const userToken = signSession({ role: 'user', email, key });
+      setSessionCookie(res, req, 'qx_sess', userToken);
+
+      const isAdmin = email === FIREBASE_ADMIN_EMAIL;
+      let adminToken = '';
+      if (isAdmin) {
+        adminToken = signSession({ role: 'admin', email });
+        setSessionCookie(res, req, 'qx_adm_sess', adminToken);
+      }
+
+      res.json({
+        ok: true,
+        email,
+        userId: user.userId,
+        blocked: Boolean(user.blocked || user.banned || user.status === 'banned'),
+        liveBal: Number(bal.liveBal) || 0,
+        demoBal: Number.isFinite(Number(bal.demoBal)) ? Number(bal.demoBal) : 10000,
+        liveBalUpdatedAt: Number(bal.liveBalUpdatedAt) || 0,
+        demoBalUpdatedAt: Number(bal.demoBalUpdatedAt) || 0,
+        balanceUpdatedAt: Number(bal.balanceUpdatedAt) || 0,
+        adminCreditedAt: Number(bal.adminCreditedAt) || 0,
+        referralCode: user.referralCode || '',
+        token: userToken,
+        isAdmin,
+        adminToken,
+      });
+    } catch (err) {
+      console.warn('[AUTH] Firebase token lookup error:', err);
+      res.status(500).json({ ok: false, error: 'Could not verify Firebase session.' });
+    }
   });
 
   app.post('/api/referral/apply', (req: Request, res: Response) => {

@@ -19,8 +19,6 @@
     <meta name="theme-color" content="#181a20" />
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800;900&display=swap" rel="stylesheet" />
     <link rel="stylesheet" href="/styles/quotex.css?v=20261130d" />
-    <script defer src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
-    <script defer src="https://www.gstatic.com/firebasejs/9.23.0/firebase-database-compat.js"></script>
   </head>
   <body>
 <div id="qx-refresh-skeleton" role="status" aria-label="Loading" aria-live="polite">
@@ -128,7 +126,7 @@
          <div class="video-divider">
           Sign in via
          </div>
-         <button aria-label="Google" class="video-google" type="button">
+         <button aria-label="Continue with Google" class="video-google" type="button" onclick="loginWithGoogle()">
           <svg aria-hidden="true" class="google-g-logo" height="28" viewbox="0 0 48 48" width="28">
            <path d="M24 9.5c3.54 0 6.73 1.22 9.23 3.6l6.85-6.85C35.9 2.7 30.47 0 24 0 14.61 0 6.55 5.38 2.56 13.22l7.98 6.2C12.47 13.26 17.74 9.5 24 9.5z" fill="#EA4335">
            </path>
@@ -243,7 +241,7 @@ or resident of tax purposes
          <div class="video-divider">
           Sign in via
          </div>
-         <button aria-label="Google" class="video-google" type="button">
+         <button aria-label="Continue with Google" class="video-google" type="button" onclick="loginWithGoogle()">
           <svg aria-hidden="true" class="google-g-logo" height="28" viewbox="0 0 48 48" width="28">
            <path d="M24 9.5c3.54 0 6.73 1.22 9.23 3.6l6.85-6.85C35.9 2.7 30.47 0 24 0 14.61 0 6.55 5.38 2.56 13.22l7.98 6.2C12.47 13.26 17.74 9.5 24 9.5z" fill="#EA4335">
            </path>
@@ -791,8 +789,8 @@ or resident of tax purposes
 <div class="ov" id="drawings-page"><div class="ov-hdr"><div class="ov-title">Drawings</div><div class="ov-x" onclick="closeOv('drawings-page')">✕</div></div><div class="ov-body"><div class="di-cat">DRAWINGS</div><div id="drawings-list"></div><button class="del-all">🗑 Delete all</button></div></div>
 <div class="ov" id="indicators-page"><div class="ov-hdr"><div class="ov-title">Indicators</div><div class="ov-x" onclick="closeOv('indicators-page')">✕</div></div><div class="ov-body"><div id="indicators-list"></div><button class="del-all">🗑 Delete all</button></div></div>
 <!-- ADMIN & MODALS -->
-<div class="adm-pass" id="adm-pass"><div class="adm-pass-box"><div class="adm-pass-ico">🔐</div><div class="adm-pass-title">Admin Access</div><div class="adm-pass-sub">Enter admin username &amp; password</div><input class="adm-pass-inp adm-user-inp" id="adm-user-inp" type="text" placeholder="Username" autocomplete="off" autocapitalize="none" spellcheck="false"><input class="adm-pass-inp" id="adm-pass-inp" type="password" placeholder="Password" autocomplete="new-password"><div class="adm-pass-err" id="adm-pass-err"></div><div class="adm-pass-btns"><button class="a-btn gray" style="flex:1;padding:11px" onclick="closeAdmPass()">Cancel</button><button class="a-btn blue" style="flex:1;padding:11px" onclick="tryAdmLogin()">Login</button></div></div></div>
-<div id="adm"><div class="adm-hdr"><div class="adm-logo">Admin <span>Panel</span></div><div style="display:flex;align-items:center;gap:8px"><button class="a-btn gray" style="padding:5px 10px;font-size:11px" onclick="admRefreshAllData(true)">↻ Sync</button><div class="adm-x" onclick="closeAdm()">✕</div></div></div>
+<div class="adm-pass" id="adm-pass"><div class="adm-pass-box"><div class="adm-pass-ico">🔐</div><div class="adm-pass-title">Admin Access</div><div class="adm-pass-sub">Enter admin username &amp; password</div><input class="adm-pass-inp adm-user-inp" id="adm-user-inp" type="text" placeholder="Username" autocomplete="off" autocapitalize="none" spellcheck="false"><input class="adm-pass-inp" id="adm-pass-inp" type="password" placeholder="Password" autocomplete="new-password"><div class="adm-pass-err" id="adm-pass-err"></div><div class="adm-pass-btns"><button class="a-btn gray" style="flex:1;padding:11px" onclick="closeAdmPass()">Cancel</button><button class="a-btn blue" style="flex:1;padding:11px" onclick="tryAdmLogin()">Login</button></div><button class="a-btn green" style="width:100%;margin-top:8px;padding:10px;font-size:12px" onclick="connectAdminFirebase(true)">☁️ Google Admin Login</button></div></div>
+<div id="adm"><div class="adm-hdr"><div class="adm-logo">Admin <span>Panel</span></div><div style="display:flex;align-items:center;gap:6px"><button id="adm-fb-btn" class="a-btn blue" style="padding:5px 9px;font-size:11px" onclick="connectAdminFirebase(false)">☁️ Cloud</button><button class="a-btn gray" style="padding:5px 10px;font-size:11px" onclick="admRefreshAllData(true)">↻ Sync</button><div class="adm-x" onclick="closeAdm()">✕</div></div></div>
 <div class="adm-tabs"><div class="adm-tab on" data-adm-tab="dashboard" onclick="admTab('dashboard',this)">📊 Dashboard</div><div class="adm-tab" data-adm-tab="users" onclick="admTab('users',this)">👥 Users <span id="adm-users-tab-cnt" class="adm-tab-cnt"></span></div><div class="adm-tab" data-adm-tab="transactions" onclick="admTab('transactions',this)">💳 Requests <span id="adm-req-tab-cnt" class="adm-tab-cnt"></span></div><div class="adm-tab" data-adm-tab="account" onclick="admTab('account',this)">👤 Account</div><div class="adm-tab" data-adm-tab="payments" onclick="admTab('payments',this)">💰 Payments</div><div class="adm-tab" data-adm-tab="trades" onclick="admTab('trades',this)">📈 Trades</div><div class="adm-tab" data-adm-tab="signals" onclick="admTab('signals',this)">🎯 Signals</div><div class="adm-tab" data-adm-tab="notifs" onclick="admTab('notifs',this)">🔔 Notifs</div><div class="adm-tab" data-adm-tab="support" onclick="admTab('support',this)">📞 Support</div><div class="adm-tab" data-adm-tab="controls" onclick="admTab('controls',this)">⚙️ Controls</div><div class="adm-tab" data-adm-tab="payout" onclick="admTab('payout',this)">% Payout</div></div>
 <div class="adm-body" id="adm-body"></div></div>
 <div id="qx-device-lock-screen" class="qx-device-lock-screen" aria-hidden="true">
@@ -1670,6 +1668,6 @@ or resident of tax purposes
 <!-- USER REQUEST: Keep leaderboard profile photos fully visible inside a clean circular frame. -->
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
-    <script defer src="/scripts/quotex-app.js?v=20261201d"></script>
+    <script defer src="/scripts/quotex-app.js?v=20261202a"></script>
   </body>
 </html>
