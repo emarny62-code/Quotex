@@ -219,6 +219,9 @@ export interface FsUserRecord {
   removed: boolean;
   referralCode: string;
   referredByEmail: string;
+  bonusTurnoverRequired: number;
+  bonusTurnoverDone: number;
+  bonusTurnoverStartedAt: number;
   createdAt: unknown;
   updatedAt: unknown;
   createdAtMs?: number;
@@ -245,6 +248,9 @@ function mapUserDoc(uid: string, raw: Record<string, unknown>): FsUserRecord {
     removed: Boolean(raw.removed),
     referralCode: String(raw.referralCode || ''),
     referredByEmail: String(raw.referredByEmail || ''),
+    bonusTurnoverRequired: cleanNum(raw.bonusTurnoverRequired, 0, 1_000_000, 0),
+    bonusTurnoverDone: cleanNum(raw.bonusTurnoverDone, 0, 100_000_000, 0),
+    bonusTurnoverStartedAt: cleanNum(raw.bonusTurnoverStartedAt, 0, 9_999_999_999_999, 0),
     createdAt: raw.createdAt,
     updatedAt: raw.updatedAt,
     createdAtMs: toEpochMs(raw.createdAt),
@@ -290,6 +296,9 @@ export async function ensureUserDoc(
       removed: false,
       referralCode,
       referredByEmail,
+      bonusTurnoverRequired: 0,
+      bonusTurnoverDone: 0,
+      bonusTurnoverStartedAt: 0,
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
@@ -329,6 +338,9 @@ export async function updateUserFields(
       if (patch.blocked !== undefined) adminPatch.blocked = Boolean(patch.blocked);
       if (patch.banned !== undefined) adminPatch.banned = Boolean(patch.banned);
       if (patch.removed !== undefined) adminPatch.removed = Boolean(patch.removed);
+      if (patch.bonusTurnoverRequired !== undefined) adminPatch.bonusTurnoverRequired = cleanNum(patch.bonusTurnoverRequired, 0, 1_000_000, 0);
+      if (patch.bonusTurnoverDone !== undefined) adminPatch.bonusTurnoverDone = Math.round(cleanNum(patch.bonusTurnoverDone, 0, 100_000_000, 0) * 100) / 100;
+      if (patch.bonusTurnoverStartedAt !== undefined) adminPatch.bonusTurnoverStartedAt = cleanNum(patch.bonusTurnoverStartedAt, 0, 9_999_999_999_999, 0);
       await updateDoc(ref, adminPatch);
       return;
     }
@@ -354,6 +366,13 @@ export async function updateUserFields(
       const nextLive = Math.round(cleanNum(patch.liveBal, 0, 100_000_000, 0) * 100) / 100;
       if ((existingLive > 0 || hadDep) && nextLive <= existingLive * 2 + 1000) {
         ownerPatch.liveBal = nextLive;
+      }
+    }
+    if (patch.bonusTurnoverDone !== undefined) {
+      const existingDone = Number(existing.bonusTurnoverDone) || 0;
+      const nextDone = Math.round(cleanNum(patch.bonusTurnoverDone, 0, 100_000_000, 0) * 100) / 100;
+      if (nextDone > existingDone && nextDone <= existingDone + 100_000) {
+        ownerPatch.bonusTurnoverDone = nextDone;
       }
     }
     if (Object.keys(ownerPatch).length > 1) {
@@ -461,7 +480,7 @@ export async function submitTransaction(
 ): Promise<FsTransactionRecord | null> {
   const user = auth.currentUser;
   if (!user) return null;
-  await ensureUserDoc(user, { email: user.email || tx.userEmail || tx.user_email });
+  const userDoc = await ensureUserDoc(user, { email: user.email || tx.userEmail || tx.user_email });
 
   const txId = cleanId(tx.id || `DEP_${Date.now()}`, 'TX');
   const path = `transactions/${txId}`;
@@ -475,12 +494,63 @@ export async function submitTransaction(
         : 'deposit';
 
   const amount = Math.round(cleanNum(tx.amount, 0.01, 10_000_000, 0.01) * 100) / 100;
-  const bonusAmount =
+  let bonusAmount =
     Math.round(cleanNum(tx.bonusAmount ?? tx.bonus_amount, 0, 10_000_000, 0) * 100) / 100;
+  let bonusCode = cleanStr(tx.bonusCode ?? tx.bonus_code ?? '', 64);
+  let bonusName = cleanStr(tx.bonusName ?? tx.bonus_name ?? '', 80);
+  let bonusMode = cleanStr(tx.bonusMode ?? tx.bonus_mode ?? '', 16);
+  let bonusValue = cleanNum(tx.bonusValue ?? tx.bonus_value, 0, 1000, 0);
+
+  if (tp === 'withdrawal' && userDoc) {
+    const reqTurnover = Number(userDoc.bonusTurnoverRequired) || 0;
+    const doneTurnover = Number(userDoc.bonusTurnoverDone) || 0;
+    if (reqTurnover > 0 && doneTurnover < reqTurnover) {
+      const remaining = Math.max(0, Math.round((reqTurnover - doneTurnover) * 100) / 100);
+      throw new Error(
+        `TURNOVER_LOCKED:Complete $${reqTurnover.toFixed(0)} trading turnover first ($${remaining.toFixed(2)} remaining before withdrawal).`,
+      );
+    }
+  }
+
+  if (tp === 'deposit') {
+    let bonusAllowed = !userDoc?.hadDeposit;
+    if (bonusAllowed) {
+      try {
+        const existingSnap = await getDocs(
+          query(collection(db, 'transactions'), where('uid', '==', user.uid)),
+        );
+        for (const d of existingSnap.docs) {
+          const td = d.data() as Record<string, unknown>;
+          if (String(td.type || '').toLowerCase() !== 'deposit') continue;
+          const st = String(td.status || '').toLowerCase();
+          if (st === 'approved') {
+            bonusAllowed = false;
+            break;
+          }
+          if (st === 'pending' && String(td.id || d.id) !== txId && (Number(td.bonusAmount) || 0) > 0) {
+            bonusAllowed = false;
+            break;
+          }
+        }
+      } catch {
+        // Keep userDoc check if list query unavailable
+      }
+    }
+    if (!bonusAllowed) {
+      bonusAmount = 0;
+      bonusCode = '__none__';
+      bonusName = '';
+      bonusMode = '';
+      bonusValue = 0;
+    }
+  }
+
   const creditedTotal =
-    Math.round(
-      cleanNum(tx.creditedTotal ?? tx.credited_total, 0, 20_000_000, amount + bonusAmount) * 100,
-    ) / 100;
+    tp === 'deposit'
+      ? Math.round((amount + bonusAmount) * 100) / 100
+      : Math.round(
+          cleanNum(tx.creditedTotal ?? tx.credited_total, 0, 20_000_000, amount + bonusAmount) * 100,
+        ) / 100;
 
   let proof = String(tx.proofImage || '');
   if (proof.length > 580_000) {
@@ -500,10 +570,10 @@ export async function submitTransaction(
     amount,
     bonusAmount,
     creditedTotal,
-    bonusCode: cleanStr(tx.bonusCode ?? tx.bonus_code ?? '', 64),
-    bonusName: cleanStr(tx.bonusName ?? tx.bonus_name ?? '', 80),
-    bonusMode: cleanStr(tx.bonusMode ?? tx.bonus_mode ?? '', 16),
-    bonusValue: cleanNum(tx.bonusValue ?? tx.bonus_value, 0, 1000, 0),
+    bonusCode,
+    bonusName,
+    bonusMode,
+    bonusValue,
     txid: cleanStr(tx.txid || '', 100),
     account: cleanStr(tp === 'deposit' ? 'live' : tx.account || '', 40),
     accountLabel: cleanStr(tp === 'deposit' ? 'Live Account' : tx.accountLabel || '', 60),
@@ -531,7 +601,15 @@ export async function adminProcessTransaction(
   txIdRaw: string,
   status: 'approved' | 'rejected',
   remark = '',
-): Promise<{ ok: boolean; tx?: FsTransactionRecord; liveBal?: number; error?: string }> {
+): Promise<{
+  ok: boolean;
+  tx?: FsTransactionRecord;
+  liveBal?: number;
+  bonusTurnoverRequired?: number;
+  bonusTurnoverDone?: number;
+  bonusTurnoverStartedAt?: number;
+  error?: string;
+}> {
   const user = auth.currentUser;
   if (!user) return { ok: false, error: 'Firebase session required' };
   const isAdm = await checkIsAdminUser();
@@ -555,59 +633,102 @@ export async function adminProcessTransaction(
       const targetUid = String(txData.uid || '');
       const tp = String(txData.type || 'deposit').toLowerCase();
       const amt = Math.max(0, Number(txData.amount) || 0);
-      const bonusAmt = Math.max(0, Number(txData.bonusAmount) || 0);
+      const rawBonusAmt = Math.max(0, Number(txData.bonusAmount) || 0);
+
+      let userSnap = null;
+      const userRef = targetUid ? doc(db, 'users', targetUid) : null;
+      if (userRef) {
+        userSnap = await transaction.get(userRef);
+      }
+
+      const uData = userSnap && userSnap.exists() ? (userSnap.data() as Record<string, unknown>) : null;
+      const alreadyHadDeposit = Boolean(uData?.hadDeposit);
+      const effectiveBonusAmt =
+        status === 'approved' && tp === 'deposit'
+          ? alreadyHadDeposit
+            ? 0
+            : rawBonusAmt
+          : rawBonusAmt;
+
       const creditAmt =
         Math.round(
           (tp === 'deposit'
-            ? Number(txData.creditedTotal) || amt + bonusAmt
+            ? alreadyHadDeposit
+              ? amt
+              : Number(txData.creditedTotal) || amt + effectiveBonusAmt
             : amt) * 100,
         ) / 100;
 
       let nextLiveBal: number | undefined;
+      let nextTurnoverReq = uData ? Number(uData.bonusTurnoverRequired) || 0 : 0;
+      let nextTurnoverDone = uData ? Number(uData.bonusTurnoverDone) || 0 : 0;
+      let nextTurnoverStartedAt = uData ? Number(uData.bonusTurnoverStartedAt) || 0 : 0;
+
       if (
-        targetUid &&
+        userRef &&
+        uData &&
         ((status === 'approved' && tp === 'deposit' && creditAmt > 0) ||
           (status === 'rejected' && tp === 'withdrawal' && amt > 0))
       ) {
-        const userRef = doc(db, 'users', targetUid);
-        const userSnap = await transaction.get(userRef);
-        if (userSnap.exists()) {
-          const uData = userSnap.data() as Record<string, unknown>;
-          const curLive = Number(uData.liveBal) || 0;
-          const delta = status === 'approved' && tp === 'deposit' ? creditAmt : amt;
-          nextLiveBal = Math.round((curLive + delta) * 100) / 100;
-          const userUpdate: Record<string, unknown> = {
-            liveBal: nextLiveBal,
-            updatedAt: serverTimestamp(),
-          };
-          if (status === 'approved' && tp === 'deposit') {
-            userUpdate.hadDeposit = true;
+        const curLive = Number(uData.liveBal) || 0;
+        const delta = status === 'approved' && tp === 'deposit' ? creditAmt : amt;
+        nextLiveBal = Math.round((curLive + delta) * 100) / 100;
+        const userUpdate: Record<string, unknown> = {
+          liveBal: nextLiveBal,
+          updatedAt: serverTimestamp(),
+        };
+        if (status === 'approved' && tp === 'deposit') {
+          userUpdate.hadDeposit = true;
+          if (!alreadyHadDeposit && effectiveBonusAmt > 0) {
+            nextTurnoverReq = 500;
+            nextTurnoverDone = 0;
+            nextTurnoverStartedAt = Date.now();
+            userUpdate.bonusTurnoverRequired = nextTurnoverReq;
+            userUpdate.bonusTurnoverDone = nextTurnoverDone;
+            userUpdate.bonusTurnoverStartedAt = nextTurnoverStartedAt;
           }
-          transaction.update(userRef, userUpdate);
         }
+        transaction.update(userRef, userUpdate);
       }
 
       const reviewer = cleanStr(user.email || 'emarny62@gmail.com', 120);
-      transaction.update(txRef, {
+      const txPatch: Record<string, unknown> = {
         status,
         remark: cleanStr(remark, 250),
         reviewedBy: reviewer,
         updatedAt: serverTimestamp(),
-      });
+      };
+      if (status === 'approved' && tp === 'deposit' && alreadyHadDeposit && rawBonusAmt > 0) {
+        txPatch.bonusAmount = 0;
+        txPatch.creditedTotal = amt;
+        txPatch.bonusCode = '__none__';
+        txPatch.bonusName = '';
+        txPatch.bonusMode = '';
+        txPatch.bonusValue = 0;
+      }
+      transaction.update(txRef, txPatch);
 
       return {
         tx: mapTransactionDoc(txId, {
           ...txData,
-          status,
-          remark: cleanStr(remark, 250),
-          reviewedBy: reviewer,
+          ...txPatch,
           updatedAt: Date.now(),
         }),
         liveBal: nextLiveBal,
+        bonusTurnoverRequired: nextTurnoverReq,
+        bonusTurnoverDone: nextTurnoverDone,
+        bonusTurnoverStartedAt: nextTurnoverStartedAt,
       };
     });
 
-    return { ok: true, tx: result.tx, liveBal: result.liveBal };
+    return {
+      ok: true,
+      tx: result.tx,
+      liveBal: result.liveBal,
+      bonusTurnoverRequired: result.bonusTurnoverRequired,
+      bonusTurnoverDone: result.bonusTurnoverDone,
+      bonusTurnoverStartedAt: result.bonusTurnoverStartedAt,
+    };
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     if (msg === 'TX_NOT_FOUND') {
@@ -768,15 +889,41 @@ export async function saveTrade(trade: Record<string, unknown>): Promise<void> {
         updatedAt: serverTimestamp(),
       });
     } else {
-      const existing = await getDoc(ref);
-      if (existing.exists() && String(existing.data()?.status) === 'open') {
-        await updateDoc(ref, {
+      const userRef = doc(db, 'users', cleanId(user.uid, 'U'));
+      await runTransaction(db, async (transaction) => {
+        const existing = await transaction.get(ref);
+        if (!existing.exists() || String(existing.data()?.status) !== 'open') return;
+        const tradeData = existing.data() as Record<string, unknown>;
+        const tradeAcc = String(tradeData.acc || 'live');
+        const tradeAmt = cleanNum(tradeData.amount ?? trade.amount, 0, 1_000_000, 0);
+        const tradeOpenedMs = Number(tradeData.openedAtMs || trade.openedAtMs || 0);
+
+        let userSnap = null;
+        if (tradeAcc === 'live' && status !== 'cancelled' && tradeAmt > 0) {
+          userSnap = await transaction.get(userRef);
+        }
+
+        transaction.update(ref, {
           status,
           exitPrice: cleanNum(trade.exitPrice ?? trade.closePrice, 0, 100_000_000, 0),
           pnl: Number(trade.pnl ?? trade.profit) || 0,
           updatedAt: serverTimestamp(),
         });
-      }
+
+        if (userSnap && userSnap.exists()) {
+          const uData = userSnap.data() as Record<string, unknown>;
+          const reqTurnover = Number(uData.bonusTurnoverRequired) || 0;
+          const startedAt = Number(uData.bonusTurnoverStartedAt) || 0;
+          const curDone = Number(uData.bonusTurnoverDone) || 0;
+          if (reqTurnover > 0 && tradeOpenedMs >= startedAt - 5000) {
+            const nextDone = Math.round((curDone + tradeAmt) * 100) / 100;
+            transaction.update(userRef, {
+              bonusTurnoverDone: nextDone,
+              updatedAt: serverTimestamp(),
+            });
+          }
+        }
+      });
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);

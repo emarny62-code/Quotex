@@ -44,6 +44,18 @@ service cloud.firestore {
       );
     }
 
+    function userTurnoverReq(d) {
+      return 'bonusTurnoverRequired' in d ? d.bonusTurnoverRequired : 0;
+    }
+
+    function userTurnoverDone(d) {
+      return 'bonusTurnoverDone' in d ? d.bonusTurnoverDone : 0;
+    }
+
+    function userTurnoverStart(d) {
+      return 'bonusTurnoverStartedAt' in d ? d.bonusTurnoverStartedAt : 0;
+    }
+
     // ── Entity Validation Blueprints ──
     function isValidUserDoc(data) {
       return data.keys().hasAll([
@@ -55,6 +67,7 @@ service cloud.firestore {
         'uid', 'email', 'userId', 'nickname', 'country', 'countryCode',
         'liveBal', 'demoBal', 'hadDeposit', 'verified', 'selfieVerified',
         'status', 'blocked', 'banned', 'removed', 'referralCode', 'referredByEmail',
+        'bonusTurnoverRequired', 'bonusTurnoverDone', 'bonusTurnoverStartedAt',
         'createdAt', 'updatedAt'
       ])
       && isValidId(data.uid)
@@ -74,6 +87,9 @@ service cloud.firestore {
       && data.removed is bool
       && data.referralCode is string && data.referralCode.size() <= 32
       && data.referredByEmail is string && data.referredByEmail.size() <= 160
+      && (!('bonusTurnoverRequired' in data) || (data.bonusTurnoverRequired is number && data.bonusTurnoverRequired >= 0 && data.bonusTurnoverRequired <= 1000000))
+      && (!('bonusTurnoverDone' in data) || (data.bonusTurnoverDone is number && data.bonusTurnoverDone >= 0 && data.bonusTurnoverDone <= 100000000))
+      && (!('bonusTurnoverStartedAt' in data) || (data.bonusTurnoverStartedAt is number && data.bonusTurnoverStartedAt >= 0))
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
     }
@@ -188,6 +204,9 @@ service cloud.firestore {
         && incoming().liveBal == 0
         && incoming().demoBal >= 0 && incoming().demoBal <= 100000
         && incoming().hadDeposit == false
+        && userTurnoverReq(incoming()) == 0
+        && userTurnoverDone(incoming()) == 0
+        && userTurnoverStart(incoming()) == 0
         && incoming().verified == false
         && incoming().selfieVerified == false
         && incoming().status == 'active'
@@ -212,6 +231,10 @@ service cloud.firestore {
             && incoming().banned == existing().banned
             && incoming().removed == existing().removed
             && incoming().hadDeposit == existing().hadDeposit
+            && userTurnoverReq(incoming()) == userTurnoverReq(existing())
+            && userTurnoverStart(incoming()) == userTurnoverStart(existing())
+            && userTurnoverDone(incoming()) >= userTurnoverDone(existing())
+            && userTurnoverDone(incoming()) <= userTurnoverDone(existing()) + 100000
             && incoming().verified == existing().verified
             && incoming().selfieVerified == existing().selfieVerified
             && incoming().userId == existing().userId
@@ -222,7 +245,7 @@ service cloud.firestore {
               ((existing().liveBal > 0 || existing().hadDeposit == true) && incoming().liveBal <= existing().liveBal * 2 + 1000)
             )
             && incoming().demoBal <= 1000000
-            && incoming().diff(existing()).affectedKeys().hasOnly(['nickname', 'country', 'countryCode', 'liveBal', 'demoBal', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['nickname', 'country', 'countryCode', 'liveBal', 'demoBal', 'bonusTurnoverDone', 'updatedAt'])
           )
         );
       allow delete: if isAdmin() && isValidId(userId);
@@ -241,7 +264,16 @@ service cloud.firestore {
         && incoming().reviewedBy == ''
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && (
+          incoming().type != 'deposit' ||
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.hadDeposit == false ||
+          (incoming().bonusAmount == 0 && incoming().bonusValue == 0 && incoming().creditedTotal == incoming().amount)
+        )
+        && (
+          incoming().type != 'withdrawal' ||
+          userTurnoverDone(get(/databases/$(database)/documents/users/$(request.auth.uid)).data) >= userTurnoverReq(get(/databases/$(database)/documents/users/$(request.auth.uid)).data)
+        );
       allow update: if isAdmin()
         && isValidId(txId)
         && isValidTransactionDoc(incoming())
@@ -251,7 +283,11 @@ service cloud.firestore {
         && incoming().id == existing().id
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'remark', 'reviewedBy', 'updatedAt']);
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'remark', 'reviewedBy',
+          'bonusAmount', 'creditedTotal', 'bonusCode', 'bonusName', 'bonusMode', 'bonusValue',
+          'updatedAt'
+        ]);
       allow delete: if isAdmin() && isValidId(txId);
     }
 

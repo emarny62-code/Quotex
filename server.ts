@@ -37,6 +37,11 @@ interface StoredUser {
   referredByEmail?: string;
   referredByCode?: string;
   referralSignupBonusGranted?: boolean;
+  hadDeposit?: boolean;
+  bonusTurnoverRequired?: number;
+  bonusTurnoverDone?: number;
+  bonusTurnoverStartedAt?: number;
+  countedTurnoverTradeIds?: Record<string, number>;
   created_at: string;
   createdAt: number;
 }
@@ -407,10 +412,119 @@ function saveDb(): void {
   }
 }
 
-function sanitizeUserForClient(u: StoredUser): Omit<StoredUser, 'serverPassHash' | 'legacyPassHash'> {
+function hasUserApprovedDeposit(userKey: string): boolean {
+  const u = db.users[userKey];
+  if (u && u.hadDeposit === true) return true;
+  const p = db.usersData[userKey]?.payload;
+  if (p && p.hadDeposit === true) return true;
+  const uTxs = Object.values(db.userTransactions[userKey] || {});
+  if (
+    uTxs.some(
+      (t) =>
+        t &&
+        String(t.type || '').toLowerCase() === 'deposit' &&
+        ['approved', 'confirmed', 'success'].includes(String(t.status || '').toLowerCase()),
+    )
+  ) {
+    return true;
+  }
+  const email = normalizeEmail(u?.email || db.usersData[userKey]?.email || '');
+  return Object.values(db.transactions || {}).some((t) => {
+    if (!t || String(t.type || '').toLowerCase() !== 'deposit') return false;
+    if (!['approved', 'confirmed', 'success'].includes(String(t.status || '').toLowerCase())) return false;
+    const te = normalizeEmail(t.user_email || t.userEmail || '');
+    return (email && te === email) || (te && makeUserKey(te) === userKey);
+  });
+}
+
+function hasUserPendingBonusDeposit(userKey: string, excludeTxId = ''): boolean {
+  const u = db.users[userKey];
+  const email = normalizeEmail(u?.email || db.usersData[userKey]?.email || '');
+  const uTxs = Object.values(db.userTransactions[userKey] || {});
+  if (
+    uTxs.some(
+      (t) =>
+        t &&
+        String(t.id || '') !== excludeTxId &&
+        String(t.type || '').toLowerCase() === 'deposit' &&
+        String(t.status || 'pending').toLowerCase() === 'pending' &&
+        (Number(t.bonus_amount ?? t.bonusAmount) || 0) > 0,
+    )
+  ) {
+    return true;
+  }
+  return Object.values(db.transactions || {}).some((t) => {
+    if (!t || String(t.id || '') === excludeTxId) return false;
+    if (String(t.type || '').toLowerCase() !== 'deposit') return false;
+    if (String(t.status || 'pending').toLowerCase() !== 'pending') return false;
+    if ((Number(t.bonus_amount ?? t.bonusAmount) || 0) <= 0) return false;
+    const te = normalizeEmail(t.user_email || t.userEmail || '');
+    return (email && te === email) || (te && makeUserKey(te) === userKey);
+  });
+}
+
+function getUserTurnoverState(userKey: string): {
+  required: number;
+  done: number;
+  startedAt: number;
+  remaining: number;
+  locked: boolean;
+} {
+  const u = db.users[userKey];
+  const p = db.usersData[userKey]?.payload;
+  let required = Math.max(
+    0,
+    Number(u?.bonusTurnoverRequired ?? p?.bonusTurnoverRequired ?? 0) || 0,
+  );
+  let startedAt = Math.max(
+    0,
+    Number(u?.bonusTurnoverStartedAt ?? p?.bonusTurnoverStartedAt ?? 0) || 0,
+  );
+  if (required === 0) {
+    const email = normalizeEmail(u?.email || db.usersData[userKey]?.email || '');
+    const allUserTxs = Object.values(db.userTransactions[userKey] || {}).concat(
+      Object.values(db.transactions || {}).filter((t) => {
+        if (!t) return false;
+        const te = normalizeEmail(t.user_email || t.userEmail || '');
+        return (email && te === email) || (te && makeUserKey(te) === userKey);
+      }),
+    );
+    const approvedBonusDep = allUserTxs.find(
+      (t) =>
+        t &&
+        String(t.type || '').toLowerCase() === 'deposit' &&
+        ['approved', 'confirmed', 'success'].includes(String(t.status || '').toLowerCase()) &&
+        (Number(t.bonus_amount ?? t.bonusAmount) || 0) > 0,
+    );
+    if (approvedBonusDep) {
+      required = 500;
+      startedAt = Number(approvedBonusDep.reviewedAt || approvedBonusDep.createdAt || 0);
+      if (u) {
+        u.bonusTurnoverRequired = required;
+        if (!u.bonusTurnoverStartedAt) u.bonusTurnoverStartedAt = startedAt;
+      }
+    }
+  }
+  const done =
+    Math.round(Math.max(0, Number(u?.bonusTurnoverDone ?? p?.bonusTurnoverDone ?? 0) || 0) * 100) /
+    100;
+  const remaining = Math.max(0, Math.round((required - done) * 100) / 100);
+  return {
+    required,
+    done,
+    startedAt,
+    remaining,
+    locked: required > 0 && remaining > 0,
+  };
+}
+
+function sanitizeUserForClient(
+  u: StoredUser,
+): Omit<StoredUser, 'serverPassHash' | 'legacyPassHash' | 'countedTurnoverTradeIds'> {
   const copy = { ...u };
   delete copy.serverPassHash;
   delete copy.legacyPassHash;
+  delete copy.countedTurnoverTradeIds;
   return copy;
 }
 
@@ -835,6 +949,11 @@ async function startServer(): Promise<void> {
       referredByEmail: referrerEmail,
       referredByCode: referralCode,
       referralSignupBonusGranted: Boolean(referrerEmail && signupBonus > 0),
+      hadDeposit: false,
+      bonusTurnoverRequired: 0,
+      bonusTurnoverDone: 0,
+      bonusTurnoverStartedAt: 0,
+      countedTurnoverTradeIds: Object.create(null),
       created_at: createdAtIso,
       createdAt: now,
     };
@@ -865,7 +984,10 @@ async function startServer(): Promise<void> {
       payload: {
         liveBal: effectiveLiveBal,
         demoBal: effectiveDemoBal,
-        hadDeposit: Boolean(prevBal && effectiveLiveBal > startLiveBal),
+        hadDeposit: false,
+        bonusTurnoverRequired: 0,
+        bonusTurnoverDone: 0,
+        bonusTurnoverStartedAt: 0,
         wins: 0,
         losses: 0,
         userId,
@@ -1008,6 +1130,7 @@ async function startServer(): Promise<void> {
     };
     const token = signSession({ role: 'user', email, key });
     setSessionCookie(res, req, 'qx_sess', token);
+    const tState = getUserTurnoverState(key);
     res.json({
       ok: true,
       blocked: Boolean(user.blocked || user.banned || String(user.status || '') === 'banned' || String(user.status || '') === 'blocked'),
@@ -1019,6 +1142,10 @@ async function startServer(): Promise<void> {
       balanceUpdatedAt: Number(bal.balanceUpdatedAt) || 0,
       adminCreditedAt: Number(bal.adminCreditedAt) || 0,
       balanceSource: bal.source || 'login',
+      hadDeposit: hasUserApprovedDeposit(key),
+      bonusTurnoverRequired: tState.required,
+      bonusTurnoverDone: tState.done,
+      bonusTurnoverStartedAt: tState.startedAt,
       referralCode: user.referralCode || '',
       token,
     });
@@ -1119,6 +1246,11 @@ async function startServer(): Promise<void> {
           referralCode: ownRef,
           referredByEmail: '',
           referredByCode: '',
+          hadDeposit: false,
+          bonusTurnoverRequired: 0,
+          bonusTurnoverDone: 0,
+          bonusTurnoverStartedAt: 0,
+          countedTurnoverTradeIds: Object.create(null),
           created_at: createdAtIso,
           createdAt: now,
         };
@@ -1144,6 +1276,9 @@ async function startServer(): Promise<void> {
               liveBal: db.balances[key].liveBal,
               demoBal: db.balances[key].demoBal,
               hadDeposit: false,
+              bonusTurnoverRequired: 0,
+              bonusTurnoverDone: 0,
+              bonusTurnoverStartedAt: 0,
               wins: 0,
               losses: 0,
               userId,
@@ -1188,6 +1323,7 @@ async function startServer(): Promise<void> {
         adminToken = signSession({ role: 'admin', email });
         setSessionCookie(res, req, 'qx_adm_sess', adminToken);
       }
+      const fbTurnover = getUserTurnoverState(key);
 
       res.json({
         ok: true,
@@ -1200,6 +1336,10 @@ async function startServer(): Promise<void> {
         demoBalUpdatedAt: Number(bal.demoBalUpdatedAt) || 0,
         balanceUpdatedAt: Number(bal.balanceUpdatedAt) || 0,
         adminCreditedAt: Number(bal.adminCreditedAt) || 0,
+        hadDeposit: hasUserApprovedDeposit(key),
+        bonusTurnoverRequired: fbTurnover.required,
+        bonusTurnoverDone: fbTurnover.done,
+        bonusTurnoverStartedAt: fbTurnover.startedAt,
         referralCode: user.referralCode || '',
         token: userToken,
         isAdmin,
@@ -1256,6 +1396,28 @@ async function startServer(): Promise<void> {
 
     const tp = String(body.type || 'deposit').toLowerCase();
     const amount = Math.round(Math.max(0, Number(body.amount) || 0) * 100) / 100;
+    const existingTx = db.transactions[txId];
+
+    if (tp === 'withdrawal' && !existingTx) {
+      const tState = getUserTurnoverState(userKey);
+      if (tState.locked) {
+        res.status(400).json({
+          ok: false,
+          turnoverLocked: true,
+          bonusTurnoverRequired: tState.required,
+          bonusTurnoverDone: tState.done,
+          remainingTurnover: tState.remaining,
+          error: `Complete $${tState.required.toFixed(0)} trading turnover first ($${tState.remaining.toFixed(2)} remaining before withdrawal).`,
+        });
+        return;
+      }
+      const curLive = Number(db.balances[userKey]?.liveBal ?? db.usersData[userKey]?.payload?.liveBal ?? 0) || 0;
+      if (amount <= 0 || amount > curLive + 0.001) {
+        res.status(400).json({ ok: false, error: 'Insufficient live balance for withdrawal.' });
+        return;
+      }
+    }
+
     const activeNoticePct = getActiveServerNoticeBonusPct(db.adminSettings);
     const rawBonusCode = String(body.bonus_code || body.bonusCode || '').trim();
     const optedOut = rawBonusCode === '__none__';
@@ -1265,7 +1427,12 @@ async function startServer(): Promise<void> {
     let bonusMode = String(body.bonus_mode || body.bonusMode || '').slice(0, 16);
     let bonusValue = Number(body.bonus_value ?? body.bonusValue) || 0;
 
-    if (tp === 'deposit' && amount > 0 && !optedOut && activeNoticePct > 0) {
+    const firstDepositBonusAllowed =
+      tp === 'deposit' &&
+      !hasUserApprovedDeposit(userKey) &&
+      !hasUserPendingBonusDeposit(userKey, txId);
+
+    if (tp === 'deposit' && amount > 0 && !optedOut && firstDepositBonusAllowed && activeNoticePct > 0) {
       const expectedNoticeBonus = Math.round(((amount * activeNoticePct) / 100) * 100) / 100;
       if (bonusAmount <= 0) {
         bonusAmount = expectedNoticeBonus;
@@ -1280,8 +1447,11 @@ async function startServer(): Promise<void> {
         bonusMode = 'percent';
         bonusValue = activeNoticePct;
       }
-    } else if (tp === 'deposit' && optedOut) {
+    } else if (tp === 'deposit' && (optedOut || !firstDepositBonusAllowed)) {
       bonusAmount = 0;
+      bonusCode = '__none__';
+      bonusName = '';
+      bonusMode = '';
       bonusValue = 0;
     }
 
@@ -1290,7 +1460,6 @@ async function startServer(): Promise<void> {
         ? Math.round((amount + bonusAmount) * 100) / 100
         : Math.round((Number(body.credited_total ?? body.creditedTotal) || amount + bonusAmount) * 100) / 100;
     const now = Number(body.createdAt) || Date.now();
-    const existingTx = db.transactions[txId];
 
     const record: StoredTransaction = {
       id: txId,
@@ -1386,14 +1555,38 @@ async function startServer(): Promise<void> {
     const key = email ? makeUserKey(email) : '';
     const tp = String(tx.type || 'deposit').toLowerCase();
     const amt = Math.max(0, Number(tx.amount) || 0);
-    const bonusAmt = Math.max(0, Number(tx.bonus_amount ?? tx.bonusAmount) || 0);
-    const creditAmt = Math.round((tp === 'deposit' ? Number(tx.credited_total ?? tx.creditedTotal) || amt + bonusAmt : amt) * 100) / 100;
+    const rawBonusAmt = Math.max(0, Number(tx.bonus_amount ?? tx.bonusAmount) || 0);
+    const alreadyHadDeposit = key ? hasUserApprovedDeposit(key) : false;
+    const effectiveBonusAmt =
+      status === 'approved' && tp === 'deposit'
+        ? alreadyHadDeposit
+          ? 0
+          : rawBonusAmt
+        : rawBonusAmt;
+    const creditAmt =
+      Math.round(
+        (tp === 'deposit'
+          ? alreadyHadDeposit
+            ? amt
+            : Number(tx.credited_total ?? tx.creditedTotal) || amt + effectiveBonusAmt
+          : amt) * 100,
+      ) / 100;
 
     tx.status = status;
     tx.reviewedAt = now;
     tx.reviewedBy = 'limonabc123';
     if (status === 'approved' && tp === 'deposit') {
       (tx as unknown as Record<string, unknown>).approvedAmount = amt;
+      if (alreadyHadDeposit && rawBonusAmt > 0) {
+        tx.bonus_amount = 0;
+        tx.bonusAmount = 0;
+        tx.credited_total = amt;
+        tx.creditedTotal = amt;
+        tx.bonus_code = '__none__';
+        tx.bonus_name = '';
+        tx.bonus_mode = '';
+        tx.bonus_value = 0;
+      }
     }
     db.transactions[txId] = tx;
 
@@ -1429,8 +1622,28 @@ async function startServer(): Promise<void> {
           tradeOps[opKey] = { delta, acc: 'live', at: now, by: 'limonabc123' };
           db.balances[key] = bal;
         }
+        const uRec = db.users[key];
         const prevUserData = db.usersData[key];
         const prevPayload = (prevUserData && prevUserData.payload) || Object.create(null);
+        let nextTurnoverReq = Number(uRec?.bonusTurnoverRequired ?? prevPayload.bonusTurnoverRequired ?? 0) || 0;
+        let nextTurnoverDone = Number(uRec?.bonusTurnoverDone ?? prevPayload.bonusTurnoverDone ?? 0) || 0;
+        let nextTurnoverStartedAt = Number(uRec?.bonusTurnoverStartedAt ?? prevPayload.bonusTurnoverStartedAt ?? 0) || 0;
+
+        if (status === 'approved' && tp === 'deposit') {
+          if (uRec) uRec.hadDeposit = true;
+          if (!alreadyHadDeposit && effectiveBonusAmt > 0) {
+            nextTurnoverReq = 500;
+            nextTurnoverDone = 0;
+            nextTurnoverStartedAt = now;
+            if (uRec) {
+              uRec.bonusTurnoverRequired = nextTurnoverReq;
+              uRec.bonusTurnoverDone = nextTurnoverDone;
+              uRec.bonusTurnoverStartedAt = nextTurnoverStartedAt;
+              uRec.countedTurnoverTradeIds = Object.create(null);
+            }
+          }
+        }
+
         db.usersData[key] = {
           email: prevUserData?.email || email,
           updated_at: new Date(now).toISOString(),
@@ -1443,6 +1656,9 @@ async function startServer(): Promise<void> {
             adminCreditedAt: db.balances[key].adminCreditedAt || now,
             balanceSource: 'admin',
             hadDeposit: status === 'approved' && tp === 'deposit' ? true : Boolean(prevPayload.hadDeposit),
+            bonusTurnoverRequired: nextTurnoverReq,
+            bonusTurnoverDone: nextTurnoverDone,
+            bonusTurnoverStartedAt: nextTurnoverStartedAt,
             updatedAt: now,
           },
         };
@@ -1453,7 +1669,12 @@ async function startServer(): Promise<void> {
     }
 
     saveDb();
-    res.json({ ok: true, tx, balance: key ? db.balances[key] || null : null });
+    res.json({
+      ok: true,
+      tx,
+      balance: key ? db.balances[key] || null : null,
+      turnover: key ? getUserTurnoverState(key) : null,
+    });
   });
 
   app.post('/api/admin/user-action', requireAdmin, (req: AuthedRequest, res: Response) => {
@@ -1599,12 +1820,20 @@ async function startServer(): Promise<void> {
     const txs = Object.values(db.userTransactions[key] || {}).sort(
       (a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0),
     );
+    const tState = getUserTurnoverState(key);
+    const hadDep = hasUserApprovedDeposit(key);
+    const safeUser = sanitizeUserForClient(user);
+    safeUser.hadDeposit = hadDep;
+    safeUser.bonusTurnoverRequired = tState.required;
+    safeUser.bonusTurnoverDone = tState.done;
+    safeUser.bonusTurnoverStartedAt = tState.startedAt;
     res.json({
       ok: true,
-      user: sanitizeUserForClient(user),
+      user: safeUser,
       userData: db.usersData[key] || null,
       balance: db.balances[key] || null,
       transactions: txs,
+      turnover: tState,
       adminSettings: db.adminSettings,
     });
   });
@@ -1819,6 +2048,38 @@ async function startServer(): Promise<void> {
       Number.isFinite(Number(body.losses)) ? Number(body.losses) : 0,
     );
 
+    const curTurnoverState = getUserTurnoverState(key);
+    if (curTurnoverState.required > 0) {
+      const countedMap = user.countedTurnoverTradeIds || Object.create(null);
+      user.countedTurnoverTradeIds = countedMap;
+      let addedTurnover = 0;
+      for (const ct of mergedClosedTrades) {
+        const tid = String(ct.id || '');
+        if (!tid || countedMap[tid]) continue;
+        if (ct.acc === 'demo' || ct.isDemo === true) continue;
+        const st = String(ct.status || '').toLowerCase();
+        if (st !== 'win' && st !== 'loss' && st !== 'won' && st !== 'lost') continue;
+        const amt = Math.max(0, Number(ct.amount) || 0);
+        if (!(amt > 0)) continue;
+        const tMs = Number(ct.openedAtMs || ct.closedAtMs || 0);
+        if (curTurnoverState.startedAt > 0 && tMs > 0 && tMs < curTurnoverState.startedAt - 5000) continue;
+        countedMap[tid] = Math.round(amt * 100) / 100;
+        addedTurnover += amt;
+      }
+      if (addedTurnover > 0) {
+        user.bonusTurnoverDone =
+          Math.round((Math.max(Number(user.bonusTurnoverDone) || 0, curTurnoverState.done) + addedTurnover) * 100) /
+          100;
+      }
+      user.bonusTurnoverRequired = curTurnoverState.required;
+      if (curTurnoverState.startedAt > 0 && !user.bonusTurnoverStartedAt) {
+        user.bonusTurnoverStartedAt = curTurnoverState.startedAt;
+      }
+    }
+    const finalTurnover = getUserTurnoverState(key);
+    const hadDep = hasUserApprovedDeposit(key);
+    user.hadDeposit = hadDep;
+
     db.usersData[key] = {
       email: user.email,
       updated_at: new Date(now).toISOString(),
@@ -1840,7 +2101,10 @@ async function startServer(): Promise<void> {
         cancelledTradeIds: mergedCancelledIds,
         dailyAnalytics: nextDailyAnalytics,
         tradesUpdatedAt: nextTradesTs,
-        hadDeposit: Boolean(prevPayload.hadDeposit || body.hadDeposit),
+        hadDeposit: hadDep,
+        bonusTurnoverRequired: finalTurnover.required,
+        bonusTurnoverDone: finalTurnover.done,
+        bonusTurnoverStartedAt: finalTurnover.startedAt,
         nickname: user.nickname || '',
         verified: Boolean(user.verified),
         selfieVerified: Boolean(user.selfieVerified),
@@ -1849,7 +2113,13 @@ async function startServer(): Promise<void> {
     };
 
     saveDb();
-    res.json({ ok: true, balance: curBal, user: sanitizeUserForClient(user), userData: db.usersData[key] });
+    res.json({
+      ok: true,
+      balance: curBal,
+      turnover: finalTurnover,
+      user: sanitizeUserForClient(user),
+      userData: db.usersData[key],
+    });
   });
 
   app.use('/api', (_err: unknown, _req: Request, res: Response, _next: NextFunction) => {

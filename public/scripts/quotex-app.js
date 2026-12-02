@@ -2021,6 +2021,9 @@ let S = {
   transactions: (function(){ try{ return JSON.parse(STORE.transactions||'[]'); }catch(e){ return []; } })(),
   accSwOpen: false,
   hadDeposit: STORE.hadDeposit==='true',
+  bonusTurnoverRequired: Number(STORE.bonusTurnoverRequired)||0,
+  bonusTurnoverDone: Number(STORE.bonusTurnoverDone)||0,
+  bonusTurnoverStartedAt: Number(STORE.bonusTurnoverStartedAt)||0,
   adm: {
     winRate: parseInt(STORE.winRate)||50,
     minPay: 85,
@@ -2095,12 +2098,18 @@ function saveS(){
           rec.liveBal=Number(S.bals.live)||0;
           rec.demoBal=Number.isFinite(Number(S.bals.demo))?Number(S.bals.demo):10000;
           if(S.hadDeposit) rec.hadDeposit=true;
+          rec.bonusTurnoverRequired=Number(S.bonusTurnoverRequired)||0;
+          rec.bonusTurnoverDone=Number(S.bonusTurnoverDone)||0;
+          rec.bonusTurnoverStartedAt=Number(S.bonusTurnoverStartedAt)||0;
           return rec;
         });
       }
     }
   }catch(_eMirrorSaveS){}
   STORE.hadDeposit = S.hadDeposit;
+  STORE.bonusTurnoverRequired = Number(S.bonusTurnoverRequired)||0;
+  STORE.bonusTurnoverDone = Number(S.bonusTurnoverDone)||0;
+  STORE.bonusTurnoverStartedAt = Number(S.bonusTurnoverStartedAt)||0;
   STORE.winRate = S.adm.winRate || 50;
   STORE.bonusOn = S.adm.bonusOn;
   STORE.bonusMode = S.adm.bonusMode || 'percent';
@@ -3311,6 +3320,66 @@ function _getActiveNoticeBonusPct(){
   }
   return (isFinite(pct) && pct>0 && pct<=1000) ? pct : 0;
 }
+function _hasCompletedFirstDeposit(){
+  if(typeof S!=='undefined' && S && S.hadDeposit===true) return true;
+  if(typeof STORE!=='undefined' && STORE && (STORE.hadDeposit===true || STORE.hadDeposit==='true')) return true;
+  var txs=(typeof S!=='undefined' && S && Array.isArray(S.transactions)) ? S.transactions : [];
+  return txs.some(function(t){
+    return t && String(t.type||'').toLowerCase()==='deposit' && ['approved','confirmed','success'].indexOf(String(t.status||'').toLowerCase())>=0;
+  });
+}
+function _hasPendingBonusDeposit(){
+  var txs=(typeof S!=='undefined' && S && Array.isArray(S.transactions)) ? S.transactions : [];
+  return txs.some(function(t){
+    if(!t || String(t.type||'').toLowerCase()!=='deposit') return false;
+    if(String(t.status||'pending').toLowerCase()!=='pending') return false;
+    return (Number(t.bonus_amount ?? t.bonusAmount)||0) > 0;
+  });
+}
+function _isEligibleForDepositBonus(){
+  return !_hasCompletedFirstDeposit() && !_hasPendingBonusDeposit();
+}
+function _getBonusTurnoverStatus(){
+  var required = Math.max(0, Number((typeof S!=='undefined'&&S?S.bonusTurnoverRequired:0) ?? (typeof STORE!=='undefined'&&STORE?STORE.bonusTurnoverRequired:0)) || 0);
+  var done = Math.max(0, Number((typeof S!=='undefined'&&S?S.bonusTurnoverDone:0) ?? (typeof STORE!=='undefined'&&STORE?STORE.bonusTurnoverDone:0)) || 0);
+  var startedAt = Math.max(0, Number((typeof S!=='undefined'&&S?S.bonusTurnoverStartedAt:0) ?? (typeof STORE!=='undefined'&&STORE?STORE.bonusTurnoverStartedAt:0)) || 0);
+  var txs = (typeof S!=='undefined' && S && Array.isArray(S.transactions)) ? S.transactions : [];
+  if(required === 0){
+    var approvedBonusDeps = txs.filter(function(t){
+      return t && String(t.type||'').toLowerCase()==='deposit' &&
+        ['approved','confirmed','success'].indexOf(String(t.status||'').toLowerCase())>=0 &&
+        (Number(t.bonus_amount ?? t.bonusAmount)||0) > 0;
+    }).sort(function(a,b){ return (Number(a.createdAt)||0)-(Number(b.createdAt)||0); });
+    if(approvedBonusDeps.length > 0){
+      var firstDep = approvedBonusDeps[0];
+      required = 500;
+      if(!startedAt){
+        startedAt = Number(firstDep.reviewedAt || firstDep.updatedAt || firstDep.createdAt) || 0;
+      }
+    }
+  }
+  if(required > 0){
+    var closed = (typeof S!=='undefined' && S && Array.isArray(S.closedTrades)) ? S.closedTrades : [];
+    var computedDone = 0;
+    for(var i=0; i<closed.length; i++){
+      var tr = closed[i];
+      if(!tr) continue;
+      if(tr.isDemo===true || String(tr.acc||'live')==='demo') continue;
+      var st = String(tr.status||'').toLowerCase();
+      if(st!=='win' && st!=='loss' && st!=='won' && st!=='lost') continue;
+      var amt = Math.max(0, Number(tr.amount)||0);
+      if(!(amt>0)) continue;
+      var tMs = Number(tr.openedAtMs || tr.closedAtMs || 0);
+      if(startedAt > 0 && tMs > 0 && tMs < startedAt - 5000) continue;
+      computedDone += amt;
+    }
+    done = Math.round(Math.max(done, computedDone) * 100) / 100;
+  }
+  var remaining = Math.max(0, Math.round((required - done) * 100) / 100);
+  var locked = required > 0 && done < required;
+  var pct = required > 0 ? Math.min(100, Math.round((done / required) * 1000) / 10) : 100;
+  return { required: required, done: done, remaining: remaining, locked: locked, pct: pct, startedAt: startedAt };
+}
 function updateBonusBanner(){
   const bar=document.getElementById('bonus-bar'); if(!bar)return;
   /* Show the saved/default banner immediately on refresh. Admin state
@@ -3318,9 +3387,13 @@ function updateBonusBanner(){
   bar.classList.remove('bonus-awaiting-admin-state');
   const activeBanner=_getActiveNoticeBanner();
   const pct=_getActiveNoticeBonusPct();
-  const on=(S.adm.depositBonusOn!==false && pct>0);
-  if(bonusBannerDismissed){
-    bar.style.display='none';
+  const eligible=!_hasCompletedFirstDeposit();
+  const on=(eligible && S.adm.depositBonusOn!==false && pct>0);
+  if(bonusBannerDismissed || !eligible){
+    bar.style.setProperty('display','none','important');
+    bar.style.setProperty('visibility','hidden','important');
+    bar.style.setProperty('opacity','0','important');
+    bar.style.setProperty('pointer-events','none','important');
     if(typeof updatePaymentsTopbar==='function') updatePaymentsTopbar();
     return;
   }
@@ -7480,9 +7553,25 @@ function settleTrade(tr, suppressResult){
   // Example: $10 entry at 80% => +$18 at settlement.
   var _settleDelta = won ? Math.max(0, Number(tr.payoutReturn||0)) : 0;
   var _settleEmail = _canonEmail(STORE.currentUserEmail||STORE.loggedIn||'');
+  if(tradeAcc === 'live' && tr.status !== 'cancelled' && !tr._turnoverCounted){
+    var _prevTurnoverDone = Math.max(0, Number(S.bonusTurnoverDone ?? STORE.bonusTurnoverDone) || 0);
+    var _tStSettle = _getBonusTurnoverStatus();
+    if(_tStSettle.required > 0){
+      var _tTradeMs = Number(tr.openedAtMs || tr.closedAtMs || Date.now());
+      if(!_tStSettle.startedAt || _tTradeMs >= _tStSettle.startedAt - 5000){
+        tr._turnoverCounted = true;
+        var _tIncAmt = Math.max(0, Number(tr.amount)||0);
+        S.bonusTurnoverRequired = _tStSettle.required;
+        S.bonusTurnoverDone = Math.round(Math.max(_prevTurnoverDone + _tIncAmt, _tStSettle.done) * 100) / 100;
+        STORE.bonusTurnoverRequired = S.bonusTurnoverRequired;
+        STORE.bonusTurnoverDone = S.bonusTurnoverDone;
+      }
+    }
+  }
   STORE.pendingTradeBalance=(S.openTrades||[]).some(function(t){return t&&t.status==='open';});
   try{ if(_settleEmail) _persistClosedTradeDurable(tr,_settleEmail); }catch(_eClosedSave){}
   try{ saveS(); }catch(_eSaveNow){}
+  try{ updateWithdrawalSection(); }catch(_eWithTurnoverUi){}
   try{ updateActiveTradesWidget(); }catch(_eWidgetNow){}
   try{ renderClosedTradesWidget(); }catch(_eClosedWidget){}
   try{ renderTrades('all'); }catch(_eTradesNow){}
@@ -7503,6 +7592,9 @@ function settleTrade(tr, suppressResult){
     Promise.resolve().then(function(){
       window.__qxFirestore.saveTrade(tr).catch(function(){});
       var fsPatch=(tradeAcc==='demo')?{demoBal:S.bals.demo}:{liveBal:S.bals.live};
+      if(tradeAcc!=='demo' && Number(S.bonusTurnoverRequired)>0){
+        fsPatch.bonusTurnoverDone=Number(S.bonusTurnoverDone)||0;
+      }
       window.__qxFirestore.updateUserFields('', fsPatch).catch(function(){});
     });
   }
@@ -7727,6 +7819,7 @@ function initDepContent(tab){
 }
 
 function getDepositBonusOptions(){
+  if(!_isEligibleForDepositBonus()) return [];
   const pct=_getActiveNoticeBonusPct();
   if(S.adm.depositBonusOn!==false && pct>0){
     return [{code:'BONUS_'+pct,name:pct+'% Deposit Bonus',value:pct,mode:'percent',enabled:true,autoFromNotice:true}];
@@ -7832,7 +7925,7 @@ async function openDepForm(id,name){
     <div class="premium-amount-wrap"><input id="dep-amount-inp" type="number" min="${min}" step="0.01" value="${min.toFixed(2)}" oninput="updateDepositSummary()"><span>$</span></div>
     <div class="premium-suggestions">${suggestions.map(x=>`<button onclick="document.getElementById('dep-amount-inp').value='${x}';updateDepositSummary()">$${x}</button>`).join('')}</div>
     ${bonuses.length?`<div class="bonus-select-box">
-      <div><span class="bonus-icon bonus-gift-image" aria-hidden="true">🎁</span><b>Deposit Bonus</b></div>
+      <div><span class="bonus-icon bonus-gift-image" aria-hidden="true">🎁</span><div><b style="display:block">First Deposit Bonus</b><small style="display:block;font-size:11px;color:#94a3b8;margin-top:2px">Requires $500 live trading turnover before withdrawal</small></div></div>
       <div class="bonus-dropdown" id="bonus-dropdown">
         <select id="dep-bonus-code" class="bonus-native-select" onchange="updateDepositSummary()">
           ${bonuses.map((x,idx)=>`<option value="${String(x.code||x.name||'BONUS').replace(/"/g,'&quot;')}"${idx===0?' selected':''}>${x.name||x.code||'Deposit Bonus'} · ${x.value||0}${String(x.mode||'percent')==='fixed'?'$':'%'}</option>`).join('')}
@@ -7844,7 +7937,13 @@ async function openDepForm(id,name){
           <button type="button" class="bonus-option" data-value="__none__" onclick="chooseBonusOption(this,'No Bonus')"><span class="bonus-option-text"><strong>No Bonus · 0%</strong></span></button>
         </div>
       </div>
-    </div>`:''}
+    </div>`:(_hasCompletedFirstDeposit()?`<div class="bonus-select-box" style="opacity:.92;border-color:rgba(148,163,184,.25)">
+      <div><span class="bonus-icon bonus-gift-image" aria-hidden="true">🎁</span><div><b style="display:block;font-size:13px">First Deposit Only</b><small style="display:block;font-size:11px;color:#94a3b8;margin-top:2px">Deposit bonus is only available on your first deposit.</small></div></div>
+      <span style="font-size:11px;font-weight:700;color:#94a3b8;padding:4px 8px;border-radius:6px;background:rgba(148,163,184,.14)">Used</span>
+    </div>`:(_hasPendingBonusDeposit()?`<div class="bonus-select-box" style="opacity:.92;border-color:rgba(250,204,21,.3)">
+      <div><span class="bonus-icon bonus-gift-image" aria-hidden="true">⏳</span><div><b style="display:block;font-size:13px">Pending First Deposit</b><small style="display:block;font-size:11px;color:#94a3b8;margin-top:2px">You already have a pending first deposit with a bonus.</small></div></div>
+      <span style="font-size:11px;font-weight:700;color:#facc15;padding:4px 8px;border-radius:6px;background:rgba(250,204,21,.14)">Pending</span>
+    </div>`:''))}
     <div class="premium-summary"><div><span>Deposit amount</span><b id="dep-deposit-preview">$${min.toFixed(2)}</b></div><div><span id="dep-bonus-label">${defaultBonus?`Bonus (${defaultBonus.value||0}${String(defaultBonus.mode||'percent')==='fixed'?'$':'%'} Notice)`:'Bonus'}</span><b id="dep-bonus-preview">$0.00</b></div><div class="total"><span>Total received</span><b id="dep-total-preview">$${min.toFixed(2)}</b></div></div>
     <button class="btn-full btn-green premium-pay-btn" onclick="proceedToPayment('${String(id).replace(/'/g,"\\'")}','${String(name).replace(/'/g,"\\'")}')">Proceed to Pay</button>
     <div class="account-badge ${S.acc==='demo'?'demo':'live'}">${S.acc==='demo'?'DEMO ACCOUNT':'LIVE ACCOUNT'} · Deposit will be credited to this balance after processing</div>
@@ -7925,7 +8024,8 @@ function _proceedToPaymentCore(id,name){
   const min=parseFloat(String(method.min||'$0').replace(/[^0-9.]/g,''))||0;
   if(amt<min){toast('Minimum deposit is $'+min.toFixed(2),'down');return;}
   const sel=document.getElementById('dep-bonus-code');
-  const code=_resolveSelectedDepositBonus();
+  const bonusEligible=_isEligibleForDepositBonus();
+  const code=bonusEligible?_resolveSelectedDepositBonus():null;
   const bonus=code?Math.round((String(code.mode||'percent')==='fixed'?(Number(code.value)||0):(amt*(Number(code.value)||0)/100))*100)/100:0;
   const creditedTotal=Math.round((amt+bonus)*100)/100;
   window._pendingDepositBonus = code
@@ -8081,23 +8181,28 @@ async function submitDeposit(methodId,methodName){
   const finish=async (proof)=>{
     try{
       const roundedAmt=Math.round(amt*100)/100;
+      const bonusEligible=_isEligibleForDepositBonus();
       const pend=window._pendingDepositBonus;
       const bonusLine=[...document.querySelectorAll('.pay-detail-card div')].find(x=>x.textContent.includes('Bonus balance'));
       const domBonus=bonusLine?parseFloat(bonusLine.querySelector('b')?.textContent.replace(/[^0-9.]/g,''))||0:0;
-      let activeBonusObj=(pend && pend.explicitNone)?null:pend;
-      if(!activeBonusObj && !(pend && pend.explicitNone)){
+      let activeBonusObj=(bonusEligible && !(pend && pend.explicitNone))?pend:null;
+      if(bonusEligible && !activeBonusObj && !(pend && pend.explicitNone)){
         const opts=getDepositBonusOptions();
         activeBonusObj=opts[0]||null;
       }
       let bonus=0;
-      if(activeBonusObj){
+      if(bonusEligible && activeBonusObj){
         bonus=String(activeBonusObj.mode||'percent')==='fixed'
           ?(Number(activeBonusObj.value)||0)
           :(roundedAmt*(Number(activeBonusObj.value)||0)/100);
         bonus=Math.round(bonus*100)/100;
       }
-      if(!(bonus>0) && domBonus>0 && !(pend && pend.explicitNone)){
+      if(bonusEligible && !(bonus>0) && domBonus>0 && !(pend && pend.explicitNone)){
         bonus=Math.round(domBonus*100)/100;
+      }
+      if(!bonusEligible){
+        bonus=0;
+        activeBonusObj=null;
       }
       const creditedTotal=Math.round((roundedAmt+bonus)*100)/100;
       const depInternalId='DEP_'+Date.now();
@@ -8109,7 +8214,7 @@ async function submitDeposit(methodId,methodName){
         account:'live',accountLabel:'Live Account',
         bonus_amount:bonus,bonusAmount:bonus,
         credited_total:creditedTotal,creditedTotal:creditedTotal,
-        bonus_code:activeBonusObj?.code||(pend?.explicitNone?'__none__':''),
+        bonus_code:activeBonusObj?.code||((!bonusEligible || pend?.explicitNone)?'__none__':''),
         bonus_name:activeBonusObj?.name||'',
         bonus_mode:activeBonusObj?.mode||'',
         bonus_value:parseFloat(activeBonusObj?.value)||0,
@@ -8171,9 +8276,41 @@ function updateWithdrawalSection(){
   var methods=document.getElementById('with-methods-section');
   if(!root||!methods) return;
   var live=Number(S.bals.live||0);
+  var tStatus=_getBonusTurnoverStatus();
   var inAcc=document.getElementById('w-in-acc'), avail=document.getElementById('w-avail');
   if(inAcc) inAcc.textContent=live.toFixed(2)+' $';
-  if(avail) avail.textContent=live.toFixed(2)+' $';
+  if(avail) avail.textContent=tStatus.locked ? '0.00 $' : (live.toFixed(2)+' $');
+  var lockBox=document.getElementById('with-locked-section');
+  if(lockBox){
+    if(tStatus.locked){
+      lockBox.style.display='block';
+      lockBox.innerHTML=
+        '<div style="margin:12px 0;padding:14px 16px;border-radius:10px;background:linear-gradient(135deg,rgba(245,158,11,.13),rgba(239,68,68,.09));border:1px solid rgba(245,158,11,.42)">'+
+          '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px">'+
+            '<div style="font-size:13px;font-weight:800;color:#fbbf24">🔒 Withdrawal Locked — Bonus Turnover</div>'+
+            '<span style="font-size:12px;font-weight:800;color:#f8fafc">'+tStatus.pct.toFixed(0)+'%</span>'+
+          '</div>'+
+          '<div style="font-size:12px;line-height:1.45;color:#cbd5e1;margin-bottom:10px">Complete <b style="color:#fff">$'+tStatus.required.toFixed(2)+'</b> in live trading turnover after receiving your deposit bonus to unlock withdrawals.</div>'+
+          '<div style="width:100%;height:8px;border-radius:6px;background:rgba(15,23,42,.85);overflow:hidden;border:1px solid rgba(255,255,255,.08);margin-bottom:8px">'+
+            '<div style="width:'+Math.max(2,Math.min(100,tStatus.pct))+'%;height:100%;background:linear-gradient(90deg,#f59e0b,#10b981);transition:width .25s ease"></div>'+
+          '</div>'+
+          '<div style="display:flex;justify-content:space-between;font-size:12px;color:#94a3b8">'+
+            '<span>Completed: <b style="color:#10b981">$'+tStatus.done.toFixed(2)+'</b></span>'+
+            '<span>Remaining: <b style="color:#fbbf24">$'+tStatus.remaining.toFixed(2)+'</b></span>'+
+          '</div>'+
+        '</div>';
+    }else if(tStatus.required>0){
+      lockBox.style.display='block';
+      lockBox.innerHTML=
+        '<div style="margin:12px 0;padding:10px 14px;border-radius:10px;background:rgba(16,185,129,.12);border:1px solid rgba(16,185,129,.35);display:flex;align-items:center;justify-content:space-between;gap:8px">'+
+          '<span style="font-size:12px;font-weight:700;color:#34d399">✅ $'+tStatus.required.toFixed(0)+' Bonus Turnover Completed ($'+tStatus.done.toFixed(2)+')</span>'+
+          '<span style="font-size:11px;font-weight:700;color:#10b981">Unlocked</span>'+
+        '</div>';
+    }else{
+      lockBox.style.display='none';
+      lockBox.innerHTML='';
+    }
+  }
   renderWithVideoForm();
   renderWithdrawalRecent();
   initWithFAQ();
@@ -8205,6 +8342,7 @@ function renderWithVideoForm(selectedId){
   if(!current)return;
   _wdRate=current.rate||1; _wdCur=current.cur||'USD'; _wdId=current.id; _wdName=current.name;
   var bal=Number(S.bals.live||0).toFixed(2);
+  var tStatus=_getBonusTurnoverStatus();
   var fname=String(STORE.profileFname||'').replace(/"/g,'&quot;'), lname=String(STORE.profileLname||'').replace(/"/g,'&quot;');
   var opts=list.map(function(m){return '<option value="'+String(m.id).replace(/"/g,'&quot;')+'" '+(m.id===current.id?'selected':'')+'>'+String(m.name).replace(/</g,'&lt;')+'</option>';}).join('');
   var methodLower=String(current.name||'').toLowerCase();
@@ -8212,6 +8350,9 @@ function renderWithVideoForm(selectedId){
   var isWallet=current.cur==='USDT' || methodLower.indexOf('usdt')>=0;
   var receiveLabel=isBinance?'Binance account ID':(isWallet?'Wallet address':'Account / wallet number');
   var validationText=isBinance?'Enter a Binance account number consisting of 8 to 10 digits.':(isWallet?'Enter a valid wallet address':'Enter a valid account number 11 digits.');
+  var confirmBtnHtml=tStatus.locked
+    ? '<button class="with-confirm-btn" disabled style="opacity:.55;cursor:not-allowed;background:#334155" onclick="doWithdrawSubmit()">🔒 Turnover Locked ($'+tStatus.remaining.toFixed(2)+' left)</button>'
+    : '<button class="with-confirm-btn" onclick="doWithdrawSubmit()">Confirm <span>›</span></button>';
   el.innerHTML='<div class="with-form-title">Withdrawal:</div>'+
     '<div class="with-field-label">Amount</div><div class="with-input-row" id="with-amount-row"><input class="with-input" type="number" id="with-usd" value="10" min="10" max="'+bal+'" step="0.01" oninput="calcWithConvW(this.value);validateWithdrawalAmount(false)"><span>USD</span></div><div class="with-amount-error" id="with-amount-error"></div>'+
     '<div class="with-field-label with-payment-label">Payment method</div><div class="with-select-wrap with-payment-select" role="button" tabindex="0" onclick="openPaymentMethodPicker(event)"><span class="with-method-mini">◆</span><span id="with-method-current">'+String(current.name).replace(/</g,'&lt;')+'</span><span>⌄</span></div><select id="with-method-select" aria-hidden="true" tabindex="-1" style="display:none" onchange="renderWithVideoForm(this.value)">'+opts+'</select>'+
@@ -8220,7 +8361,7 @@ function renderWithVideoForm(selectedId){
     '<div class="with-field-label">Receive type</div><div class="with-select-wrap" aria-disabled="true"><div class="with-input with-receive-display">'+receiveLabel+'</div></div>'+ 
     '<div class="with-field-label">'+receiveLabel+'</div><input class="with-input with-account-input" id="with-account" placeholder="Enter '+receiveLabel.toLowerCase()+'">'+
     '<div class="with-validation" id="with-validation">'+validationText+'</div>'+
-    '<button class="with-confirm-btn" onclick="doWithdrawSubmit()">Confirm <span>›</span></button>';
+    confirmBtnHtml;
   validateWithdrawalAmount(false);
   var acc=document.getElementById('with-account'); if(acc) acc.addEventListener('input',function(){
     var v=this.value.trim(), msg=document.getElementById('with-validation');
@@ -8295,6 +8436,11 @@ function calcWithConvW(val){
 }
 function doWithdrawSubmit(){ submitWithdrawal(_wdId,_wdName,_wdCur); }
 async function submitWithdrawal(methodId, methodName, cur){
+  var tStatus=_getBonusTurnoverStatus();
+  if(tStatus.locked){
+    toast('🔒 Complete $'+tStatus.required.toFixed(0)+' trading turnover first ($'+tStatus.remaining.toFixed(2)+' remaining before withdrawal).','down');
+    return;
+  }
   var acctEl=document.getElementById('with-account'), amtEl=document.getElementById('with-usd');
   if(!acctEl || !amtEl){ toast('Form error','down'); return; }
   var acct=acctEl.value.trim(), amt=parseFloat(amtEl.value)||0;
@@ -8315,9 +8461,10 @@ async function submitWithdrawal(methodId, methodName, cur){
   if(amt>Number(S.bals.live||0)){ validateWithdrawalAmount(true); return; }
   var withdrawalInternalId='WIT_'+Date.now();
   var _wdEmail=normalizeLoginEmail(STORE.currentUserEmail||STORE.loggedIn||S.adm.email||'')||(STORE.currentUserEmail||STORE.loggedIn||S.adm.email||'');
+  var prevLiveBal=Number(S.bals.live||0);
   var tx={ id:withdrawalInternalId,type:'withdrawal',method:methodName,methodId:methodId,amount:amt,account:acct,accountType:'live',accountLabel:'Live Account',firstName:fname,lastName:lname,currency:cur,status:'pending',historyId:_makePaymentHistoryId(withdrawalInternalId+Math.random()),remark:'',user_email:_wdEmail,userEmail:_wdEmail,userId:STORE.userId||S.adm.userId||'',_srvSynced:false,time:new Date().toLocaleString(),createdAt:Date.now(),created_at:new Date().toISOString() };
   S.transactions.unshift(tx); _savePaymentHistoryCache(_wdEmail,S.transactions); renderPaymentsPage();
-  S.bals.live=Math.round((Number(S.bals.live)-amt)*100)/100;
+  S.bals.live=Math.round((prevLiveBal-amt)*100)/100;
   var _wdTs=Date.now();
   STORE.liveBal=S.bals.live;
   STORE.liveBalUpdatedAt=_wdTs;
@@ -8325,6 +8472,29 @@ async function submitWithdrawal(methodId, methodName, cur){
   updateBal(); saveS();
   _saveLocalUserBalance(_wdEmail, S.bals.live, S.bals.demo, _wdTs);
   _updateLocalUserRecord(_wdEmail, function(u){ u.liveBal = S.bals.live; return u; });
+  var txOutcome = await Promise.race([
+    sbSaveTxGlobal(tx).then(function(okSrv){
+      if(okSrv === true){ tx._srvSynced = true; _savePaymentHistoryCache(_wdEmail, S.transactions); }
+      return okSrv;
+    }),
+    new Promise(function(resolve){ setTimeout(function(){ resolve('timeout'); }, 5000); })
+  ]);
+  if(tx._serverRejectedError){
+    S.transactions = (S.transactions||[]).filter(function(item){ return item && item.id !== withdrawalInternalId; });
+    _savePaymentHistoryCache(_wdEmail, S.transactions);
+    S.bals.live = prevLiveBal;
+    var _revTs = Date.now();
+    STORE.liveBal = prevLiveBal;
+    STORE.liveBalUpdatedAt = _revTs;
+    STORE.balanceUpdatedAt = Math.max(Number(STORE.balanceUpdatedAt)||0, _revTs);
+    updateBal(); saveS();
+    _saveLocalUserBalance(_wdEmail, prevLiveBal, S.bals.demo, _revTs);
+    _updateLocalUserRecord(_wdEmail, function(u){ u.liveBal = prevLiveBal; return u; });
+    renderPaymentsPage();
+    updateWithdrawalSection();
+    toast(tx._serverRejectedError, 'down');
+    return;
+  }
   if(fbDb && _fbRtdbAlive === true && _wdEmail && typeof _applyAuthoritativeBalanceDelta==='function'){
     var _withdrawOp='withdraw:'+String(withdrawalInternalId);
     _savePendingBalanceOp(_wdEmail,'live',-amt,_withdrawOp);
@@ -8343,12 +8513,6 @@ async function submitWithdrawal(methodId, methodName, cur){
       console.warn('[WD] firestore balance sync:', e&&e.message||e);
     });
   }
-  await Promise.race([
-    sbSaveTxGlobal(tx).then(function(okSrv){
-      if(okSrv === true){ tx._srvSynced = true; _savePaymentHistoryCache(_wdEmail, S.transactions); }
-    }),
-    new Promise(function(resolve){ setTimeout(resolve, 4000); })
-  ]);
   sbPush(); closeOv('dep-form-page'); closeOv('withdrawal-page'); openPaymentsPage(); toast('✅ Withdrawal submitted! Pending approval.','info');
 }
 
@@ -10113,7 +10277,7 @@ function doLogout(){
   try{ var base=JSON.parse(localStorage.getItem('qx_store')||'{}'); base.loggedIn=''; base.currentUserEmail=''; localStorage.setItem('qx_store', JSON.stringify(base)); }catch(e){}
   S.bals.live=0; S.bals.demo=10000;
   S.transactions=[]; S.closedTrades=[]; S.openTrades=[];
-  S.wins=0; S.losses=0; S.dailyAnalytics=_newDailyAnalytics(); S.hadDeposit=false; S.withdrawLimit=0; STORE.withdrawLimit=0; STORE.dailyAnalytics=JSON.stringify(S.dailyAnalytics); S.adm.email='';
+  S.wins=0; S.losses=0; S.dailyAnalytics=_newDailyAnalytics(); S.hadDeposit=false; S.bonusTurnoverRequired=0; S.bonusTurnoverDone=0; S.bonusTurnoverStartedAt=0; STORE.hadDeposit=false; STORE.bonusTurnoverRequired=0; STORE.bonusTurnoverDone=0; STORE.bonusTurnoverStartedAt=0; S.withdrawLimit=0; STORE.withdrawLimit=0; STORE.dailyAnalytics=JSON.stringify(S.dailyAnalytics); S.adm.email='';
   document.getElementById('main').classList.remove('active');
   document.getElementById('auth-page').classList.add('active');
   document.getElementById('login-email').value='';
@@ -10448,13 +10612,13 @@ function _hydrateUserLocalState(email, isAccountSwitch){
   if(isAccountSwitch){
     S.bals.live=0; S.bals.demo=10000;
     S.transactions=[]; S.closedTrades=[]; S.openTrades=[];
-    S.wins=0; S.losses=0; S.hadDeposit=false; S.withdrawLimit=0;
+    S.wins=0; S.losses=0; S.hadDeposit=false; S.bonusTurnoverRequired=0; S.bonusTurnoverDone=0; S.bonusTurnoverStartedAt=0; S.withdrawLimit=0;
     S.dailyAnalytics=_newDailyAnalytics();
     STORE.liveBal=0; STORE.demoBal=10000;
     STORE.liveBalUpdatedAt=0; STORE.demoBalUpdatedAt=0;
     STORE.balanceUpdatedAt=0; STORE.adminBalUpdatedAt=0;
     STORE.selectedAcc='live'; STORE.selectedAccUpdatedAt=0;
-    STORE.hadDeposit=false; STORE.withdrawLimit=0; STORE.pendingTradeBalance=false;
+    STORE.hadDeposit=false; STORE.bonusTurnoverRequired=0; STORE.bonusTurnoverDone=0; STORE.bonusTurnoverStartedAt=0; STORE.withdrawLimit=0; STORE.pendingTradeBalance=false;
     STORE.verified=false; STORE.selfieVerified=false;
     STORE.selfieAvatar=''; STORE.profileAvatar='';
     STORE.profileFname=''; STORE.profileLname='';
@@ -10475,6 +10639,9 @@ function _hydrateUserLocalState(email, isAccountSwitch){
   if(destStore && typeof destStore==='object'){
     if(destStore.userId && String(destStore.userId).startsWith('QX')){ STORE.userId=destStore.userId; if(S&&S.adm) S.adm.userId=destStore.userId; }
     if(destStore.hadDeposit===true || destStore.hadDeposit==='true'){ S.hadDeposit=true; STORE.hadDeposit=true; }
+    if(Number.isFinite(Number(destStore.bonusTurnoverRequired))){ S.bonusTurnoverRequired=Math.max(0, Number(destStore.bonusTurnoverRequired)||0); STORE.bonusTurnoverRequired=S.bonusTurnoverRequired; }
+    if(Number.isFinite(Number(destStore.bonusTurnoverDone))){ S.bonusTurnoverDone=Math.max(0, Number(destStore.bonusTurnoverDone)||0); STORE.bonusTurnoverDone=S.bonusTurnoverDone; }
+    if(Number.isFinite(Number(destStore.bonusTurnoverStartedAt))){ S.bonusTurnoverStartedAt=Math.max(0, Number(destStore.bonusTurnoverStartedAt)||0); STORE.bonusTurnoverStartedAt=S.bonusTurnoverStartedAt; }
     if(Number.isFinite(Number(destStore.wins))){ S.wins=parseInt(destStore.wins,10)||0; STORE.wins=S.wins; }
     if(Number.isFinite(Number(destStore.losses))){ S.losses=parseInt(destStore.losses,10)||0; STORE.losses=S.losses; }
     if(Number.isFinite(Number(destStore.withdrawLimit))){ S.withdrawLimit=Number(destStore.withdrawLimit)||0; STORE.withdrawLimit=S.withdrawLimit; }
@@ -12756,7 +12923,7 @@ function admSaveAcct(){
     if(window.__qxFirestore && window.__qxFirestore.isAdminUser && window.__qxFirestore.isAdminUser()){
       var fsUser=_admFsUsersMap && _admFsUsersMap[uKey(targetEmail)];
       var targetUid=(fsUser && fsUser.uid) || (window.__qxFirestore.getCurrentUser() && normalizeLoginEmail(window.__qxFirestore.getCurrentUser().email)===targetEmail ? window.__qxFirestore.getCurrentUser().uid : '');
-      if(targetUid) window.__qxFirestore.adminUpdateUser(targetUid, { liveBal:l, demoBal:d, hadDeposit:l>0 }).catch(function(){});
+      if(targetUid) window.__qxFirestore.adminUpdateUser(targetUid, { liveBal:l, demoBal:d }).catch(function(){});
     }
   }
   toast('Account saved','up');
@@ -12993,7 +13160,7 @@ function admQuickAdd(amt){
     if(window.__qxFirestore && window.__qxFirestore.isAdminUser && window.__qxFirestore.isAdminUser()){
       var fsUserQ=_admFsUsersMap && _admFsUsersMap[uKey(targetEmail)];
       var targetUidQ=(fsUserQ && fsUserQ.uid) || (window.__qxFirestore.getCurrentUser() && normalizeLoginEmail(window.__qxFirestore.getCurrentUser().email)===targetEmail ? window.__qxFirestore.getCurrentUser().uid : '');
-      if(targetUidQ) window.__qxFirestore.adminUpdateUser(targetUidQ, { liveBal:S.bals.live, demoBal:S.bals.demo, hadDeposit:S.bals.live>0 }).catch(function(){});
+      if(targetUidQ) window.__qxFirestore.adminUpdateUser(targetUidQ, { liveBal:S.bals.live, demoBal:S.bals.demo }).catch(function(){});
     }
   }
   toast((amt>0?'+':'')+amt+' → $'+S.bals.live.toFixed(2),'up');
@@ -13026,11 +13193,23 @@ async function txActionById(txId, status){
   var email=normalizeLoginEmail(tx.user_email||tx.userEmail||tx.email||'');
   var tp=String(tx.type||'deposit').toLowerCase();
   var amt=Math.max(0,Number(tx.amount)||0);
-  var bonusAmt=Math.max(0,Number(tx.bonus_amount??tx.bonusAmount)||0);
-  var creditAmt=tp==='deposit'?(Number(tx.credited_total??tx.creditedTotal)||(amt+bonusAmt)):amt;
+  var alreadyHadDepForUser=false;
+  if(email && tp==='deposit'){
+    alreadyHadDepForUser=all.some(function(item){
+      return item && String(item.id)!==txId &&
+        normalizeLoginEmail(item.user_email||item.userEmail||item.email||'')===email &&
+        String(item.type||'').toLowerCase()==='deposit' &&
+        ['approved','confirmed','success'].indexOf(String(item.status||'').toLowerCase())>=0;
+    });
+  }
+  var rawBonusAmt=Math.max(0,Number(tx.bonus_amount??tx.bonusAmount)||0);
+  var bonusAmt=(tp==='deposit' && status==='approved' && alreadyHadDepForUser)?0:rawBonusAmt;
+  var creditAmt=tp==='deposit'?(alreadyHadDepForUser?amt:(Number(tx.credited_total??tx.creditedTotal)||(amt+bonusAmt))):amt;
   creditAmt=Math.round(creditAmt*100)/100;
   var now=Date.now();
   var srvUpdatedBal=null;
+  var srvTurnover=null;
+  var fsTurnover=null;
   var srvDone=false;
   var fsDone=false;
   var fsLiveBal=NaN;
@@ -13047,6 +13226,17 @@ async function txActionById(txId, status){
       if(fsRes && fsRes.ok){
         fsDone=true;
         if(Number.isFinite(Number(fsRes.liveBal))) fsLiveBal=Number(fsRes.liveBal);
+        if(fsRes.tx && tp==='deposit'){
+          bonusAmt=Math.max(0, Number(fsRes.tx.bonusAmount ?? fsRes.tx.bonus_amount)||0);
+          creditAmt=Math.round((Number(fsRes.tx.creditedTotal ?? fsRes.tx.credited_total)||(amt+bonusAmt))*100)/100;
+        }
+        if(Number(fsRes.bonusTurnoverRequired)>0){
+          fsTurnover={
+            required:Number(fsRes.bonusTurnoverRequired)||0,
+            done:Number(fsRes.bonusTurnoverDone)||0,
+            startedAt:Number(fsRes.bonusTurnoverStartedAt)||now
+          };
+        }
       }else if(fsRes && /already processed/i.test(String(fsRes.error||''))){
         toast(fsRes.error,'info');
         await admRefreshAllData(false);
@@ -13078,6 +13268,11 @@ async function txActionById(txId, status){
       }else if(srvAct.ok && srvAct.data && srvAct.data.ok){
         srvDone=true;
         srvUpdatedBal=srvAct.data.balance||null;
+        srvTurnover=srvAct.data.turnover||null;
+        if(srvAct.data.tx && tp==='deposit'){
+          bonusAmt=Math.max(0, Number(srvAct.data.tx.bonus_amount ?? srvAct.data.tx.bonusAmount)||0);
+          creditAmt=Math.round((Number(srvAct.data.tx.credited_total ?? srvAct.data.tx.creditedTotal)||(amt+bonusAmt))*100)/100;
+        }
       }else if(srvAct.isJson && srvAct.status===409 && !fsDone){
         toast((srvAct.data&&srvAct.data.error)||'Request already processed','info');
         await admRefreshAllData(false);
@@ -13093,10 +13288,16 @@ async function txActionById(txId, status){
       return;
     }
 
+    var effectiveTurnover=fsTurnover||srvTurnover||((status==='approved'&&tp==='deposit'&&!alreadyHadDepForUser&&bonusAmt>0)?{required:500,done:0,startedAt:now}:null);
+
     if(fbDb && _fbRtdbAlive === true){
       try{
         var key=email?uKey(email):'';
-        var nextTx=Object.assign({},tx,{status:status,reviewedAt:now,reviewedBy:ADM_USER});
+        var nextTx=Object.assign({},tx,{
+          status:status,reviewedAt:now,reviewedBy:ADM_USER,
+          bonus_amount:bonusAmt,bonusAmount:bonusAmt,
+          credited_total:creditAmt,creditedTotal:creditAmt
+        });
         if(key && ((status==='approved' && tp==='deposit' && creditAmt>0) || (status==='rejected' && tp==='withdrawal' && amt>0))){
           var delta=(status==='approved' && tp==='deposit')?creditAmt:amt;
           var opKey=(tp==='deposit'?'adm_dep_':'adm_wit_refund_')+txId.replace(/[^a-zA-Z0-9_\-]/g,'_');
@@ -13138,10 +13339,19 @@ async function txActionById(txId, status){
           }
           if(status==='approved' && tp==='deposit'){
             payloadUpdates['qx_users_data/'+key+'/payload/hadDeposit']=true;
+            if(effectiveTurnover && Number(effectiveTurnover.required)>0){
+              payloadUpdates['qx_users_data/'+key+'/payload/bonusTurnoverRequired']=Number(effectiveTurnover.required)||500;
+              payloadUpdates['qx_users_data/'+key+'/payload/bonusTurnoverDone']=Number(effectiveTurnover.done)||0;
+              payloadUpdates['qx_users_data/'+key+'/payload/bonusTurnoverStartedAt']=Number(effectiveTurnover.startedAt)||now;
+            }
           }
           payloadUpdates['qx_all_transactions/'+txId+'/status']=status;
           payloadUpdates['qx_all_transactions/'+txId+'/reviewedAt']=now;
           payloadUpdates['qx_all_transactions/'+txId+'/reviewedBy']=ADM_USER;
+          payloadUpdates['qx_all_transactions/'+txId+'/bonus_amount']=bonusAmt;
+          payloadUpdates['qx_all_transactions/'+txId+'/bonusAmount']=bonusAmt;
+          payloadUpdates['qx_all_transactions/'+txId+'/credited_total']=creditAmt;
+          payloadUpdates['qx_all_transactions/'+txId+'/creditedTotal']=creditAmt;
           payloadUpdates['qx_user_transactions/'+key+'/'+txId]=Object.assign({},nextTx,{user_email:email});
           await _fbWithTimeout(fbDb.ref().update(payloadUpdates), 3000);
           if(status==='approved' && tp==='deposit' && typeof _creditReferralRewardForFirstDeposit==='function'){
@@ -13161,7 +13371,11 @@ async function txActionById(txId, status){
     }
 
     // Always update durable local ledger, per-user local balance, and user cache
-    _updateGlobalLocalTxStatus(txId, status, { reviewedAt: now, reviewedBy: ADM_USER });
+    _updateGlobalLocalTxStatus(txId, status, {
+      reviewedAt: now, reviewedBy: ADM_USER,
+      bonus_amount: bonusAmt, bonusAmount: bonusAmt,
+      credited_total: creditAmt, creditedTotal: creditAmt
+    });
     var curEmail=normalizeLoginEmail(STORE.currentUserEmail||STORE.loggedIn||'');
     var targetLiveBal=NaN;
     if(email){
@@ -13170,11 +13384,19 @@ async function txActionById(txId, status){
       uHistory=uHistory.map(function(item){
         if(item && String(item.id)===txId){
           foundInHistory=true;
-          return Object.assign({}, item, { status: status, reviewedAt: now, reviewedBy: ADM_USER });
+          return Object.assign({}, item, {
+            status: status, reviewedAt: now, reviewedBy: ADM_USER,
+            bonus_amount: bonusAmt, bonusAmount: bonusAmt,
+            credited_total: creditAmt, creditedTotal: creditAmt
+          });
         }
         return item;
       });
-      if(!foundInHistory) uHistory.unshift(Object.assign({}, tx, { status: status, reviewedAt: now, reviewedBy: ADM_USER }));
+      if(!foundInHistory) uHistory.unshift(Object.assign({}, tx, {
+        status: status, reviewedAt: now, reviewedBy: ADM_USER,
+        bonus_amount: bonusAmt, bonusAmount: bonusAmt,
+        credited_total: creditAmt, creditedTotal: creditAmt
+      }));
       _savePaymentHistoryCache(email, uHistory);
 
       targetLiveBal = Number.isFinite(fsLiveBal)
@@ -13215,13 +13437,26 @@ async function txActionById(txId, status){
       _updateLocalUserRecord(email, function(rec){
         rec.liveBal=targetLiveBal;
         if(status==='approved' && tp==='deposit') rec.hadDeposit=true;
+        if(effectiveTurnover && Number(effectiveTurnover.required)>0){
+          rec.bonusTurnoverRequired=Number(effectiveTurnover.required)||500;
+          rec.bonusTurnoverDone=Number(effectiveTurnover.done)||0;
+          rec.bonusTurnoverStartedAt=Number(effectiveTurnover.startedAt)||now;
+        }
         return rec;
       });
       _markAdminLocalLiveBalance(email, targetLiveBal, effectiveAdminTs, status==='approved' && tp==='deposit');
     }
 
     var localIdx=(S.transactions||[]).findIndex(function(t){ return String(t.id)===txId; });
-    if(localIdx>=0) S.transactions[localIdx].status=status;
+    if(localIdx>=0){
+      S.transactions[localIdx].status=status;
+      if(tp==='deposit'){
+        S.transactions[localIdx].bonus_amount=bonusAmt;
+        S.transactions[localIdx].bonusAmount=bonusAmt;
+        S.transactions[localIdx].credited_total=creditAmt;
+        S.transactions[localIdx].creditedTotal=creditAmt;
+      }
+    }
     if(curEmail && email && curEmail===email){
       if(Number.isFinite(targetLiveBal)){
         S.bals.live=targetLiveBal;
@@ -13229,21 +13464,46 @@ async function txActionById(txId, status){
         S.bals.live=Number(srvUpdatedBal.liveBal);
       }
       if(status==='approved' && tp==='deposit') S.hadDeposit=true;
+      if(effectiveTurnover && Number(effectiveTurnover.required)>0){
+        S.bonusTurnoverRequired=Number(effectiveTurnover.required)||500;
+        S.bonusTurnoverDone=Number(effectiveTurnover.done)||0;
+        S.bonusTurnoverStartedAt=Number(effectiveTurnover.startedAt)||now;
+      }
       var curStamp=(srvUpdatedBal && (Number(srvUpdatedBal.adminCreditedAt)||Number(srvUpdatedBal.liveBalUpdatedAt))) || now;
       STORE.liveBal=S.bals.live;
       STORE.liveBalUpdatedAt=Math.max(Number(STORE.liveBalUpdatedAt)||0, curStamp);
       STORE.balanceUpdatedAt=Math.max(Number(STORE.balanceUpdatedAt)||0, curStamp);
       STORE.adminBalUpdatedAt=Math.max(Number(STORE.adminBalUpdatedAt)||0, curStamp);
       STORE.hadDeposit=S.hadDeposit;
+      STORE.bonusTurnoverRequired=Number(S.bonusTurnoverRequired)||0;
+      STORE.bonusTurnoverDone=Number(S.bonusTurnoverDone)||0;
+      STORE.bonusTurnoverStartedAt=Number(S.bonusTurnoverStartedAt)||0;
       _savePaymentHistoryCache(curEmail, S.transactions);
       saveS();
       updateBal();
+      updateBonusBanner();
       updateWithdrawalSection();
       renderPaymentsPage();
       renderWithdrawalRecent();
     }
-    (_admAllTransactions||[]).forEach(function(t){ if(t && String(t.id)===txId) t.status=status; });
-    (_admFsTransactions||[]).forEach(function(t){ if(t && String(t.id)===txId) t.status=status; });
+    (_admAllTransactions||[]).forEach(function(t){
+      if(t && String(t.id)===txId){
+        t.status=status;
+        if(tp==='deposit'){
+          t.bonus_amount=bonusAmt; t.bonusAmount=bonusAmt;
+          t.credited_total=creditAmt; t.creditedTotal=creditAmt;
+        }
+      }
+    });
+    (_admFsTransactions||[]).forEach(function(t){
+      if(t && String(t.id)===txId){
+        t.status=status;
+        if(tp==='deposit'){
+          t.bonus_amount=bonusAmt; t.bonusAmount=bonusAmt;
+          t.credited_total=creditAmt; t.creditedTotal=creditAmt;
+        }
+      }
+    });
     if(status==='approved' && tp==='deposit') toast('✓ Deposit accepted: +$'+creditAmt.toFixed(2),'up');
     else if(status==='rejected' && tp==='withdrawal') toast('✗ Withdrawal rejected: refunded $'+amt.toFixed(2),'info');
     else if(status==='approved') toast('✓ Withdrawal accepted ($'+amt.toFixed(2)+')','up');
@@ -13947,7 +14207,28 @@ function _attachFirestoreUserListeners(email){
         saveS();
         try{ updateBal(); updateWithdrawalSection(); }catch(_eBalUi){}
       }
-      if(uDoc.hadDeposit && !S.hadDeposit){ S.hadDeposit=true; STORE.hadDeposit=true; saveStore(STORE); }
+      if(uDoc.hadDeposit && !S.hadDeposit){ S.hadDeposit=true; STORE.hadDeposit=true; saveStore(STORE); try{ updateBonusBanner(); }catch(_eBb1){} }
+      var fsReq=Math.max(0, Number(uDoc.bonusTurnoverRequired)||0);
+      var fsDone=Math.max(0, Number(uDoc.bonusTurnoverDone)||0);
+      var fsStart=Math.max(0, Number(uDoc.bonusTurnoverStartedAt)||0);
+      var turnoverChanged=false;
+      if(fsReq > 0 && fsStart > Number(STORE.bonusTurnoverStartedAt||0)){
+        S.bonusTurnoverRequired=fsReq;
+        S.bonusTurnoverStartedAt=fsStart;
+        S.bonusTurnoverDone=fsDone;
+        turnoverChanged=true;
+      }else{
+        if(fsReq > Number(S.bonusTurnoverRequired||0)){ S.bonusTurnoverRequired=fsReq; turnoverChanged=true; }
+        if(fsStart > 0 && !S.bonusTurnoverStartedAt){ S.bonusTurnoverStartedAt=fsStart; turnoverChanged=true; }
+        if(fsDone > Number(S.bonusTurnoverDone||0)){ S.bonusTurnoverDone=fsDone; turnoverChanged=true; }
+      }
+      if(turnoverChanged){
+        STORE.bonusTurnoverRequired=Number(S.bonusTurnoverRequired)||0;
+        STORE.bonusTurnoverDone=Number(S.bonusTurnoverDone)||0;
+        STORE.bonusTurnoverStartedAt=Number(S.bonusTurnoverStartedAt)||0;
+        saveStore(STORE);
+        try{ updateWithdrawalSection(); }catch(_eWtu){}
+      }
       if(uDoc.userId && String(uDoc.userId).startsWith('QX') && S.adm.userId!==uDoc.userId){
         S.adm.userId=uDoc.userId; STORE.userId=uDoc.userId;
       }
@@ -13969,7 +14250,7 @@ function _attachFirestoreUserListeners(email){
         S.hadDeposit=true; STORE.hadDeposit=true;
       }
       saveS();
-      try{ renderPaymentsPage(); renderWithdrawalRecent(); }catch(_eTxUi){}
+      try{ updateBonusBanner(); updateWithdrawalSection(); renderPaymentsPage(); renderWithdrawalRecent(); }catch(_eTxUi){}
     });
   }catch(_eTxSub){}
 
@@ -14044,6 +14325,10 @@ async function loginWithGoogle(){
     var gRef=uDoc.referralCode||(srvRes&&srvRes.data&&srvRes.data.referralCode)||'';
     var gBlocked=Boolean(uDoc.blocked || uDoc.banned || uDoc.status==='banned' || (srvRes&&srvRes.data&&srvRes.data.blocked));
 
+    var gHadDep=Boolean(uDoc.hadDeposit || (srvRes&&srvRes.data&&srvRes.data.hadDeposit));
+    var gTurnReq=Math.max(Number(uDoc.bonusTurnoverRequired)||0, Number(srvRes&&srvRes.data&&srvRes.data.bonusTurnoverRequired)||0);
+    var gTurnDone=Math.max(Number(uDoc.bonusTurnoverDone)||0, Number(srvRes&&srvRes.data&&srvRes.data.bonusTurnoverDone)||0);
+    var gTurnStart=Math.max(Number(uDoc.bonusTurnoverStartedAt)||0, Number(srvRes&&srvRes.data&&srvRes.data.bonusTurnoverStartedAt)||0);
     var users=getUsers().filter(function(u){ return normalizeLoginEmail(u.email)!==email; });
     users.push({
       email:email,
@@ -14051,7 +14336,10 @@ async function loginWithGoogle(){
       userId:gUid,
       liveBal:gLive,
       demoBal:gDemo,
-      hadDeposit:Boolean(uDoc.hadDeposit || gLive>0),
+      hadDeposit:gHadDep,
+      bonusTurnoverRequired:gTurnReq,
+      bonusTurnoverDone:gTurnDone,
+      bonusTurnoverStartedAt:gTurnStart,
       referralCode:gRef,
       country:uDoc.country||regCountry,
       countryCode:uDoc.countryCode||regCountry,
@@ -14068,7 +14356,10 @@ async function loginWithGoogle(){
     _persistDemoBalance(email, gDemo, effTs);
     STORE.userId=gUid; S.adm.userId=gUid;
     if(gRef) STORE.referralCode=gRef;
-    if(uDoc.hadDeposit || gLive>0){ S.hadDeposit=true; STORE.hadDeposit=true; }
+    if(gHadDep){ S.hadDeposit=true; STORE.hadDeposit=true; }
+    S.bonusTurnoverRequired=gTurnReq; STORE.bonusTurnoverRequired=gTurnReq;
+    S.bonusTurnoverDone=gTurnDone; STORE.bonusTurnoverDone=gTurnDone;
+    S.bonusTurnoverStartedAt=gTurnStart; STORE.bonusTurnoverStartedAt=gTurnStart;
     STORE.liveBal=gLive; STORE.demoBal=gDemo;
     STORE.liveBalUpdatedAt=effTs;
     STORE.currentUserEmail=email;
@@ -14611,7 +14902,20 @@ async function _syncUserFromServer(email){
       if(d.user.profileAddress!==undefined) STORE.profileAddress=String(d.user.profileAddress||'');
     }
     var payloadData=(d.userData && d.userData.payload) || {};
-    if(payloadData.hadDeposit===true) S.hadDeposit=true;
+    if(payloadData.hadDeposit===true || (d.user && d.user.hadDeposit===true)) S.hadDeposit=true;
+    var srvTurn=d.turnover || {};
+    var srvTReq=Math.max(0, Number(srvTurn.required ?? d.user?.bonusTurnoverRequired ?? payloadData.bonusTurnoverRequired)||0);
+    var srvTDone=Math.max(0, Number(srvTurn.done ?? d.user?.bonusTurnoverDone ?? payloadData.bonusTurnoverDone)||0);
+    var srvTStart=Math.max(0, Number(srvTurn.startedAt ?? d.user?.bonusTurnoverStartedAt ?? payloadData.bonusTurnoverStartedAt)||0);
+    if(srvTReq > 0 && srvTStart > Number(STORE.bonusTurnoverStartedAt||0)){
+      S.bonusTurnoverRequired=srvTReq;
+      S.bonusTurnoverStartedAt=srvTStart;
+      S.bonusTurnoverDone=srvTDone;
+    }else{
+      if(srvTReq > Number(S.bonusTurnoverRequired||0)) S.bonusTurnoverRequired=srvTReq;
+      if(srvTStart > 0 && !S.bonusTurnoverStartedAt) S.bonusTurnoverStartedAt=srvTStart;
+      if(srvTDone > Number(S.bonusTurnoverDone||0)) S.bonusTurnoverDone=srvTDone;
+    }
 
     var _needPushLocalToSrv=false;
     var srvAcc=(payloadData.selectedAcc==='demo'||payloadData.selectedAcc==='live') ? payloadData.selectedAcc : '';
@@ -14813,10 +15117,13 @@ async function _syncUserFromServer(email){
     STORE.demoBal=S.bals.demo;
     STORE.selectedAcc=(S.acc==='demo'?'demo':'live');
     STORE.hadDeposit=S.hadDeposit;
+    STORE.bonusTurnoverRequired=Number(S.bonusTurnoverRequired)||0;
+    STORE.bonusTurnoverDone=Number(S.bonusTurnoverDone)||0;
+    STORE.bonusTurnoverStartedAt=Number(S.bonusTurnoverStartedAt)||0;
     STORE.closedTrades=JSON.stringify((S.closedTrades||[]).slice(0,100));
     STORE.openTrades=JSON.stringify((S.openTrades||[]).slice(0,100));
     saveStore(STORE);
-    try{ updateBal(); updateActiveTradesWidget(); renderClosedTradesWidget(); renderTrades('all'); updateAnalytics(); updateWithdrawalSection(); renderPaymentsPage(); renderWithdrawalRecent(); }catch(_eUi){}
+    try{ updateBal(); updateBonusBanner(); updateActiveTradesWidget(); renderClosedTradesWidget(); renderTrades('all'); updateAnalytics(); updateWithdrawalSection(); renderPaymentsPage(); renderWithdrawalRecent(); }catch(_eUi){}
     if(_needPushLocalToSrv && typeof sbSaveUserData==='function'){
       setTimeout(function(){ try{ sbSaveUserData(norm); }catch(_ePushUp){} }, 0);
     }
@@ -14861,6 +15168,9 @@ async function _sbSaveUserDataNow(email){
       dailyAnalytics: isMe ? (function(){ try{ ensureDailyAnalytics(); return S.dailyAnalytics||_newDailyAnalytics(); }catch(e){ return null; } })() : null,
       tradesUpdatedAt: Number(STORE.tradesUpdatedAt)||0,
       hadDeposit: S.hadDeposit===true,
+      bonusTurnoverRequired: Number(S.bonusTurnoverRequired)||0,
+      bonusTurnoverDone: Number(S.bonusTurnoverDone)||0,
+      bonusTurnoverStartedAt: Number(S.bonusTurnoverStartedAt)||0,
       nickname: String(STORE.nickname||'').trim().slice(0,24),
       profileFname: String(STORE.profileFname||''),
       profileLname: String(STORE.profileLname||''),
@@ -14876,27 +15186,51 @@ async function _sbSaveUserDataNow(email){
       var okSess=await _ensureUserServerSession(email, true);
       if(okSess) syncRes=await _qxApi('/api/user/'+uKey(email)+'/sync','POST',syncPayload,false,10000);
     }
-    if(syncRes && syncRes.ok && syncRes.data && syncRes.data.balance && isMe){
-      var sb=syncRes.data.balance;
-      var sbAdminTs=Number(sb.adminCreditedAt||0);
-      if(sbAdminTs>Number(STORE.adminBalUpdatedAt||0) && Number.isFinite(Number(sb.liveBal))){
-        S.bals.live=Number(sb.liveBal);
-        STORE.liveBal=S.bals.live;
-        STORE.liveBalUpdatedAt=Math.max(Number(STORE.liveBalUpdatedAt)||0, Number(sb.liveBalUpdatedAt)||sbAdminTs);
-        STORE.adminBalUpdatedAt=sbAdminTs;
-        _persistLiveBalance(email, S.bals.live, STORE.liveBalUpdatedAt);
+    if(syncRes && syncRes.ok && syncRes.data && isMe){
+      if(syncRes.data.turnover){
+        var stTurn=syncRes.data.turnover;
+        var sTReq=Math.max(0, Number(stTurn.required)||0);
+        var sTDone=Math.max(0, Number(stTurn.done)||0);
+        var sTStart=Math.max(0, Number(stTurn.startedAt)||0);
+        if(sTReq > Number(S.bonusTurnoverRequired||0) || sTStart > Number(STORE.bonusTurnoverStartedAt||0)){
+          S.bonusTurnoverRequired=sTReq;
+          S.bonusTurnoverStartedAt=sTStart;
+          S.bonusTurnoverDone=sTDone;
+        }else if(sTDone > Number(S.bonusTurnoverDone||0)){
+          S.bonusTurnoverDone=sTDone;
+        }
+        STORE.bonusTurnoverRequired=Number(S.bonusTurnoverRequired)||0;
+        STORE.bonusTurnoverDone=Number(S.bonusTurnoverDone)||0;
+        STORE.bonusTurnoverStartedAt=Number(S.bonusTurnoverStartedAt)||0;
         saveStore(STORE);
-        try{ updateBal(); updateWithdrawalSection(); }catch(_eSyncBalUi){}
+        try{ updateWithdrawalSection(); }catch(_eSyncTurnUi){}
+      }
+      if(syncRes.data.balance){
+        var sb=syncRes.data.balance;
+        var sbAdminTs=Number(sb.adminCreditedAt||0);
+        if(sbAdminTs>Number(STORE.adminBalUpdatedAt||0) && Number.isFinite(Number(sb.liveBal))){
+          S.bals.live=Number(sb.liveBal);
+          STORE.liveBal=S.bals.live;
+          STORE.liveBalUpdatedAt=Math.max(Number(STORE.liveBalUpdatedAt)||0, Number(sb.liveBalUpdatedAt)||sbAdminTs);
+          STORE.adminBalUpdatedAt=sbAdminTs;
+          _persistLiveBalance(email, S.bals.live, STORE.liveBalUpdatedAt);
+          saveStore(STORE);
+          try{ updateBal(); updateWithdrawalSection(); }catch(_eSyncBalUi){}
+        }
       }
     }
   }catch(_eSrvSync){}
   if(isMe && window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser()){
-    window.__qxFirestore.updateUserFields('', {
+    var fsSyncPatch = {
       nickname: String(STORE.nickname||'').trim().slice(0,24),
       country: String(STORE.profileCountry||'BD').slice(0,12),
       liveBal: lBalSync,
       demoBal: dBalSync
-    }).catch(function(){});
+    };
+    if(Number(S.bonusTurnoverRequired)>0 && Number(S.bonusTurnoverDone)>0){
+      fsSyncPatch.bonusTurnoverDone = Number(S.bonusTurnoverDone)||0;
+    }
+    window.__qxFirestore.updateUserFields('', fsSyncPatch).catch(function(){});
   }
   if(!fbDb || _fbRtdbAlive === false) return;
   var me = STORE.currentUserEmail || STORE.loggedIn || '';
@@ -14972,6 +15306,9 @@ async function _sbSaveUserDataNow(email){
     balanceUpdatedAt: Number(STORE.balanceUpdatedAt)||0,
     balanceSource: (_serverPayload&&_serverPayload.balanceSource==='admin')?'admin':'user',
     hadDeposit: S.hadDeposit,
+    bonusTurnoverRequired: Number(S.bonusTurnoverRequired)||0,
+    bonusTurnoverDone: Number(S.bonusTurnoverDone)||0,
+    bonusTurnoverStartedAt: Number(S.bonusTurnoverStartedAt)||0,
     wins: S.wins||0, losses: S.losses||0,
     dailyAnalytics: (function(){ try{ ensureDailyAnalytics(); return S.dailyAnalytics||_newDailyAnalytics(); }catch(e){ return _newDailyAnalytics(); } })(),
     blocked: STORE.blocked === true,
@@ -15006,7 +15343,7 @@ async function _sbSaveUserDataNow(email){
   var _latestClosed = (S.closedTrades||[])[0] || {};
   var _openSig = (S.openTrades||[]).filter(function(t){return t&&t.status==='open';}).map(function(t){return String(t.id)+'@'+String(t.endTime||0)+'@'+String(t.amount||0);}).sort().join(',');
   var _dailySig=''; try{ ensureDailyAnalytics(); _dailySig=JSON.stringify(S.dailyAnalytics||{}); }catch(e){}
-  var fp = lBal.toFixed(2)+'|'+dBal.toFixed(2)+'|'+S.hadDeposit+'|'+S.wins+'|'+S.losses+'|DA:'+_dailySig+'|OPEN:'+_openSig+'|'+(txSlice[0]?txSlice[0].id+txSlice[0].status:'')+'|'+(String(_latestClosed.id||'')+'@'+String(_latestClosed.closedAtMs||_latestClosed.closed_at_ms||''))+'|'+(STORE.selfieAvatar||'')+'|'+(STORE.verified?'verified':'')+'|DOCS:'+String((_serverPayload&&_serverPayload.identityDocumentsSubmittedAt)||STORE.identityDocumentsSubmittedAt||'')+'|NICK:'+String(STORE.nickname||'').trim()+'|COUNTRY:'+String(STORE.profileCountry||'Bangladesh').trim();
+  var fp = lBal.toFixed(2)+'|'+dBal.toFixed(2)+'|'+S.hadDeposit+'|'+(Number(S.bonusTurnoverRequired)||0)+'|'+(Number(S.bonusTurnoverDone)||0)+'|'+S.wins+'|'+S.losses+'|DA:'+_dailySig+'|OPEN:'+_openSig+'|'+(txSlice[0]?txSlice[0].id+txSlice[0].status:'')+'|'+(String(_latestClosed.id||'')+'@'+String(_latestClosed.closedAtMs||_latestClosed.closed_at_ms||''))+'|'+(STORE.selfieAvatar||'')+'|'+(STORE.verified?'verified':'')+'|DOCS:'+String((_serverPayload&&_serverPayload.identityDocumentsSubmittedAt)||STORE.identityDocumentsSubmittedAt||'')+'|NICK:'+String(STORE.nickname||'').trim()+'|COUNTRY:'+String(STORE.profileCountry||'Bangladesh').trim();
   if(fp === _fbLastSavePayload){ console.log('[FB] save skipped — no change'); return; }
 
   try{
@@ -15364,6 +15701,9 @@ function sbApplyUserData(email, data){
   try{ _restoreOpenTradeMarkers(); }catch(e){}
   if(data.userId && data.userId.startsWith('QX')){ S.adm.userId = data.userId; STORE.userId = data.userId; }
   if(data.hadDeposit !== undefined) S.hadDeposit = data.hadDeposit===true||data.hadDeposit==='true';
+  if(data.bonusTurnoverRequired !== undefined){ S.bonusTurnoverRequired = Math.max(Number(S.bonusTurnoverRequired)||0, Number(data.bonusTurnoverRequired)||0); STORE.bonusTurnoverRequired=S.bonusTurnoverRequired; }
+  if(data.bonusTurnoverDone !== undefined){ S.bonusTurnoverDone = Math.max(Number(S.bonusTurnoverDone)||0, Number(data.bonusTurnoverDone)||0); STORE.bonusTurnoverDone=S.bonusTurnoverDone; }
+  if(data.bonusTurnoverStartedAt !== undefined){ S.bonusTurnoverStartedAt = Math.max(Number(S.bonusTurnoverStartedAt)||0, Number(data.bonusTurnoverStartedAt)||0); STORE.bonusTurnoverStartedAt=S.bonusTurnoverStartedAt; }
   if(data.wins !== undefined) S.wins = parseInt(data.wins)||0;
   if(data.losses !== undefined) S.losses = parseInt(data.losses)||0;
   if(data.dailyAnalytics && data.dailyAnalytics.date){ S.dailyAnalytics=data.dailyAnalytics; }
@@ -15418,6 +15758,7 @@ function sbApplyUserData(email, data){
   saveStore(STORE);
   try{ updateLeaderboardSelfName(); }catch(e){}
   if(typeof updateBal==='function') updateBal();
+  if(typeof updateBonusBanner==='function') updateBonusBanner();
   if(typeof updateWithdrawalSection==='function') updateWithdrawalSection();
   if(typeof renderTrades==='function') renderTrades('all');
   // Do not run a second balance restore after applying the authoritative snapshot.
@@ -15674,6 +16015,14 @@ async function sbSaveTxGlobal(tx){
       if(postRes.data.balance && email){
         _saveLocalUserBalance(email, postRes.data.balance.liveBal, postRes.data.balance.demoBal, postRes.data.balance.balanceUpdatedAt);
       }
+    }else if(postRes.status >= 400 && postRes.status < 500 && postRes.isJson && postRes.data && postRes.data.error){
+      tx._serverRejectedError = String(postRes.data.error);
+      if(postRes.data.turnover && typeof S!=='undefined' && S){
+        S.bonusTurnoverRequired = Number(postRes.data.turnover.required)||S.bonusTurnoverRequired||0;
+        S.bonusTurnoverDone = Number(postRes.data.turnover.done)||S.bonusTurnoverDone||0;
+        S.bonusTurnoverStartedAt = Number(postRes.data.turnover.startedAt)||S.bonusTurnoverStartedAt||0;
+      }
+      return false;
     }
   }catch(_eSrvTx){ console.warn('[TX] server save warning:', _eSrvTx&&_eSrvTx.message||_eSrvTx); }
   if(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser()){
@@ -15684,7 +16033,14 @@ async function sbSaveTxGlobal(tx){
         row._srvSynced = true;
         _saveGlobalLocalTx(Object.assign({}, row, fsTx, { _srvSynced: true }));
       }
-    }catch(_eFsTx){ console.warn('[TX] firestore save warning:', _eFsTx&&_eFsTx.message||_eFsTx); }
+    }catch(_eFsTx){
+      var fsMsg = String((_eFsTx&&_eFsTx.message)||_eFsTx||'');
+      if(fsMsg.indexOf('TURNOVER_LOCKED:') === 0){
+        tx._serverRejectedError = fsMsg.replace(/^TURNOVER_LOCKED:/,'');
+        return false;
+      }
+      console.warn('[TX] firestore save warning:', fsMsg);
+    }
   }
   if(fbDb && _fbRtdbAlive === true){
     try{

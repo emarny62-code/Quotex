@@ -67,6 +67,15 @@
           "type": "string",
           "maxLength": 160
         },
+        "bonusTurnoverRequired": {
+          "type": "number"
+        },
+        "bonusTurnoverDone": {
+          "type": "number"
+        },
+        "bonusTurnoverStartedAt": {
+          "type": "number"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -94,6 +103,9 @@
         "removed",
         "referralCode",
         "referredByEmail",
+        "bonusTurnoverRequired",
+        "bonusTurnoverDone",
+        "bonusTurnoverStartedAt",
         "createdAt",
         "updatedAt"
       ]
