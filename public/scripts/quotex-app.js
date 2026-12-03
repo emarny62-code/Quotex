@@ -8182,7 +8182,26 @@ function _paymentHistoryCacheKey(email){ return 'qx_payment_history_'+String(ema
 function _savePaymentHistoryCache(email,arr){ try{ if(email&&Array.isArray(arr)) localStorage.setItem(_paymentHistoryCacheKey(email),JSON.stringify(arr.slice(0,300))); }catch(e){} }
 function _loadPaymentHistoryCache(email){ try{var a=JSON.parse(localStorage.getItem(_paymentHistoryCacheKey(email))||'[]');return Array.isArray(a)?a:[];}catch(e){return [];} }
 function _mergePaymentTransactions(base,incoming){
-  var map={}; (Array.isArray(base)?base:[]).concat(Array.isArray(incoming)?incoming:[]).forEach(function(t){if(t&&t.id)map[String(t.id)]=Object.assign({},map[String(t.id)]||{},t);});
+  var map={};
+  var decided={approved:1,confirmed:1,success:1,rejected:1,failed:1};
+  (Array.isArray(base)?base:[]).concat(Array.isArray(incoming)?incoming:[]).forEach(function(t){
+    if(!t||!t.id)return;
+    var k=String(t.id);
+    var prev=map[k]||{};
+    var prevSt=String(prev.status||'pending').toLowerCase();
+    var nextSt=String(t.status||'pending').toLowerCase();
+    var merged=Object.assign({},prev,t);
+    if(decided[prevSt] && !decided[nextSt]){
+      merged.status=prev.status;
+      if(prev.bonus_amount!==undefined) merged.bonus_amount=prev.bonus_amount;
+      if(prev.bonusAmount!==undefined) merged.bonusAmount=prev.bonusAmount;
+      if(prev.credited_total!==undefined) merged.credited_total=prev.credited_total;
+      if(prev.creditedTotal!==undefined) merged.creditedTotal=prev.creditedTotal;
+    }
+    if(prev._srvSynced===true || t._srvSynced===true) merged._srvSynced=true;
+    if(prev._fsSynced===true || t._fsSynced===true) merged._fsSynced=true;
+    map[k]=merged;
+  });
   return Object.keys(map).map(function(k){return map[k];}).sort(function(a,b){return (Number(b.createdAt)||((b.created_at)?new Date(b.created_at).getTime():0)||0)-(Number(a.createdAt)||((a.created_at)?new Date(a.created_at).getTime():0)||0);}).slice(0,300);
 }
 function _pendingWithdrawalBanner(){
@@ -8196,8 +8215,8 @@ async function submitDeposit(methodId,methodName){
   const txid=document.getElementById('txid-inp')?.value.trim()||'';
   const cardAmt=parseFloat(document.querySelector('.premium-payment-page .pay-detail-card div:nth-child(2) b')?.textContent?.replace(/[^0-9.]/g,'')||0);
   const amt=Math.max(0,(Number.isFinite(cardAmt)&&cardAmt>0)?cardAmt:(parseFloat(window._paymentReturnState?.amount)||0));
-  const method=getDepositMethods().find(m=>m.id===methodId); const min=parseFloat(String(method?.min||'$0').replace(/[^0-9.]/g,''))||0;
-  if(!txid){const txInput=document.getElementById('txid-inp');if(txInput){txInput.placeholder='Enter transaction ID';txInput.classList.add('txid-error');txInput.classList.remove('txid-shake');void txInput.offsetWidth;txInput.classList.add('txid-shake');}return;}
+  const method=getDepositMethods().find(m=>String(m.id)===String(methodId)); const min=parseFloat(String(method?.min||'$0').replace(/[^0-9.]/g,''))||0;
+  if(!txid){const txInput=document.getElementById('txid-inp');if(txInput){txInput.placeholder='Enter transaction ID';txInput.classList.add('txid-error');txInput.classList.remove('txid-shake');void txInput.offsetWidth;txInput.classList.add('txid-shake');txInput.focus();}toast('Enter transaction ID','down');return;}
   if(amt<min){toast('Minimum deposit is $'+min.toFixed(2),'down');return;}
   window._depSubmitting=true;
   const submitBtn=document.querySelector('#dep-form-body .premium-pay-btn');
@@ -8231,7 +8250,8 @@ async function submitDeposit(methodId,methodName){
       }
       const creditedTotal=Math.round((roundedAmt+bonus)*100)/100;
       const depInternalId='DEP_'+Date.now();
-      const userEmail=normalizeLoginEmail(STORE.currentUserEmail||STORE.loggedIn||S.adm.email||'')||(STORE.currentUserEmail||STORE.loggedIn||S.adm.email||'');
+      const fsCurEmail=window.__qxFirestore?.getCurrentUser?.()?.email||'';
+      const userEmail=normalizeLoginEmail(STORE.currentUserEmail||STORE.loggedIn||fsCurEmail||S.adm.email||'')||(STORE.currentUserEmail||STORE.loggedIn||fsCurEmail||S.adm.email||'');
       const userId=STORE.userId||S.adm.userId||'';
       const tx={
         id:depInternalId,type:'deposit',method:methodName,methodId,amount:roundedAmt,txid,
@@ -8252,15 +8272,21 @@ async function submitDeposit(methodId,methodName){
       var savePromise = sbSaveTxGlobal(tx).then(function(okSrv){
         _savePaymentHistoryCache(userEmail,S.transactions);
         return okSrv === true;
-      }).catch(function(){ return false; });
+      }).catch(function(err){
+        console.error('[DEPOSIT] Save promise error:', err);
+        return false;
+      });
       var raceRes = await Promise.race([
         savePromise,
         new Promise(function(resolve){ setTimeout(function(){ resolve('timeout'); }, 15000); })
       ]);
       if(tx._serverRejectedError || raceRes === false){
+        console.error('[DEPOSIT] Request failed:', tx._serverRejectedError || 'Could not reach server or database');
         S.transactions=(S.transactions||[]).filter(function(item){ return item && item.id!==depInternalId; });
         _savePaymentHistoryCache(userEmail,S.transactions);
         saveS();
+        try{ if(typeof renderPaymentsPage==='function') renderPaymentsPage(); }catch(_e){}
+        try{ if(typeof renderWithdrawalRecent==='function') renderWithdrawalRecent(); }catch(_e){}
         toast(tx._serverRejectedError||'Failed to submit deposit request. Please check your connection and try again.','down');
         return;
       }
@@ -8274,6 +8300,7 @@ async function submitDeposit(methodId,methodName){
       window._paymentReturnState=null;
       try{ if(typeof renderPaymentsPage==='function') renderPaymentsPage(); }catch(_e){}
       try{ if(typeof renderWithdrawalRecent==='function') renderWithdrawalRecent(); }catch(_e){}
+      try{ if(typeof renderTrades==='function' && document.getElementById('trades-page')?.classList.contains('open')) renderTrades('tx'); }catch(_e){}
       closeOv('dep-form-page');
       closeOv('dep-page');
       var hasCloudUser=Boolean(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser());
@@ -8472,6 +8499,13 @@ function calcWithConvW(val){
 }
 function doWithdrawSubmit(){ submitWithdrawal(_wdId,_wdName,_wdCur); }
 async function submitWithdrawal(methodId, methodName, cur){
+  if(window._witSubmitting) return;
+  if(!methodId || !methodName){
+    var fallbackWd=(typeof getWithdrawalMethods==='function'?getWithdrawalMethods()[0]:null)||{id:'binance',name:'Binance Pay',cur:'USD'};
+    methodId=methodId||fallbackWd.id;
+    methodName=methodName||fallbackWd.name;
+    cur=cur||fallbackWd.cur||'USD';
+  }
   var tStatus=_getBonusTurnoverStatus();
   if(tStatus.locked){
     toast('🔒 Complete $'+tStatus.required.toFixed(0)+' trading turnover first ($'+tStatus.remaining.toFixed(2)+' remaining before withdrawal).','down');
@@ -8479,7 +8513,7 @@ async function submitWithdrawal(methodId, methodName, cur){
   }
   var acctEl=document.getElementById('with-account'), amtEl=document.getElementById('with-usd');
   if(!acctEl || !amtEl){ toast('Form error','down'); return; }
-  var acct=acctEl.value.trim(), amt=parseFloat(amtEl.value)||0;
+  var acct=acctEl.value.trim(), amt=Math.round((parseFloat(amtEl.value)||0)*100)/100;
   var fnameEl=document.getElementById('with-fname'), lnameEl=document.getElementById('with-lname');
   var fname=fnameEl?fnameEl.value.trim():'', lname=lnameEl?lnameEl.value.trim():'';
   if(!fname){ toast('Enter your first name','down'); return; }
@@ -8488,68 +8522,99 @@ async function submitWithdrawal(methodId, methodName, cur){
   if(amt<=0){ toast('Enter withdrawal amount','down'); return; }
   if(amt<10){ toast('Minimum withdrawal $10','down'); return; }
   var submitName=String(methodName||'').toLowerCase();
-  var submitBinance=submitName.indexOf('binance')>=0;
+  var submitBinance=String(methodId||'').toLowerCase()==='binance' || submitName.indexOf('binance')>=0;
   var submitWallet=cur==='USDT' || submitName.indexOf('usdt')>=0;
-  if(submitBinance && !/^\d{8,10}$/.test(acct)){ toast('Enter a valid Binance account number','down'); return; }
-  if(!submitBinance && !submitWallet && !/^\d{11}$/.test(acct)){ toast('Enter a valid account number 11 digits.','down'); return; }
+  if(submitBinance && !/^\d{8,10}$/.test(acct)){ toast('Enter a valid Binance account number (8-10 digits)','down'); return; }
+  if(!submitBinance && !submitWallet && !/^\d{11}$/.test(acct)){ toast('Enter a valid 11-digit account number.','down'); return; }
+  if(submitWallet && acct.length<10){ toast('Enter a valid wallet address','down'); return; }
   var currentWithdrawLimit=Number(S.withdrawLimit||STORE.withdrawLimit||0);
-  if(currentWithdrawLimit>0 && amt>currentWithdrawLimit){ validateWithdrawalAmount(true); return; }
-  if(amt>Number(S.bals.live||0)){ validateWithdrawalAmount(true); return; }
-  var withdrawalInternalId='WIT_'+Date.now();
-  var _wdEmail=normalizeLoginEmail(STORE.currentUserEmail||STORE.loggedIn||S.adm.email||'')||(STORE.currentUserEmail||STORE.loggedIn||S.adm.email||'');
-  var prevLiveBal=Number(S.bals.live||0);
-  var tx={ id:withdrawalInternalId,type:'withdrawal',method:methodName,methodId:methodId,amount:amt,account:acct,accountType:'live',accountLabel:'Live Account',firstName:fname,lastName:lname,currency:cur,status:'pending',historyId:_makePaymentHistoryId(withdrawalInternalId+Math.random()),remark:'',user_email:_wdEmail,userEmail:_wdEmail,userId:STORE.userId||S.adm.userId||'',_srvSynced:false,time:new Date().toLocaleString(),createdAt:Date.now(),created_at:new Date().toISOString() };
-  S.transactions.unshift(tx); _savePaymentHistoryCache(_wdEmail,S.transactions); renderPaymentsPage();
-  S.bals.live=Math.round((prevLiveBal-amt)*100)/100;
-  var _wdTs=Date.now();
-  STORE.liveBal=S.bals.live;
-  STORE.liveBalUpdatedAt=_wdTs;
-  STORE.balanceUpdatedAt=Math.max(Number(STORE.balanceUpdatedAt)||0,_wdTs);
-  updateBal(); saveS();
-  _saveLocalUserBalance(_wdEmail, S.bals.live, S.bals.demo, _wdTs);
-  _updateLocalUserRecord(_wdEmail, function(u){ u.liveBal = S.bals.live; return u; });
-  var txOutcome = await Promise.race([
-    sbSaveTxGlobal(tx).then(function(okSrv){
-      if(okSrv === true){ tx._srvSynced = true; _savePaymentHistoryCache(_wdEmail, S.transactions); }
-      return okSrv;
-    }),
-    new Promise(function(resolve){ setTimeout(function(){ resolve('timeout'); }, 5000); })
-  ]);
-  if(tx._serverRejectedError){
-    S.transactions = (S.transactions||[]).filter(function(item){ return item && item.id !== withdrawalInternalId; });
-    _savePaymentHistoryCache(_wdEmail, S.transactions);
-    S.bals.live = prevLiveBal;
-    var _revTs = Date.now();
-    STORE.liveBal = prevLiveBal;
-    STORE.liveBalUpdatedAt = _revTs;
-    STORE.balanceUpdatedAt = Math.max(Number(STORE.balanceUpdatedAt)||0, _revTs);
+  if(currentWithdrawLimit>0 && amt>currentWithdrawLimit){ validateWithdrawalAmount(true); toast('Maximum withdrawal is $'+currentWithdrawLimit.toFixed(2),'down'); return; }
+  if(amt>Number(S.bals.live||0)){ validateWithdrawalAmount(true); toast('Not enough funds in live balance ($'+Number(S.bals.live||0).toFixed(2)+' available)','down'); return; }
+
+  window._witSubmitting=true;
+  var confirmBtn=document.querySelector('#withdrawal-page .with-confirm-btn');
+  var origBtnHtml=confirmBtn?confirmBtn.innerHTML:'';
+  if(confirmBtn){ confirmBtn.disabled=true; confirmBtn.textContent='Submitting...'; }
+
+  try{
+    var withdrawalInternalId='WIT_'+Date.now();
+    var fsCurEmail=window.__qxFirestore?.getCurrentUser?.()?.email||'';
+    var _wdEmail=normalizeLoginEmail(STORE.currentUserEmail||STORE.loggedIn||fsCurEmail||S.adm.email||'')||(STORE.currentUserEmail||STORE.loggedIn||fsCurEmail||S.adm.email||'');
+    var prevLiveBal=Number(S.bals.live||0);
+    var tx={ id:withdrawalInternalId,type:'withdrawal',method:methodName,methodId:methodId,amount:amt,account:acct,accountType:'live',accountLabel:'Live Account',firstName:fname,lastName:lname,currency:cur,status:'pending',historyId:_makePaymentHistoryId(withdrawalInternalId+Math.random()),remark:'',user_email:_wdEmail,userEmail:_wdEmail,userId:STORE.userId||S.adm.userId||'',_srvSynced:false,_fsSynced:false,time:new Date().toLocaleString(),createdAt:Date.now(),created_at:new Date().toISOString() };
+    S.transactions.unshift(tx); _savePaymentHistoryCache(_wdEmail,S.transactions); renderPaymentsPage(); renderWithdrawalRecent();
+    S.bals.live=Math.round((prevLiveBal-amt)*100)/100;
+    var _wdTs=Date.now();
+    STORE.liveBal=S.bals.live;
+    STORE.liveBalUpdatedAt=_wdTs;
+    STORE.balanceUpdatedAt=Math.max(Number(STORE.balanceUpdatedAt)||0,_wdTs);
     updateBal(); saveS();
-    _saveLocalUserBalance(_wdEmail, prevLiveBal, S.bals.demo, _revTs);
-    _updateLocalUserRecord(_wdEmail, function(u){ u.liveBal = prevLiveBal; return u; });
-    renderPaymentsPage();
-    updateWithdrawalSection();
-    toast(tx._serverRejectedError, 'down');
-    return;
+    _saveLocalUserBalance(_wdEmail, S.bals.live, S.bals.demo, _wdTs);
+    _updateLocalUserRecord(_wdEmail, function(u){ u.liveBal = S.bals.live; return u; });
+    var txOutcome = await Promise.race([
+      sbSaveTxGlobal(tx).then(function(okSrv){
+        _savePaymentHistoryCache(_wdEmail, S.transactions);
+        return okSrv === true;
+      }).catch(function(err){
+        console.error('[WITHDRAWAL] Save promise error:', err);
+        return false;
+      }),
+      new Promise(function(resolve){ setTimeout(function(){ resolve('timeout'); }, 15000); })
+    ]);
+    if(tx._serverRejectedError || txOutcome === false){
+      console.error('[WITHDRAWAL] Request failed:', tx._serverRejectedError || 'Could not reach server or database');
+      S.transactions = (S.transactions||[]).filter(function(item){ return item && item.id !== withdrawalInternalId; });
+      _savePaymentHistoryCache(_wdEmail, S.transactions);
+      S.bals.live = prevLiveBal;
+      var _revTs = Date.now();
+      STORE.liveBal = prevLiveBal;
+      STORE.liveBalUpdatedAt = _revTs;
+      STORE.balanceUpdatedAt = Math.max(Number(STORE.balanceUpdatedAt)||0, _revTs);
+      updateBal(); saveS();
+      _saveLocalUserBalance(_wdEmail, prevLiveBal, S.bals.demo, _revTs);
+      _updateLocalUserRecord(_wdEmail, function(u){ u.liveBal = prevLiveBal; return u; });
+      renderPaymentsPage();
+      updateWithdrawalSection();
+      toast(tx._serverRejectedError || 'Failed to submit withdrawal request. Please check your connection and try again.', 'down');
+      return;
+    }
+    if(tx._fsSynced !== true){
+      setTimeout(function(){ _flushUnsyncedLocalTransactions(_wdEmail).catch(function(){}); }, 1500);
+    }
+    if(fbDb && _fbRtdbAlive === true && _wdEmail && typeof _applyAuthoritativeBalanceDelta==='function'){
+      var _withdrawOp='withdraw:'+String(withdrawalInternalId);
+      _savePendingBalanceOp(_wdEmail,'live',-amt,_withdrawOp);
+      _applyAuthoritativeBalanceDelta(_wdEmail,'live',-amt,_withdrawOp)
+        .then(function(v){
+          if(v && Number.isFinite(Number(v.liveBal))){
+            S.bals.live=Number(v.liveBal); STORE.liveBal=S.bals.live;
+            STORE.liveBalUpdatedAt=Number(v.liveBalUpdatedAt)||Number(v.balanceUpdatedAt)||STORE.liveBalUpdatedAt||0;
+            STORE.balanceUpdatedAt=Math.max(Number(STORE.balanceUpdatedAt)||0,Number(v.balanceUpdatedAt)||0);
+            updateBal(); saveStore(STORE);
+          }
+        }).catch(function(e){console.warn('[WD] authoritative balance mutation:',e&&e.message||e);});
+    }
+    if(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser()){
+      window.__qxFirestore.updateUserFields('', { liveBal: S.bals.live }).catch(function(e){
+        console.warn('[WD] firestore balance sync:', e&&e.message||e);
+      });
+    }
+    sbPush();
+    try{ if(typeof renderWithdrawalRecent==='function') renderWithdrawalRecent(); }catch(_eWdRec){}
+    try{ if(typeof renderTrades==='function' && document.getElementById('trades-page')?.classList.contains('open')) renderTrades('tx'); }catch(_eWdTr){}
+    closeOv('dep-form-page'); closeOv('withdrawal-page'); openPaymentsPage();
+    var hasCloudUserWd=Boolean(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser());
+    if(tx._fsSynced===true){
+      toast('✅ Withdrawal submitted! Pending approval.','info');
+    }else if(!hasCloudUserWd){
+      toast('✅ Saved on this device. Sign in with Google so Admin receives requests across devices.','info');
+    }else{
+      toast('✅ Withdrawal submitted! Syncing to Admin...','info');
+    }
+  }finally{
+    window._witSubmitting=false;
+    if(confirmBtn){ confirmBtn.disabled=false; confirmBtn.innerHTML=origBtnHtml||'Confirm <span>›</span>'; }
   }
-  if(fbDb && _fbRtdbAlive === true && _wdEmail && typeof _applyAuthoritativeBalanceDelta==='function'){
-    var _withdrawOp='withdraw:'+String(withdrawalInternalId);
-    _savePendingBalanceOp(_wdEmail,'live',-amt,_withdrawOp);
-    _applyAuthoritativeBalanceDelta(_wdEmail,'live',-amt,_withdrawOp)
-      .then(function(v){
-        if(v && Number.isFinite(Number(v.liveBal))){
-          S.bals.live=Number(v.liveBal); STORE.liveBal=S.bals.live;
-          STORE.liveBalUpdatedAt=Number(v.liveBalUpdatedAt)||Number(v.balanceUpdatedAt)||STORE.liveBalUpdatedAt||0;
-          STORE.balanceUpdatedAt=Math.max(Number(STORE.balanceUpdatedAt)||0,Number(v.balanceUpdatedAt)||0);
-          updateBal(); saveStore(STORE);
-        }
-      }).catch(function(e){console.warn('[WD] authoritative balance mutation:',e&&e.message||e);});
-  }
-  if(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser()){
-    window.__qxFirestore.updateUserFields('', { liveBal: S.bals.live }).catch(function(e){
-      console.warn('[WD] firestore balance sync:', e&&e.message||e);
-    });
-  }
-  sbPush(); closeOv('dep-form-page'); closeOv('withdrawal-page'); openPaymentsPage(); toast('✅ Withdrawal submitted! Pending approval.','info');
 }
 
 // ── NOTIFICATIONS ──
@@ -9704,6 +9769,7 @@ async function sbLoadUserTransactions(email){
     renderWithdrawalRecent();
   }
   try{
+    if(typeof _attachFirestoreUserListeners==='function') _attachFirestoreUserListeners(email);
     if(typeof _syncUserFromServer==='function') await _syncUserFromServer(email);
   }catch(_eSrvTx){}
   if(!fbDb || _fbRtdbAlive === false) return;
@@ -10126,6 +10192,7 @@ function openOv(id){
       if(_topArr){ _topArr.classList.remove('is-open'); _topArr.setAttribute('aria-expanded','false'); _topArr.textContent=''; }
     }catch(_eCloseSwitch){}
     try{ updateBal(); }catch(_eUpdateWithdrawOpen){}
+    try{ if(typeof updateWithdrawalSection==='function') updateWithdrawalSection(); }catch(_eUpdWd){}
   }
   try{ sessionStorage.setItem('qx_user_open_page', String(id||'')); }catch(e){}
   document.body.classList.toggle('withdrawal-topbar-visible', id==='withdrawal-page');
@@ -13281,6 +13348,7 @@ async function txActionById(txId, status){
   var srvDone=false;
   var fsDone=false;
   var fsLiveBal=NaN;
+  var fsErrMsg='';
   var hasFsAdmin=Boolean(window.__qxFirestore && window.__qxFirestore.isAdminUser && window.__qxFirestore.isAdminUser());
   try{
     if(!_qxAdminToken && !hasFsAdmin){
@@ -13309,6 +13377,9 @@ async function txActionById(txId, status){
         toast(fsRes.error,'info');
         await admRefreshAllData(false);
         return;
+      }else if(fsRes && fsRes.error){
+        fsErrMsg=String(fsRes.error);
+        console.warn('[ADM] Firestore adminProcessTransaction warning:', fsErrMsg);
       }
     }
 
@@ -13351,8 +13422,9 @@ async function txActionById(txId, status){
       }
     }
 
-    if(!fsDone && !srvDone && _qxAdminToken){
-      toast('Could not verify request update. Please retry.','down');
+    if(!fsDone && !srvDone){
+      console.error('[ADM] txActionById failed:', fsErrMsg || 'No database confirmation');
+      toast(fsErrMsg || 'Could not verify request update. Please retry.','down');
       return;
     }
 
@@ -14328,13 +14400,30 @@ function _attachFirestoreUserListeners(email){
       if(!Array.isArray(list) || !list.length) return;
       var activeEmail=normalizeLoginEmail(STORE.currentUserEmail||STORE.loggedIn||'');
       if(!activeEmail) return;
-      S.transactions=_mergePaymentTransactions(S.transactions, list);
+      var prevPendingIds={};
+      (Array.isArray(S.transactions)?S.transactions:[]).forEach(function(t){
+        if(t&&t.id && String(t.type||'').toLowerCase()==='deposit' && String(t.status||'pending').toLowerCase()==='pending'){
+          prevPendingIds[String(t.id)]=true;
+        }
+      });
+      var newlyApprovedFs=0;
+      var fsMarked=list.map(function(t){
+        var st=String((t&&t.status)||'pending').toLowerCase();
+        if(t && t.id && prevPendingIds[String(t.id)] && String(t.type||'').toLowerCase()==='deposit' && (st==='approved'||st==='confirmed'||st==='success')){
+          newlyApprovedFs += (Number(t.credited_total??t.creditedTotal) || (Number(t.amount||0)+Number((t.bonus_amount??t.bonusAmount)||0)));
+        }
+        return Object.assign({}, t, { _fsSynced: true });
+      });
+      S.transactions=_mergePaymentTransactions(S.transactions, fsMarked);
       _savePaymentHistoryCache(activeEmail, S.transactions);
       if(S.transactions.some(function(t){ return String(t.type||'').toLowerCase()==='deposit' && ['approved','confirmed','success'].indexOf(String(t.status||'').toLowerCase())>=0; })){
         S.hadDeposit=true; STORE.hadDeposit=true;
       }
       saveS();
-      try{ updateBonusBanner(); updateWithdrawalSection(); renderPaymentsPage(); renderWithdrawalRecent(); }catch(_eTxUi){}
+      if(newlyApprovedFs>0){
+        toast('✅ Deposit approved: +$'+newlyApprovedFs.toFixed(2),'up');
+      }
+      try{ updateBonusBanner(); updateWithdrawalSection(); renderPaymentsPage(); renderWithdrawalRecent(); if(typeof renderTrades==='function' && document.getElementById('trades-page')?.classList.contains('open')) renderTrades('tx'); }catch(_eTxUi){}
     });
   }catch(_eTxSub){}
 
@@ -15183,9 +15272,11 @@ async function _syncUserFromServer(email){
         }
       });
       var newlyApprovedAmt=0;
+      var decidedSt={approved:1,confirmed:1,success:1,rejected:1,failed:1};
       d.transactions.forEach(function(t){
         if(!t||!t.id) return;
         var k=String(t.id), prev=byId[k]||{};
+        var prevStatus=String(prev.status||'pending').toLowerCase();
         var nextStatus=String(t.status||'pending').toLowerCase();
         if(prevPendingDepIds[k] && String(t.type||'').toLowerCase()==='deposit' && (nextStatus==='approved'||nextStatus==='confirmed'||nextStatus==='success')){
           newlyApprovedAmt += (Number(t.credited_total??t.creditedTotal) || (Number(t.amount||0)+Number((t.bonus_amount??t.bonusAmount)||0)));
@@ -15193,8 +15284,16 @@ async function _syncUserFromServer(email){
         var mergedTx=Object.assign({}, prev, t, {
           historyId:t.historyId||t.history_id||prev.historyId||_makePaymentHistoryId(t.id),
           createdAt:Number(t.createdAt)||Number(prev.createdAt)||Date.now(),
-          _srvSynced:true
+          _srvSynced:true,
+          _fsSynced:Boolean(prev._fsSynced || t._fsSynced)
         });
+        if(decidedSt[prevStatus] && !decidedSt[nextStatus]){
+          mergedTx.status=prev.status;
+          if(prev.bonus_amount!==undefined) mergedTx.bonus_amount=prev.bonus_amount;
+          if(prev.bonusAmount!==undefined) mergedTx.bonusAmount=prev.bonusAmount;
+          if(prev.credited_total!==undefined) mergedTx.credited_total=prev.credited_total;
+          if(prev.creditedTotal!==undefined) mergedTx.creditedTotal=prev.creditedTotal;
+        }
         byId[k]=mergedTx;
         _saveGlobalLocalTx(mergedTx);
       });
@@ -16140,7 +16239,7 @@ async function sbSaveTxGlobal(tx){
       if(fsMsg.indexOf('TURNOVER_LOCKED:') === 0){
         tx._serverRejectedError = fsMsg.replace(/^TURNOVER_LOCKED:/,'');
       }else{
-        console.warn('[TX] firestore save warning:', fsMsg);
+        console.error('[TX] firestore save error:', fsMsg);
       }
     }
   })();
@@ -16153,6 +16252,14 @@ async function sbSaveTxGlobal(tx){
 
   tx._srvSynced = srvSaved;
   tx._fsSynced = fsSaved;
+  if(latestRowPatch.bonus_amount!==undefined || latestRowPatch.bonusAmount!==undefined){
+    var normBonus=Number(latestRowPatch.bonus_amount ?? latestRowPatch.bonusAmount)||0;
+    tx.bonus_amount=normBonus; tx.bonusAmount=normBonus;
+  }
+  if(latestRowPatch.credited_total!==undefined || latestRowPatch.creditedTotal!==undefined){
+    var normCred=Number(latestRowPatch.credited_total ?? latestRowPatch.creditedTotal)||0;
+    tx.credited_total=normCred; tx.creditedTotal=normCred;
+  }
   if(srvSaved || fsSaved){
     _saveGlobalLocalTx(Object.assign({}, row, latestRowPatch, { _srvSynced: srvSaved, _fsSynced: fsSaved }));
   }
