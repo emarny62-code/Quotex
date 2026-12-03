@@ -970,12 +970,22 @@ async function _flushUnsyncedLocalTransactions(email){
       if(srvDone !== (tx._srvSynced === true) || fsDone !== (tx._fsSynced === true)){
         if(srvDone || fsDone) syncedCount++;
         var syncedRow = Object.assign({}, row, latestPatch, { _srvSynced: srvDone, _fsSynced: fsDone });
+        if(fsDone) delete syncedRow._fsError;
         _saveGlobalLocalTx(syncedRow);
         if(Array.isArray(S && S.transactions)){
           S.transactions.forEach(function(stItem){
             if(stItem && String(stItem.id) === String(row.id)){
               stItem._srvSynced = srvDone;
               stItem._fsSynced = fsDone;
+              if(fsDone) delete stItem._fsError;
+              if(latestPatch.bonus_amount!==undefined || latestPatch.bonusAmount!==undefined){
+                var bAmt=Number(latestPatch.bonus_amount ?? latestPatch.bonusAmount)||0;
+                stItem.bonus_amount=bAmt; stItem.bonusAmount=bAmt;
+              }
+              if(latestPatch.credited_total!==undefined || latestPatch.creditedTotal!==undefined){
+                var cTot=Number(latestPatch.credited_total ?? latestPatch.creditedTotal)||0;
+                stItem.credited_total=cTot; stItem.creditedTotal=cTot;
+              }
             }
           });
           if(typeof _savePaymentHistoryCache === 'function') _savePaymentHistoryCache(norm, S.transactions);
@@ -8306,8 +8316,12 @@ async function submitDeposit(methodId,methodName){
       var hasCloudUser=Boolean(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser());
       if(tx._fsSynced===true){
         toast('✅ Deposit submitted! Pending admin approval.','up');
+      }else if(hasCloudUser && tx._fsError){
+        toast('⚠️ Cloud sync issue: '+tx._fsError+' (Retrying...)','down');
+      }else if(tx._srvSynced===true && !hasCloudUser){
+        toast('✅ Saved on this server. Sign in with Google for cross-device Admin sync.','info');
       }else if(!hasCloudUser){
-        toast('✅ Saved on this device. Sign in with Google so Admin receives requests across devices.','info');
+        toast('✅ Saved locally. Sign in with Google so Admin receives requests across devices.','info');
       }else{
         toast('✅ Deposit submitted! Syncing to Admin...','up');
       }
@@ -8606,8 +8620,12 @@ async function submitWithdrawal(methodId, methodName, cur){
     var hasCloudUserWd=Boolean(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser());
     if(tx._fsSynced===true){
       toast('✅ Withdrawal submitted! Pending approval.','info');
+    }else if(hasCloudUserWd && tx._fsError){
+      toast('⚠️ Cloud sync issue: '+tx._fsError+' (Retrying...)','down');
+    }else if(tx._srvSynced===true && !hasCloudUserWd){
+      toast('✅ Saved on this server. Sign in with Google for cross-device Admin sync.','info');
     }else if(!hasCloudUserWd){
-      toast('✅ Saved on this device. Sign in with Google so Admin receives requests across devices.','info');
+      toast('✅ Saved locally. Sign in with Google so Admin receives requests across devices.','info');
     }else{
       toast('✅ Withdrawal submitted! Syncing to Admin...','info');
     }
@@ -12292,16 +12310,24 @@ async function admRefreshAllData(showToast){
     }catch(_eSrvSnap){}
   }
 
+  var syncedCloud=false;
+  var cloudErr='';
   if(hasFsAdmin){
     try{
       var fsSnap=await window.__qxFirestore.fetchAdminSnapshot();
       if(fsSnap && fsSnap.ok){
         syncedServer=true;
+        syncedCloud=true;
         _admFsUsersMap=fsSnap.users||{};
         _admFsTransactions=Array.isArray(fsSnap.transactions)?fsSnap.transactions:[];
         if(fsSnap.settings && typeof sbApplyAdminSettings==='function') sbApplyAdminSettings(fsSnap.settings);
       }
-    }catch(_eFsSnap){ console.warn('[ADM] firestore snapshot error:', _eFsSnap&&_eFsSnap.message||_eFsSnap); }
+    }catch(_eFsSnap){
+      var rawFsErr=String((_eFsSnap&&_eFsSnap.message)||_eFsSnap||'');
+      try{ var parsedFsErr=JSON.parse(rawFsErr); if(parsedFsErr&&parsedFsErr.error) rawFsErr=String(parsedFsErr.error); }catch(_eJP){}
+      cloudErr=rawFsErr.slice(0,140);
+      console.warn('[ADM] firestore snapshot error:', rawFsErr);
+    }
   }
 
   if(fbDb && _fbRtdbAlive === true){
@@ -12343,7 +12369,13 @@ async function admRefreshAllData(showToast){
       _renderAdmUsersList();
     }
   }
-  if(showToast) toast(syncedServer?'✓ Synced live data':'Refreshed local data', syncedServer?'up':'info');
+  if(showToast){
+    if(cloudErr) toast('Cloud sync error: '+cloudErr, 'down');
+    else if(syncedCloud) toast('✓ Synced cloud & live data', 'up');
+    else if(syncedServer && !hasFsAdmin) toast('✓ Synced local server (Connect Google Admin for cross-device)', 'info');
+    else if(syncedServer) toast('✓ Synced live data', 'up');
+    else toast('Refreshed local data', 'info');
+  }
 }
 
 function openAdm(){
@@ -12360,7 +12392,7 @@ function openAdm(){
   admRefreshAllData(false);
   renderAdm('dashboard');
   if(!window.__qxFirestore || !window.__qxFirestore.isReady || !window.__qxFirestore.isReady()){
-    _waitForQxFirestoreAuthReady(2500).then(function(br){
+    _waitForQxFirestoreAuthReady(4500).then(function(br){
       if(br && br.isAdminUser && br.isAdminUser() && document.getElementById('adm')?.classList.contains('open')){
         _updateAdmFbButton();
         _startAdminRealtimeListeners();
@@ -13358,28 +13390,33 @@ async function txActionById(txId, status){
     }
 
     if(hasFsAdmin){
-      var fsRes=await window.__qxFirestore.adminProcessTransaction(txId, status, '');
-      if(fsRes && fsRes.ok){
-        fsDone=true;
-        if(Number.isFinite(Number(fsRes.liveBal))) fsLiveBal=Number(fsRes.liveBal);
-        if(fsRes.tx && tp==='deposit'){
-          bonusAmt=Math.max(0, Number(fsRes.tx.bonusAmount ?? fsRes.tx.bonus_amount)||0);
-          creditAmt=Math.round((Number(fsRes.tx.creditedTotal ?? fsRes.tx.credited_total)||(amt+bonusAmt))*100)/100;
+      try{
+        var fsRes=await window.__qxFirestore.adminProcessTransaction(txId, status, '');
+        if(fsRes && fsRes.ok){
+          fsDone=true;
+          if(Number.isFinite(Number(fsRes.liveBal))) fsLiveBal=Number(fsRes.liveBal);
+          if(fsRes.tx && tp==='deposit'){
+            bonusAmt=Math.max(0, Number(fsRes.tx.bonusAmount ?? fsRes.tx.bonus_amount)||0);
+            creditAmt=Math.round((Number(fsRes.tx.creditedTotal ?? fsRes.tx.credited_total)||(amt+bonusAmt))*100)/100;
+          }
+          if(Number(fsRes.bonusTurnoverRequired)>0){
+            fsTurnover={
+              required:Number(fsRes.bonusTurnoverRequired)||0,
+              done:Number(fsRes.bonusTurnoverDone)||0,
+              startedAt:Number(fsRes.bonusTurnoverStartedAt)||now
+            };
+          }
+        }else if(fsRes && /already processed/i.test(String(fsRes.error||''))){
+          toast(fsRes.error,'info');
+          await admRefreshAllData(false);
+          return;
+        }else if(fsRes && fsRes.error){
+          fsErrMsg=String(fsRes.error);
+          console.warn('[ADM] Firestore adminProcessTransaction warning:', fsErrMsg);
         }
-        if(Number(fsRes.bonusTurnoverRequired)>0){
-          fsTurnover={
-            required:Number(fsRes.bonusTurnoverRequired)||0,
-            done:Number(fsRes.bonusTurnoverDone)||0,
-            startedAt:Number(fsRes.bonusTurnoverStartedAt)||now
-          };
-        }
-      }else if(fsRes && /already processed/i.test(String(fsRes.error||''))){
-        toast(fsRes.error,'info');
-        await admRefreshAllData(false);
-        return;
-      }else if(fsRes && fsRes.error){
-        fsErrMsg=String(fsRes.error);
-        console.warn('[ADM] Firestore adminProcessTransaction warning:', fsErrMsg);
+      }catch(_eFsProc){
+        fsErrMsg=String((_eFsProc && _eFsProc.message) || _eFsProc || 'Firestore admin update failed');
+        console.error('[ADM] Firestore adminProcessTransaction exception:', fsErrMsg);
       }
     }
 
@@ -16226,11 +16263,12 @@ async function sbSaveTxGlobal(tx){
 
   var fsTask = (async function(){
     try{
-      var bridge = typeof _waitForQxFirestoreAuthReady==='function' ? await _waitForQxFirestoreAuthReady(2500) : window.__qxFirestore;
+      var bridge = typeof _waitForQxFirestoreAuthReady==='function' ? await _waitForQxFirestoreAuthReady(4500) : window.__qxFirestore;
       if(bridge && bridge.getCurrentUser && bridge.getCurrentUser()){
         var fsTx=await bridge.submitTransaction(row);
         if(fsTx && fsTx.id){
           fsSaved = true;
+          delete tx._fsError;
           latestRowPatch = Object.assign(latestRowPatch, fsTx);
         }
       }
@@ -16239,6 +16277,12 @@ async function sbSaveTxGlobal(tx){
       if(fsMsg.indexOf('TURNOVER_LOCKED:') === 0){
         tx._serverRejectedError = fsMsg.replace(/^TURNOVER_LOCKED:/,'');
       }else{
+        var readableFsErr = fsMsg;
+        try{
+          var parsedErr = JSON.parse(fsMsg);
+          if(parsedErr && parsedErr.error) readableFsErr = String(parsedErr.error);
+        }catch(_eParseFsErr){}
+        tx._fsError = readableFsErr.slice(0, 140);
         console.error('[TX] firestore save error:', fsMsg);
       }
     }
@@ -16248,6 +16292,10 @@ async function sbSaveTxGlobal(tx){
 
   if(tx._serverRejectedError && !srvSaved && !fsSaved){
     return false;
+  }
+  if(fsSaved && tx._serverRejectedError){
+    console.warn('[TX] Ignoring stale server rejection because Firestore saved transaction:', tx._serverRejectedError);
+    delete tx._serverRejectedError;
   }
 
   tx._srvSynced = srvSaved;
@@ -16261,7 +16309,9 @@ async function sbSaveTxGlobal(tx){
     tx.credited_total=normCred; tx.creditedTotal=normCred;
   }
   if(srvSaved || fsSaved){
-    _saveGlobalLocalTx(Object.assign({}, row, latestRowPatch, { _srvSynced: srvSaved, _fsSynced: fsSaved }));
+    var localMerged = Object.assign({}, row, latestRowPatch, { _srvSynced: srvSaved, _fsSynced: fsSaved });
+    if(fsSaved) delete localMerged._fsError;
+    _saveGlobalLocalTx(localMerged);
   }
 
   if(fbDb && _fbRtdbAlive === true){

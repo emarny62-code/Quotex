@@ -13,6 +13,7 @@ import {
   getDoc,
   getDocFromServer,
   getDocs,
+  getDocsFromServer,
   getFirestore,
   onSnapshot,
   query,
@@ -22,6 +23,11 @@ import {
   Timestamp,
   updateDoc,
   where,
+  type DocumentData,
+  type DocumentReference,
+  type DocumentSnapshot,
+  type Query,
+  type QuerySnapshot,
   type Unsubscribe,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
@@ -106,6 +112,41 @@ export async function testConnection(): Promise<boolean> {
 }
 
 void testConnection();
+
+function isOfflineFirestoreError(error: unknown): boolean {
+  const code = typeof error === 'object' && error !== null && 'code' in error
+    ? String((error as { code?: unknown }).code || '').toLowerCase()
+    : '';
+  const msg = (error instanceof Error ? error.message : String(error || '')).toLowerCase();
+  return (
+    code === 'unavailable' ||
+    msg.includes('client is offline') ||
+    msg.includes('failed to get document because the client is offline') ||
+    msg.includes('network')
+  );
+}
+
+async function getDocPreferServer(ref: DocumentReference<DocumentData>): Promise<DocumentSnapshot<DocumentData>> {
+  try {
+    return await getDocFromServer(ref);
+  } catch (error) {
+    if (isOfflineFirestoreError(error)) {
+      return await getDoc(ref);
+    }
+    throw error;
+  }
+}
+
+async function getDocsPreferServer(q: Query<DocumentData>): Promise<QuerySnapshot<DocumentData>> {
+  try {
+    return await getDocsFromServer(q);
+  } catch (error) {
+    if (isOfflineFirestoreError(error)) {
+      return await getDocs(q);
+    }
+    throw error;
+  }
+}
 
 const ADMIN_EMAIL = 'emarny62@gmail.com';
 const SAFE_ID_RE = /^[a-zA-Z0-9_\-]+$/;
@@ -266,7 +307,7 @@ export async function ensureUserDoc(
   const path = `users/${user.uid}`;
   const ref = doc(db, 'users', user.uid);
   try {
-    const snap = await getDoc(ref);
+    const snap = await getDocPreferServer(ref);
     if (snap.exists()) {
       return mapUserDoc(user.uid, snap.data() as Record<string, unknown>);
     }
@@ -516,7 +557,7 @@ export async function submitTransaction(
     let bonusAllowed = !userDoc?.hadDeposit;
     if (bonusAllowed) {
       try {
-        const existingSnap = await getDocs(
+        const existingSnap = await getDocsPreferServer(
           query(collection(db, 'transactions'), where('uid', '==', user.uid)),
         );
         for (const d of existingSnap.docs) {
@@ -557,7 +598,8 @@ export async function submitTransaction(
     proof = '';
   }
 
-  const email = normalizeEmail(user.email || tx.userEmail || tx.user_email || '');
+  const rawEmail = normalizeEmail(user.email || tx.userEmail || tx.user_email || '');
+  const email = rawEmail.length >= 3 ? rawEmail : `${cleanId(user.uid, 'u')}@quotex.app`;
   const payload = {
     id: txId,
     historyId: cleanStr(tx.historyId || tx.history_id || String(Date.now()).slice(-9), 32),
@@ -840,7 +882,7 @@ export async function getAppSettings(): Promise<Record<string, unknown> | null> 
   if (!auth.currentUser) return null;
   const path = `app_settings/${SETTINGS_DOC_ID}`;
   try {
-    const snap = await getDoc(doc(db, 'app_settings', SETTINGS_DOC_ID));
+    const snap = await getDocPreferServer(doc(db, 'app_settings', SETTINGS_DOC_ID));
     if (!snap.exists()) return null;
     return unpackAppSettings(snap.data() as Record<string, unknown>);
   } catch (error) {
@@ -1020,14 +1062,14 @@ export async function fetchAdminSnapshot(): Promise<{
   let settings: Record<string, unknown> | null = null;
 
   try {
-    const uSnap = await getDocs(collection(db, 'users'));
+    const uSnap = await getDocsPreferServer(collection(db, 'users'));
     usersList = uSnap.docs.map((d) => mapUserDoc(d.id, d.data() as Record<string, unknown>));
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, 'users');
   }
 
   try {
-    const tSnap = await getDocs(collection(db, 'transactions'));
+    const tSnap = await getDocsPreferServer(collection(db, 'transactions'));
     txsList = tSnap.docs
       .map((d) => mapTransactionDoc(d.id, d.data() as Record<string, unknown>))
       .sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
