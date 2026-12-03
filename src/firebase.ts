@@ -14,7 +14,7 @@ import {
   getDocFromServer,
   getDocs,
   getDocsFromServer,
-  getFirestore,
+  initializeFirestore,
   onSnapshot,
   query,
   runTransaction,
@@ -33,7 +33,11 @@ import {
 import firebaseConfig from '../firebase-applet-config.json';
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const db = initializeFirestore(
+  app,
+  { experimentalAutoDetectLongPolling: true },
+  firebaseConfig.firestoreDatabaseId,
+);
 export const auth = getAuth(app);
 
 const googleProvider = new GoogleAuthProvider();
@@ -120,8 +124,11 @@ function isOfflineFirestoreError(error: unknown): boolean {
   const msg = (error instanceof Error ? error.message : String(error || '')).toLowerCase();
   return (
     code === 'unavailable' ||
+    code === 'deadline-exceeded' ||
     msg.includes('client is offline') ||
     msg.includes('failed to get document because the client is offline') ||
+    msg.includes('offline') ||
+    msg.includes('timeout') ||
     msg.includes('network')
   );
 }
@@ -311,7 +318,8 @@ export async function ensureUserDoc(
     if (snap.exists()) {
       return mapUserDoc(user.uid, snap.data() as Record<string, unknown>);
     }
-    const email = normalizeEmail(user.email || profileExtras.email || 'user@quotex.app');
+    const rawEmail = normalizeEmail(user.email || profileExtras.email || 'user@quotex.app');
+    const email = rawEmail.length >= 3 ? rawEmail : `${cleanId(user.uid, 'u')}@quotex.app`;
     const country = cleanStr(profileExtras.country || profileExtras.countryCode || 'BD', 12, 'BD').toUpperCase();
     const nickname = cleanStr(profileExtras.nickname || user.displayName || '', 40);
     const userId = cleanStr(profileExtras.userId || randomUserId(), 32);
@@ -594,7 +602,8 @@ export async function submitTransaction(
         ) / 100;
 
   let proof = String(tx.proofImage || '');
-  if (proof.length > 580_000) {
+  const proofByteLen = typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(proof).length : proof.length;
+  if (proof.length > 580_000 || proofByteLen > 580_000) {
     proof = '';
   }
 
@@ -635,6 +644,15 @@ export async function submitTransaction(
       updatedAt: Date.now(),
     });
   } catch (error) {
+    try {
+      const existingSnap = await getDocPreferServer(ref);
+      if (existingSnap.exists()) {
+        const existingData = existingSnap.data() as Record<string, unknown>;
+        if (String(existingData.uid || '') === user.uid) {
+          return mapTransactionDoc(txId, existingData);
+        }
+      }
+    } catch {}
     handleFirestoreError(error, OperationType.CREATE, path);
   }
 }

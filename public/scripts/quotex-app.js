@@ -735,10 +735,11 @@ async function _ensureUserServerSession(email, forceRefresh){
         }
       }
     }
-    if(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getIdToken){
-      var fsU=window.__qxFirestore.getCurrentUser();
-      if(fsU && fsU.email && (normalizeLoginEmail(fsU.email)===norm || window.__qxFirestore.isAdminUser())){
-        var idTok=await window.__qxFirestore.getIdToken(false);
+    var fsBridge=(typeof _waitForQxFirestoreAuthReady==='function') ? await _waitForQxFirestoreAuthReady(2500) : window.__qxFirestore;
+    if(fsBridge && fsBridge.getCurrentUser && fsBridge.getIdToken){
+      var fsU=fsBridge.getCurrentUser();
+      if(fsU && fsU.email && (normalizeLoginEmail(fsU.email)===norm || (fsBridge.isAdminUser && fsBridge.isAdminUser()))){
+        var idTok=await fsBridge.getIdToken(Boolean(forceRefresh));
         if(idTok){
           var fbEx=await _qxApi('/api/auth/firebase','POST',{
             idToken:idTok,
@@ -8291,13 +8292,14 @@ async function submitDeposit(methodId,methodName){
         new Promise(function(resolve){ setTimeout(function(){ resolve('timeout'); }, 15000); })
       ]);
       if(tx._serverRejectedError || raceRes === false){
-        console.error('[DEPOSIT] Request failed:', tx._serverRejectedError || 'Could not reach server or database');
+        var depErrMsg = tx._serverRejectedError || tx._fsError || (tx._srvError==='Authentication required' ? 'Session expired. Please sign in again (or continue with Google) and retry.' : tx._srvError) || 'Failed to submit deposit request. Please check your connection and try again.';
+        console.error('[DEPOSIT] Request failed:', { rejected: tx._serverRejectedError||'', fsError: tx._fsError||'', srvError: tx._srvError||'', raceRes: raceRes });
         S.transactions=(S.transactions||[]).filter(function(item){ return item && item.id!==depInternalId; });
         _savePaymentHistoryCache(userEmail,S.transactions);
         saveS();
         try{ if(typeof renderPaymentsPage==='function') renderPaymentsPage(); }catch(_e){}
         try{ if(typeof renderWithdrawalRecent==='function') renderWithdrawalRecent(); }catch(_e){}
-        toast(tx._serverRejectedError||'Failed to submit deposit request. Please check your connection and try again.','down');
+        toast(depErrMsg,'down');
         return;
       }
       if(tx._fsSynced !== true){
@@ -8576,7 +8578,8 @@ async function submitWithdrawal(methodId, methodName, cur){
       new Promise(function(resolve){ setTimeout(function(){ resolve('timeout'); }, 15000); })
     ]);
     if(tx._serverRejectedError || txOutcome === false){
-      console.error('[WITHDRAWAL] Request failed:', tx._serverRejectedError || 'Could not reach server or database');
+      var wdErrMsg = tx._serverRejectedError || tx._fsError || (tx._srvError==='Authentication required' ? 'Session expired. Please sign in again (or continue with Google) and retry.' : tx._srvError) || 'Failed to submit withdrawal request. Please check your connection and try again.';
+      console.error('[WITHDRAWAL] Request failed:', { rejected: tx._serverRejectedError||'', fsError: tx._fsError||'', srvError: tx._srvError||'', outcome: txOutcome });
       S.transactions = (S.transactions||[]).filter(function(item){ return item && item.id !== withdrawalInternalId; });
       _savePaymentHistoryCache(_wdEmail, S.transactions);
       S.bals.live = prevLiveBal;
@@ -8589,7 +8592,7 @@ async function submitWithdrawal(methodId, methodName, cur){
       _updateLocalUserRecord(_wdEmail, function(u){ u.liveBal = prevLiveBal; return u; });
       renderPaymentsPage();
       updateWithdrawalSection();
-      toast(tx._serverRejectedError || 'Failed to submit withdrawal request. Please check your connection and try again.', 'down');
+      toast(wdErrMsg, 'down');
       return;
     }
     if(tx._fsSynced !== true){
@@ -14599,7 +14602,15 @@ async function loginWithGoogle(){
       _updateAdmFbButton();
       if(user){
         var curEmail=normalizeLoginEmail(STORE.currentUserEmail||STORE.loggedIn||'');
-        if(curEmail && normalizeLoginEmail(user.email||'')===curEmail){
+        var fsUserEmail=normalizeLoginEmail(user.email||'');
+        if(fsUserEmail && (!_qxUserToken || (curEmail && curEmail===fsUserEmail))){
+          _ensureUserServerSession(curEmail||fsUserEmail, false).then(function(){
+            if(curEmail && fsUserEmail===curEmail){
+              setTimeout(function(){ _flushUnsyncedLocalTransactions(curEmail).catch(function(){}); }, 250);
+            }
+          }).catch(function(){});
+        }
+        if(curEmail && fsUserEmail===curEmail){
           _attachFirestoreUserListeners(curEmail);
           setTimeout(function(){ _flushUnsyncedLocalTransactions(curEmail).catch(function(){}); }, 250);
         }
@@ -16228,6 +16239,9 @@ async function sbSaveTxGlobal(tx){
     proofImage: tx.proofImage||'',
     remark: tx.remark||'', _srvSynced: false, _fsSynced: false, time:tx.time||'', created_at: createdIso, createdAt:createdAt
   };
+  delete tx._serverRejectedError;
+  delete tx._srvError;
+  delete tx._fsError;
   _saveGlobalLocalTx(row);
   var srvSaved = false;
   var fsSaved = false;
@@ -16246,6 +16260,7 @@ async function sbSaveTxGlobal(tx){
       }
       if(postRes.ok && postRes.data && postRes.data.ok){
         srvSaved = true;
+        delete tx._srvError;
         if(postRes.data.tx) latestRowPatch = Object.assign(latestRowPatch, postRes.data.tx);
         if(postRes.data.balance && email){
           _saveLocalUserBalance(email, postRes.data.balance.liveBal, postRes.data.balance.demoBal, postRes.data.balance.balanceUpdatedAt);
@@ -16257,8 +16272,13 @@ async function sbSaveTxGlobal(tx){
           S.bonusTurnoverDone = Number(postRes.data.turnover.done)||S.bonusTurnoverDone||0;
           S.bonusTurnoverStartedAt = Number(postRes.data.turnover.startedAt)||S.bonusTurnoverStartedAt||0;
         }
+      }else{
+        tx._srvError = String((postRes.isJson && postRes.data && postRes.data.error) || postRes.error || ('Server error (' + (postRes.status || 0) + ')')).slice(0, 140);
       }
-    }catch(_eSrvTx){ console.warn('[TX] server save warning:', _eSrvTx&&_eSrvTx.message||_eSrvTx); }
+    }catch(_eSrvTx){
+      tx._srvError = String((_eSrvTx&&_eSrvTx.message)||_eSrvTx||'Server request failed').slice(0, 140);
+      console.warn('[TX] server save warning:', _eSrvTx&&_eSrvTx.message||_eSrvTx);
+    }
   })();
 
   var fsTask = (async function(){
