@@ -137,7 +137,7 @@ service cloud.firestore {
         'txid', 'status', 'remark', 'proofImage', 'reviewedBy',
         'createdAt', 'updatedAt'
       ]) && data.keys().hasOnly([
-        'id', 'historyId', 'uid', 'userEmail', 'userId', 'type', 'method', 'methodId',
+        'id', 'historyId', 'uid', 'email', 'userEmail', 'userId', 'type', 'method', 'methodId',
         'amount', 'bonusAmount', 'creditedTotal', 'bonusCode', 'bonusName', 'bonusMode', 'bonusValue',
         'txid', 'transactionId', 'account', 'accountLabel', 'status', 'remark', 'proofImage', 'proofUrl', 'reviewedBy',
         'createdAt', 'updatedAt'
@@ -145,6 +145,7 @@ service cloud.firestore {
       && isValidId(data.id)
       && data.historyId is string && data.historyId.size() <= 32
       && isValidId(data.uid)
+      && (!('email' in data) || (data.email is string && data.email.size() >= 3 && data.email.size() <= 160))
       && data.userEmail is string && data.userEmail.size() >= 3 && data.userEmail.size() <= 160
       && data.userId is string && data.userId.size() <= 32
       && data.type == 'deposit'
@@ -176,13 +177,14 @@ service cloud.firestore {
         'amount', 'account', 'accountLabel', 'status', 'remark', 'reviewedBy',
         'createdAt', 'updatedAt'
       ]) && data.keys().hasOnly([
-        'id', 'historyId', 'uid', 'userEmail', 'userId', 'type', 'method', 'methodId',
+        'id', 'historyId', 'uid', 'email', 'userEmail', 'userId', 'type', 'method', 'methodId',
         'amount', 'account', 'accountLabel', 'status', 'remark', 'reviewedBy',
         'createdAt', 'updatedAt'
       ])
       && isValidId(data.id)
       && data.historyId is string && data.historyId.size() <= 32
       && isValidId(data.uid)
+      && (!('email' in data) || (data.email is string && data.email.size() >= 3 && data.email.size() <= 160))
       && data.userEmail is string && data.userEmail.size() >= 3 && data.userEmail.size() <= 160
       && data.userId is string && data.userId.size() <= 32
       && data.type == 'withdrawal'
@@ -358,9 +360,9 @@ service cloud.firestore {
         && isOwner(userId)
         && isValidUserDoc(incoming())
         && incoming().uid == request.auth.uid
-        && userRole(incoming()) == 'user'
+        && 'role' in incoming() && incoming().role == 'user'
         && incoming().liveBal == 0
-        && incoming().demoBal >= 0 && incoming().demoBal <= 100000
+        && incoming().demoBal == 10000
         && incoming().hadDeposit == false
         && userTurnoverReq(incoming()) == 0
         && userTurnoverDone(incoming()) == 0
@@ -670,7 +672,7 @@ service cloud.firestore {
 
     // ── /admins/{adminUid} ──
     match /admins/{adminUid} {
-      allow get: if isVerifiedSignedIn() && isValidId(adminUid) && (isOwner(adminUid) || isAdmin());
+      allow get: if isSignedIn() && isValidId(adminUid) && (isOwner(adminUid) || isAdmin());
       allow list: if isAdmin();
       allow create, update: if isAdmin()
         && isValidId(adminUid)

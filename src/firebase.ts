@@ -485,7 +485,7 @@ export async function ensureUserDoc(
     const country = cleanStr(profileExtras.country || profileExtras.countryCode || 'BD', 12, 'BD').toUpperCase();
     const nickname = cleanStr(profileExtras.nickname || user.displayName || '', 40);
     const userId = cleanStr(profileExtras.userId || randomUserId(), 32);
-    const demoBal = cleanNum(profileExtras.demoBal, 0, 100_000, 10000);
+    const demoBal = 10000;
     const referralCode = await allocateUniqueReferralCode(user.uid, profileExtras.referralCode);
 
     let referredBy = cleanStr(profileExtras.referredBy || '', 128);
@@ -673,7 +673,7 @@ function mapTransactionDoc(
 ): FsTransactionRecord {
   const createdMs = toEpochMs(raw.createdAt) || Date.now();
   const updatedMs = toEpochMs(raw.updatedAt) || createdMs;
-  const email = normalizeEmail(raw.userEmail || raw.user_email || '');
+  const email = normalizeEmail(raw.userEmail || raw.email || raw.user_email || '');
   const uid = String(raw.uid || '');
   const amount = cleanNum(raw.amount, 0, 100_000_000, 0);
   const bonusAmount = cleanNum(raw.bonusAmount ?? raw.bonus_amount, 0, 10_000_000, 0);
@@ -867,6 +867,7 @@ export async function submitDeposit(tx: Record<string, unknown>): Promise<FsTran
     id: txId,
     historyId: cleanStr(tx.historyId || tx.history_id || String(Date.now()).slice(-9), 32),
     uid: cleanId(user.uid, 'U'),
+    email: cleanStr(email, 160),
     userEmail: cleanStr(email, 160),
     userId: cleanStr(tx.userId || tx.user_id || userDoc?.userId || '', 32),
     type: 'deposit',
@@ -979,6 +980,7 @@ export async function submitWithdrawal(tx: Record<string, unknown>): Promise<FsT
     id: txId,
     historyId: cleanStr(tx.historyId || tx.history_id || String(Date.now()).slice(-9), 32),
     uid: cleanId(user.uid, 'U'),
+    email: cleanStr(email, 160),
     userEmail: cleanStr(email, 160),
     userId: cleanStr(tx.userId || tx.user_id || userDoc?.userId || '', 32),
     type: 'withdrawal',
@@ -2080,13 +2082,19 @@ export async function registerWithEmail(
   isAdmin: boolean;
 }> {
   const email = normalizeEmail(emailRaw);
+  let createdUser: User | null = null;
   try {
     await applyAuthPersistence(remember);
     const cred = await createUserWithEmailAndPassword(auth, email, password);
+    createdUser = cred.user;
     const userDoc = await ensureUserDoc(cred.user, { ...profileExtras, email: cred.user.email || email });
     const isAdmin = await checkIsAdminUser();
     return { user: cred.user, userDoc, isAdmin };
   } catch (err) {
+    if (createdUser) {
+      await createdUser.delete().catch(() => {});
+      await signOut(auth).catch(() => {});
+    }
     const e = err as { code?: string; message?: string };
     console.error(e?.code || 'auth/register-error', e?.message || err);
     throw err;

@@ -435,10 +435,6 @@ function loadStore(){
     }catch(e){}
     if(base.selectedAsset && !data.selectedAsset) data.selectedAsset = base.selectedAsset;
     if(base.selectedAssetTab && !data.selectedAssetTab) data.selectedAssetTab = base.selectedAssetTab;
-    if(!data.loggedIn && _savedAuthEmail){
-      data.loggedIn = _savedAuthEmail;
-      data.currentUserEmail = _savedAuthEmail;
-    }
     return data;
   }catch(e){return {};}
 }
@@ -11232,7 +11228,16 @@ function _formatFirebaseAuthError(err, fallbackMsg){
     return 'Too many attempts. Please wait and try again ('+code+').';
   }
   if(code==='auth/operation-not-allowed'){
-    return 'Email/Password sign-in is disabled in Firebase Console ('+code+').';
+    return 'Email/Password sign-in is not enabled in Firebase Console.';
+  }
+  if(code==='auth/unauthorized-domain'){
+    return 'This domain is not in Firebase Authorized domains.';
+  }
+  if(code==='auth/weak-password'){
+    return 'Password must be at least 6 characters ('+code+').';
+  }
+  if(code==='auth/network-request-failed'){
+    return 'Network error. Check your internet connection and try again ('+code+').';
   }
   return (code ? code + ': ' : '') + (raw || fallbackMsg || 'Authentication failed.');
 }
@@ -11332,6 +11337,8 @@ async function doLogin(){
     STORE.loggedIn=email;
     STORE.blocked=loginBlocked;
     if(uDoc.referralCode) STORE.referralCode=uDoc.referralCode;
+    if(Number(uDoc.lastDepositRequestAtMs)>0) window._lastDepSubmitAt=Math.max(Number(window._lastDepSubmitAt)||0, Number(uDoc.lastDepositRequestAtMs));
+    if(Number(uDoc.lastWithdrawalRequestAtMs)>0) window._lastWitSubmitAt=Math.max(Number(window._lastWitSubmitAt)||0, Number(uDoc.lastWithdrawalRequestAtMs));
     setAuthStatus(errEl, '');
     afterLogin(email);
     _attachFirestoreUserListeners(email);
@@ -11414,35 +11421,22 @@ async function applyReferralCode(ev){
   if(!code){_referralFeedback('Enter a referral code first.',false);return;}
   try{
     var curEmail=normalizeLoginEmail((document.getElementById('reg-email')||{}).value||'');
+    if(window.__qxFirestore && window.__qxFirestore.validateReferralCode){
+      var fsChk=await window.__qxFirestore.validateReferralCode(code, window.__qxFirestore.getCurrentUser()?.uid||'');
+      if(fsChk && fsChk.valid){
+        _referralAppliedCode=fsChk.code;
+        try{ localStorage.setItem('qx_pending_ref_code', fsChk.code); }catch(_e){}
+        _referralFeedback('Referral code applied! Referrer gets $2 pending bonus after your first $10+ deposit.',true);
+        return;
+      }
+      if(fsChk && fsChk.error){ _referralFeedback(fsChk.error,false); return; }
+    }
     var srvRef=await _qxApi('/api/referral/apply','POST',{code:code,email:curEmail},false);
     if(srvRef.ok && srvRef.data && srvRef.data.ok){
       _referralAppliedCode=code;
       try{ localStorage.setItem('qx_pending_ref_code', code); }catch(_e){}
       _referralFeedback('Referral code applied! Referrer gets $2 pending bonus after your first $10+ deposit.',true);
       return;
-    }
-    if(srvRef.isJson && srvRef.status>=400 && srvRef.status<500 && srvRef.data && typeof srvRef.data.error==='string' && srvRef.data.error.trim()){
-      if(window.__qxFirestore && window.__qxFirestore.validateReferralCode){
-        var fsChk=await window.__qxFirestore.validateReferralCode(code, window.__qxFirestore.getCurrentUser()?.uid||'');
-        if(fsChk && fsChk.valid){
-          _referralAppliedCode=fsChk.code;
-          try{ localStorage.setItem('qx_pending_ref_code', fsChk.code); }catch(_e){}
-          _referralFeedback('Referral code applied! Referrer gets $2 pending bonus after your first $10+ deposit.',true);
-          return;
-        }
-      }
-      _referralFeedback(srvRef.data.error||'Referral code not found.',false);
-      return;
-    }
-    if(window.__qxFirestore && window.__qxFirestore.validateReferralCode){
-      var fsChk2=await window.__qxFirestore.validateReferralCode(code, window.__qxFirestore.getCurrentUser()?.uid||'');
-      if(fsChk2 && fsChk2.valid){
-        _referralAppliedCode=fsChk2.code;
-        try{ localStorage.setItem('qx_pending_ref_code', fsChk2.code); }catch(_e){}
-        _referralFeedback('Referral code applied! Referrer gets $2 pending bonus after your first $10+ deposit.',true);
-        return;
-      }
-      if(fsChk2 && fsChk2.error){ _referralFeedback(fsChk2.error,false); return; }
     }
     var localOwner=(getUsers()||[]).find(function(u){ return _cleanReferralCode(u.referralCode||'')===code; });
     if(!localOwner){ _referralFeedback('Referral code not found.',false); return; }
@@ -11477,48 +11471,24 @@ async function _reserveReferralCode(email){
 async function _ensureMyReferralCode(email){
   email=normalizeLoginEmail(email||'');
   if(!email) return '';
-  var localUser=null;
-  try{ localUser=(getUsers()||[]).find(function(u){return normalizeLoginEmail(u.email||'')===email;})||null; }catch(_eLocalRef){}
-  var alive=false;
-  try{ alive=await _probeFirebaseRtdb(3000); }catch(_eReadyReferral){}
-  if(!alive || !fbDb){
-    var localCode=_cleanReferralCode((localUser&&localUser.referralCode)||STORE.referralCode||'') || _randomReferralCode();
-    STORE.referralCode=localCode;
-    try{
-      if(localUser && !localUser.referralCode){
-        var all=getUsers()||[];
-        all=all.map(function(u){return normalizeLoginEmail(u.email||'')===email?Object.assign({},u,{referralCode:localCode}):u;});
-        saveUsers(all);
+  if(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.ensureUserDoc){
+    var fsCur=window.__qxFirestore.getCurrentUser();
+    if(fsCur && fsCur.uid){
+      try{
+        var uDoc=await window.__qxFirestore.ensureUserDoc(fsCur, { email: email });
+        if(uDoc && uDoc.referralCode){
+          STORE.referralCode=_cleanReferralCode(uDoc.referralCode);
+          _updateReferralLinkDom(STORE.referralCode);
+          return STORE.referralCode;
+        }
+      }catch(eFsRef){
+        console.error(eFsRef?.code || 'referral/ensure-code', eFsRef?.message || eFsRef);
       }
-    }catch(_eSaveLocalOnlyRef){}
-    _updateReferralLinkDom(localCode);
-    return localCode;
+    }
   }
-  var key=uKey(email), userRef=fbDb.ref('qx_users/'+key), dataRef=fbDb.ref('qx_users_data/'+key);
-  var pair=await _fbWithTimeout(Promise.all([userRef.get(),dataRef.get()]), 4000);
-  var user=pair[0].val()||{}, payload=((pair[1].val()||{}).payload)||{};
-  var code=_cleanReferralCode(user.referralCode||payload.referralCode||(localUser&&localUser.referralCode)||'');
-  if(code){
-    var mapRef=fbDb.ref('qx_referral_codes/'+code);
-    var mapResult=await _fbWithTimeout(mapRef.transaction(function(cur){
-      if(cur) return cur;
-      return {email:email,userKey:key,createdAt:Date.now()};
-    }), 3500);
-    var mapVal=mapResult&&mapResult.snapshot&&mapResult.snapshot.val?mapResult.snapshot.val():null;
-    if(mapVal&&normalizeLoginEmail(mapVal.email||'')!==email){ code=''; }
-  }
-  if(!code) code=await _reserveReferralCode(email);
-  var updates={};
-  updates['qx_users/'+key+'/referralCode']=code;
-  updates['qx_users_data/'+key+'/payload/referralCode']=code;
-  updates['qx_users_data/'+key+'/referralCode']=code;
-  await _fbWithTimeout(fbDb.ref().update(updates), 4000);
-  STORE.referralCode=code;
-  try{
-    if(localUser){ localUser.referralCode=code; var all2=getUsers()||[]; all2=all2.map(function(u){return normalizeLoginEmail(u.email||'')===email?Object.assign({},u,{referralCode:code}):u;}); saveUsers(all2); }
-  }catch(_eSaveLocalReferral){}
-  _updateReferralLinkDom(code);
-  return code;
+  var fallbackCode=_cleanReferralCode(STORE.referralCode||'') || '';
+  if(fallbackCode) _updateReferralLinkDom(fallbackCode);
+  return fallbackCode;
 }
 function _updateReferralLinkDom(code){
   var disp=document.getElementById('my-referral-code');
@@ -11565,19 +11535,24 @@ async function refreshMyReferralStats(){
       referralBonusEarned:Number(STORE.referralBonusEarned)||0
     };
     _applyReferralStatsToDom(stats);
-    var srv=await _qxApi('/api/referral/stats','GET',null,false,8000);
-    if(srv && srv.ok && srv.data && srv.data.ok){
-      stats.referralCode=srv.data.referralCode||stats.referralCode;
-      stats.referralCount=Math.max(stats.referralCount, Number(srv.data.referralCount)||0);
-      stats.qualifyingReferralCount=Math.max(stats.qualifyingReferralCount, Number(srv.data.qualifyingReferralCount)||0);
-      stats.referralBonusPending=Math.max(stats.referralBonusPending, Number(srv.data.referralBonusPending)||0);
-      stats.referralBonusEarned=Math.max(stats.referralBonusEarned, Number(srv.data.referralBonusEarned)||0);
-    }
-    if(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser() && window.__qxFirestore.fetchUserReferrals){
-      var fsRef=await window.__qxFirestore.fetchUserReferrals();
-      if(fsRef){
-        stats.referralCount=Math.max(stats.referralCount, Number(fsRef.totalRegistered)||0);
-        stats.qualifyingReferralCount=Math.max(stats.qualifyingReferralCount, Number(fsRef.qualifyingCount)||0);
+    if(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser()){
+      var fsUser=window.__qxFirestore.getCurrentUser();
+      if(!stats.referralCode && window.__qxFirestore.ensureUserDoc){
+        var uDoc=await window.__qxFirestore.ensureUserDoc(fsUser, { email: email });
+        if(uDoc){
+          if(uDoc.referralCode) stats.referralCode=uDoc.referralCode;
+          stats.referralBonusPending=Math.max(stats.referralBonusPending, Number(uDoc.referralBonusPending)||0);
+          stats.referralBonusEarned=Math.max(stats.referralBonusEarned, Number(uDoc.referralBonusEarned)||0);
+        }
+      }
+      if(window.__qxFirestore.fetchUserReferrals){
+        var fsRef=await window.__qxFirestore.fetchUserReferrals();
+        if(fsRef){
+          stats.referralCount=Math.max(stats.referralCount, Number(fsRef.totalRegistered)||0);
+          stats.qualifyingReferralCount=Math.max(stats.qualifyingReferralCount, Number(fsRef.qualifyingCount)||0);
+          STORE.referralCount=stats.referralCount;
+          STORE.qualifyingReferralCount=stats.qualifyingReferralCount;
+        }
       }
     }
     _applyReferralStatsToDom(stats);
@@ -14299,8 +14274,14 @@ function _attachFirestoreUserListeners(email){
         STORE.referralCode=uDoc.referralCode;
         _updateReferralLinkDom(uDoc.referralCode);
       }
-      STORE.referralCount=Number(uDoc.referralCount)||0;
-      STORE.qualifyingReferralCount=Number(uDoc.qualifyingReferralCount)||0;
+      if(Number(uDoc.lastDepositRequestAtMs)>0){
+        window._lastDepSubmitAt=Math.max(Number(window._lastDepSubmitAt)||0, Number(uDoc.lastDepositRequestAtMs));
+      }
+      if(Number(uDoc.lastWithdrawalRequestAtMs)>0){
+        window._lastWitSubmitAt=Math.max(Number(window._lastWitSubmitAt)||0, Number(uDoc.lastWithdrawalRequestAtMs));
+      }
+      STORE.referralCount=Math.max(Number(STORE.referralCount)||0, Number(uDoc.referralCount)||0);
+      STORE.qualifyingReferralCount=Math.max(Number(STORE.qualifyingReferralCount)||0, Number(uDoc.qualifyingReferralCount)||0);
       STORE.referralBonusPending=Number(uDoc.referralBonusPending)||0;
       STORE.referralBonusEarned=Number(uDoc.referralBonusEarned)||0;
       if(typeof _applyReferralStatsToDom==='function'){
@@ -14311,6 +14292,23 @@ function _attachFirestoreUserListeners(email){
           referralBonusPending:STORE.referralBonusPending,
           referralBonusEarned:STORE.referralBonusEarned
         });
+      }
+      if(bridge.fetchUserReferrals && !window._fsRefFetchedUid){
+        window._fsRefFetchedUid=cur.uid;
+        bridge.fetchUserReferrals(cur.uid).then(function(fsRef){
+          if(!fsRef) return;
+          STORE.referralCount=Math.max(Number(STORE.referralCount)||0, Number(fsRef.totalRegistered)||0);
+          STORE.qualifyingReferralCount=Math.max(Number(STORE.qualifyingReferralCount)||0, Number(fsRef.qualifyingCount)||0);
+          if(typeof _applyReferralStatsToDom==='function'){
+            _applyReferralStatsToDom({
+              referralCode:STORE.referralCode||'',
+              referralCount:STORE.referralCount,
+              qualifyingReferralCount:STORE.qualifyingReferralCount,
+              referralBonusPending:STORE.referralBonusPending,
+              referralBonusEarned:STORE.referralBonusEarned
+            });
+          }
+        }).catch(function(e){ console.error(e?.code || 'referral/fetch-error', e?.message || e); });
       }
     });
   }catch(_eProf){}
@@ -14436,6 +14434,8 @@ async function loginWithGoogle(){
     STORE.currentUserEmail=email;
     STORE.loggedIn=email;
     STORE.blocked=gBlocked;
+    if(Number(uDoc.lastDepositRequestAtMs)>0) window._lastDepSubmitAt=Math.max(Number(window._lastDepSubmitAt)||0, Number(uDoc.lastDepositRequestAtMs));
+    if(Number(uDoc.lastWithdrawalRequestAtMs)>0) window._lastWitSubmitAt=Math.max(Number(window._lastWitSubmitAt)||0, Number(uDoc.lastWithdrawalRequestAtMs));
     if(typeof setAuthStatus==='function') setAuthStatus(errEl, '');
     afterLogin(email);
     _attachFirestoreUserListeners(email);
@@ -14480,6 +14480,8 @@ async function loginWithGoogle(){
                 STORE.liveBal=Number(uDoc.liveBal)||0;
                 STORE.demoBal=Number.isFinite(Number(uDoc.demoBal))?Number(uDoc.demoBal):10000;
                 if(uDoc.referralCode) STORE.referralCode=uDoc.referralCode;
+                if(Number(uDoc.lastDepositRequestAtMs)>0) window._lastDepSubmitAt=Math.max(Number(window._lastDepSubmitAt)||0, Number(uDoc.lastDepositRequestAtMs));
+                if(Number(uDoc.lastWithdrawalRequestAtMs)>0) window._lastWitSubmitAt=Math.max(Number(window._lastWitSubmitAt)||0, Number(uDoc.lastWithdrawalRequestAtMs));
               }
               STORE.currentUserEmail=fsUserEmail;
               STORE.loggedIn=fsUserEmail;
@@ -14550,19 +14552,7 @@ let _fbReadyPromise = null;
 let _fbReadyResolve = null;
 let _fbSdkLoadPromise = null;
 function _ensureFirebaseReady(timeoutMs){
-  if(fbDb) return Promise.resolve(true);
-  if(!_fbReadyPromise){
-    _fbReadyPromise = new Promise(function(resolve){ _fbReadyResolve = resolve; });
-  }
-  // Initialize on demand too: referral Apply may be tapped before window-load.
-  try{
-    sbLoadSDK(function(){
-      try{ if(!fbDb) sbConnect(getFbCfg()); }catch(e){ console.warn('[FB] connect failed:',e&&e.message||e); }
-      if(fbDb && _fbReadyResolve){ try{_fbReadyResolve(true);}catch(e){} _fbReadyResolve=null; }
-    });
-  }catch(e){ console.warn('[FB] SDK initialization failed:',e&&e.message||e); }
-  var max=Number(timeoutMs)||12000;
-  return Promise.race([_fbReadyPromise, new Promise(function(resolve){ setTimeout(function(){ resolve(!!fbDb); }, max); })]).then(function(ready){return !!ready && !!fbDb;});
+  return Promise.resolve(false);
 }
 
 function sbLoadSDK(cb){
@@ -16370,13 +16360,6 @@ async function fbLoginUser(email, passHash){
 window.addEventListener('load', function(){
   try{ applyGlobalAppLogo((S&&S.adm&&S.adm.appLogo)||''); }catch(e){}
   sbLoadAdminSettings().catch(function(){});
-  sbLoadSDK(function(){
-    var cfg = getFbCfg();
-    if(cfg.databaseURL && cfg.apiKey){
-      sbConnect(cfg);
-      setTimeout(function(){ if(_lastAdminSync===0) sbLoadAdminSettings(); }, 3000);
-    }
-  });
 });
 
 console.log('✅ Firebase module loaded');
@@ -16986,7 +16969,6 @@ document.addEventListener('keydown',function(e){if(e.key==='Escape'){try{closeDe
     var email='';
     try{if(typeof STORE!=='undefined'&&STORE) email=String(STORE.currentUserEmail||STORE.loggedIn||'');}catch(e){}
     if(!email){try{var base=JSON.parse(localStorage.getItem('qx_store')||'{}');email=String(base.loggedIn||base.currentUserEmail||'');}catch(e){}}
-    if(!email){try{var auth=JSON.parse(localStorage.getItem('qx_logged_in')||'null');email=String(auth&&auth.email||'');}catch(e){}}
     email=email.trim().toLowerCase();
     return email ? email.replace(/[^a-z0-9]/g,'_') : 'guest';
   }
@@ -17125,20 +17107,30 @@ document.addEventListener('keydown',function(e){if(e.key==='Escape'){try{closeDe
 (function(){
   var overlay=document.getElementById('qx-refresh-skeleton');
   if(!overlay)return;
-  var isLoggedIn=false;
-  try{ isLoggedIn=!!(typeof STORE!=='undefined' && STORE && (STORE.loggedIn || STORE.currentUserEmail)); }catch(_e){}
-  var hide=function(){
-    var delay=isLoggedIn?600:0;
+  var hidden=false;
+  var removeOverlay=function(delayMs){
+    if(hidden) return;
+    hidden=true;
     window.setTimeout(function(){
-      overlay.classList.add('qx-skeleton-hide');
-      window.setTimeout(function(){if(overlay&&overlay.parentNode)overlay.parentNode.removeChild(overlay);},260);
-    },delay);
+      if(overlay){
+        overlay.classList.add('qx-skeleton-hide');
+        window.setTimeout(function(){if(overlay&&overlay.parentNode)overlay.parentNode.removeChild(overlay);},260);
+      }
+    }, Math.max(0, Number(delayMs)||0));
   };
-  if(document.readyState==='complete' || !isLoggedIn)hide();
-  else window.addEventListener('load',hide,{once:true});
-  window.setTimeout(function(){
-    if(overlay&&overlay.parentNode){overlay.classList.add('qx-skeleton-hide');window.setTimeout(function(){if(overlay&&overlay.parentNode)overlay.parentNode.removeChild(overlay);},260);}
-  },2500);
+  var waitAuthAndHide=function(){
+    if(typeof _waitForQxFirestoreAuthReady==='function'){
+      _waitForQxFirestoreAuthReady(5000).then(function(bridge){
+        var signedIn=Boolean(bridge && bridge.getCurrentUser && bridge.getCurrentUser());
+        removeOverlay(signedIn?220:40);
+      }).catch(function(){ removeOverlay(40); });
+    }else{
+      removeOverlay(150);
+    }
+  };
+  if(document.readyState==='complete') waitAuthAndHide();
+  else window.addEventListener('load',waitAuthAndHide,{once:true});
+  window.setTimeout(function(){ removeOverlay(0); },5500);
 })();
 
 
