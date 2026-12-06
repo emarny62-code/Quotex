@@ -40,6 +40,7 @@ service cloud.firestore {
     function isAdmin() {
       return isVerifiedSignedIn() && (
         request.auth.token.email == 'emarny62@gmail.com' ||
+        request.auth.token.admin == true ||
         exists(/databases/$(database)/documents/admins/$(request.auth.uid))
       );
     }
@@ -56,6 +57,30 @@ service cloud.firestore {
       return 'bonusTurnoverStartedAt' in d ? d.bonusTurnoverStartedAt : 0;
     }
 
+    function userRole(d) {
+      return 'role' in d ? d.role : 'user';
+    }
+
+    function userReferredBy(d) {
+      return 'referredBy' in d ? d.referredBy : '';
+    }
+
+    function userReferralCount(d) {
+      return 'referralCount' in d ? d.referralCount : 0;
+    }
+
+    function userQualReferralCount(d) {
+      return 'qualifyingReferralCount' in d ? d.qualifyingReferralCount : 0;
+    }
+
+    function userRefBonusPending(d) {
+      return 'referralBonusPending' in d ? d.referralBonusPending : 0;
+    }
+
+    function userRefBonusEarned(d) {
+      return 'referralBonusEarned' in d ? d.referralBonusEarned : 0;
+    }
+
     // ── Entity Validation Blueprints ──
     function isValidUserDoc(data) {
       return data.keys().hasAll([
@@ -64,9 +89,11 @@ service cloud.firestore {
         'status', 'blocked', 'banned', 'removed', 'referralCode', 'referredByEmail',
         'createdAt', 'updatedAt'
       ]) && data.keys().hasOnly([
-        'uid', 'email', 'userId', 'nickname', 'country', 'countryCode',
+        'uid', 'email', 'userId', 'nickname', 'country', 'countryCode', 'role',
         'liveBal', 'demoBal', 'hadDeposit', 'verified', 'selfieVerified',
-        'status', 'blocked', 'banned', 'removed', 'referralCode', 'referredByEmail',
+        'status', 'blocked', 'banned', 'removed',
+        'referralCode', 'referredBy', 'referredByEmail',
+        'referralCount', 'qualifyingReferralCount', 'referralBonusPending', 'referralBonusEarned',
         'bonusTurnoverRequired', 'bonusTurnoverDone', 'bonusTurnoverStartedAt',
         'createdAt', 'updatedAt'
       ])
@@ -76,6 +103,7 @@ service cloud.firestore {
       && data.nickname is string && data.nickname.size() <= 40
       && data.country is string && data.country.size() <= 12
       && data.countryCode is string && data.countryCode.size() <= 12
+      && (!('role' in data) || (data.role is string && data.role.size() <= 16 && data.role in ['user', 'admin']))
       && data.liveBal is number && data.liveBal >= 0 && data.liveBal <= 100000000
       && data.demoBal is number && data.demoBal >= 0 && data.demoBal <= 100000000
       && data.hadDeposit is bool
@@ -86,10 +114,81 @@ service cloud.firestore {
       && data.banned is bool
       && data.removed is bool
       && data.referralCode is string && data.referralCode.size() <= 32
+      && (!('referredBy' in data) || (data.referredBy is string && data.referredBy.size() <= 128))
       && data.referredByEmail is string && data.referredByEmail.size() <= 160
+      && (!('referralCount' in data) || (data.referralCount is number && data.referralCount >= 0 && data.referralCount <= 1000000))
+      && (!('qualifyingReferralCount' in data) || (data.qualifyingReferralCount is number && data.qualifyingReferralCount >= 0 && data.qualifyingReferralCount <= 1000000))
+      && (!('referralBonusPending' in data) || (data.referralBonusPending is number && data.referralBonusPending >= 0 && data.referralBonusPending <= 1000000))
+      && (!('referralBonusEarned' in data) || (data.referralBonusEarned is number && data.referralBonusEarned >= 0 && data.referralBonusEarned <= 1000000))
       && (!('bonusTurnoverRequired' in data) || (data.bonusTurnoverRequired is number && data.bonusTurnoverRequired >= 0 && data.bonusTurnoverRequired <= 1000000))
       && (!('bonusTurnoverDone' in data) || (data.bonusTurnoverDone is number && data.bonusTurnoverDone >= 0 && data.bonusTurnoverDone <= 100000000))
       && (!('bonusTurnoverStartedAt' in data) || (data.bonusTurnoverStartedAt is number && data.bonusTurnoverStartedAt >= 0))
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidDepositDoc(data) {
+      return data.keys().hasAll([
+        'id', 'historyId', 'uid', 'userEmail', 'userId', 'type', 'method', 'methodId',
+        'amount', 'bonusAmount', 'creditedTotal', 'bonusCode', 'bonusName', 'bonusMode', 'bonusValue',
+        'txid', 'status', 'remark', 'proofImage', 'reviewedBy',
+        'createdAt', 'updatedAt'
+      ]) && data.keys().hasOnly([
+        'id', 'historyId', 'uid', 'userEmail', 'userId', 'type', 'method', 'methodId',
+        'amount', 'bonusAmount', 'creditedTotal', 'bonusCode', 'bonusName', 'bonusMode', 'bonusValue',
+        'txid', 'account', 'accountLabel', 'status', 'remark', 'proofImage', 'reviewedBy',
+        'createdAt', 'updatedAt'
+      ])
+      && isValidId(data.id)
+      && data.historyId is string && data.historyId.size() <= 32
+      && isValidId(data.uid)
+      && data.userEmail is string && data.userEmail.size() >= 3 && data.userEmail.size() <= 160
+      && data.userId is string && data.userId.size() <= 32
+      && data.type == 'deposit'
+      && data.method is string && data.method.size() >= 1 && data.method.size() <= 64
+      && data.methodId is string && data.methodId.size() <= 64
+      && data.amount is number && data.amount > 0 && data.amount <= 10000000
+      && data.bonusAmount is number && data.bonusAmount >= 0 && data.bonusAmount <= 10000000
+      && data.creditedTotal is number && data.creditedTotal >= 0 && data.creditedTotal <= 20000000
+      && data.bonusCode is string && data.bonusCode.size() <= 64
+      && data.bonusName is string && data.bonusName.size() <= 80
+      && data.bonusMode is string && data.bonusMode.size() <= 16
+      && data.bonusValue is number && data.bonusValue >= 0 && data.bonusValue <= 1000
+      && data.txid is string && data.txid.size() >= 1 && data.txid.size() <= 100
+      && (!('account' in data) || (data.account is string && data.account.size() <= 64))
+      && (!('accountLabel' in data) || (data.accountLabel is string && data.accountLabel.size() <= 80))
+      && data.status is string && data.status.size() <= 16 && data.status in ['pending', 'approved', 'rejected']
+      && data.remark is string && data.remark.size() <= 250
+      && data.proofImage is string && data.proofImage.size() <= 600000
+      && data.reviewedBy is string && data.reviewedBy.size() <= 120
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidWithdrawalDoc(data) {
+      return data.keys().hasAll([
+        'id', 'historyId', 'uid', 'userEmail', 'userId', 'type', 'method', 'methodId',
+        'amount', 'account', 'accountLabel', 'status', 'remark', 'reviewedBy',
+        'createdAt', 'updatedAt'
+      ]) && data.keys().hasOnly([
+        'id', 'historyId', 'uid', 'userEmail', 'userId', 'type', 'method', 'methodId',
+        'amount', 'account', 'accountLabel', 'status', 'remark', 'reviewedBy',
+        'createdAt', 'updatedAt'
+      ])
+      && isValidId(data.id)
+      && data.historyId is string && data.historyId.size() <= 32
+      && isValidId(data.uid)
+      && data.userEmail is string && data.userEmail.size() >= 3 && data.userEmail.size() <= 160
+      && data.userId is string && data.userId.size() <= 32
+      && data.type == 'withdrawal'
+      && data.method is string && data.method.size() >= 1 && data.method.size() <= 64
+      && data.methodId is string && data.methodId.size() <= 64
+      && data.amount is number && data.amount > 0 && data.amount <= 10000000
+      && data.account is string && data.account.size() >= 1 && data.account.size() <= 120
+      && data.accountLabel is string && data.accountLabel.size() <= 80
+      && data.status is string && data.status.size() <= 16 && data.status in ['pending', 'approved', 'rejected']
+      && data.remark is string && data.remark.size() <= 250
+      && data.reviewedBy is string && data.reviewedBy.size() <= 120
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
     }
@@ -111,7 +210,7 @@ service cloud.firestore {
       && isValidId(data.uid)
       && data.userEmail is string && data.userEmail.size() >= 3 && data.userEmail.size() <= 160
       && data.userId is string && data.userId.size() <= 32
-      && data.type is string && data.type.size() <= 16 && data.type in ['deposit', 'withdrawal', 'bonus']
+      && data.type is string && data.type.size() <= 24 && data.type in ['deposit', 'withdrawal', 'bonus']
       && data.method is string && data.method.size() <= 64
       && data.methodId is string && data.methodId.size() <= 64
       && data.amount is number && data.amount > 0 && data.amount <= 10000000
@@ -122,8 +221,8 @@ service cloud.firestore {
       && data.bonusMode is string && data.bonusMode.size() <= 16
       && data.bonusValue is number && data.bonusValue >= 0 && data.bonusValue <= 1000
       && data.txid is string && data.txid.size() <= 100
-      && data.account is string && data.account.size() <= 40
-      && data.accountLabel is string && data.accountLabel.size() <= 60
+      && data.account is string && data.account.size() <= 120
+      && data.accountLabel is string && data.accountLabel.size() <= 80
       && data.status is string && data.status.size() <= 16 && data.status in ['pending', 'approved', 'rejected']
       && data.remark is string && data.remark.size() <= 250
       && data.proofImage is string && data.proofImage.size() <= 600000
@@ -132,31 +231,78 @@ service cloud.firestore {
       && data.updatedAt is timestamp;
     }
 
+    function isValidLedgerEntryDoc(data) {
+      return data.keys().hasAll([
+        'id', 'uid', 'type', 'amount', 'balanceBefore', 'balanceAfter', 'referenceId', 'createdAt'
+      ]) && data.keys().hasOnly([
+        'id', 'uid', 'userEmail', 'type', 'amount', 'balanceBefore', 'balanceAfter',
+        'referenceId', 'status', 'remark', 'method', 'createdAt', 'updatedAt'
+      ])
+      && isValidId(data.id)
+      && isValidId(data.uid)
+      && (!('userEmail' in data) || (data.userEmail is string && data.userEmail.size() <= 160))
+      && data.type is string && data.type.size() <= 32
+      && data.type in ['deposit', 'withdrawal', 'referral_bonus', 'trade_win', 'trade_loss', 'bonus', 'adjustment']
+      && data.amount is number && data.amount >= 0 && data.amount <= 100000000
+      && data.balanceBefore is number && data.balanceBefore >= 0 && data.balanceBefore <= 100000000
+      && data.balanceAfter is number && data.balanceAfter >= 0 && data.balanceAfter <= 100000000
+      && data.referenceId is string && data.referenceId.size() >= 1 && data.referenceId.size() <= 128
+      && (!('status' in data) || (data.status is string && data.status.size() <= 24))
+      && (!('remark' in data) || (data.remark is string && data.remark.size() <= 250))
+      && (!('method' in data) || (data.method is string && data.method.size() <= 64))
+      && data.createdAt is timestamp
+      && (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
     function isValidTradeDoc(data) {
       return data.keys().hasAll([
         'id', 'uid', 'userEmail', 'asset', 'dir', 'acc', 'amount', 'pay',
         'entryPrice', 'exitPrice', 'pnl', 'status', 'timeframe',
-        'openedAtMs', 'endTimeMs', 'createdAt', 'updatedAt'
+        'openedAtMs', 'endTimeMs', 'createdAt', 'updatedAt', 'expireAt'
       ]) && data.keys().hasOnly([
-        'id', 'uid', 'userEmail', 'asset', 'dir', 'acc', 'amount', 'pay',
-        'entryPrice', 'exitPrice', 'pnl', 'status', 'timeframe',
-        'openedAtMs', 'endTimeMs', 'createdAt', 'updatedAt'
+        'id', 'uid', 'userEmail', 'asset', 'dir', 'direction', 'acc', 'mode',
+        'amount', 'pay', 'entryPrice', 'exitPrice', 'pnl', 'status', 'result',
+        'timeframe', 'openedAtMs', 'endTimeMs', 'createdAt', 'updatedAt', 'expireAt'
       ])
       && isValidId(data.id)
       && isValidId(data.uid)
       && data.userEmail is string && data.userEmail.size() >= 3 && data.userEmail.size() <= 160
       && data.asset is string && data.asset.size() >= 1 && data.asset.size() <= 64
       && data.dir is string && data.dir.size() <= 8 && data.dir in ['up', 'down']
+      && (!('direction' in data) || (data.direction is string && data.direction.size() <= 8 && data.direction in ['up', 'down']))
       && data.acc is string && data.acc.size() <= 8 && data.acc in ['live', 'demo']
+      && (!('mode' in data) || (data.mode is string && data.mode.size() <= 8 && data.mode in ['live', 'demo']))
       && data.amount is number && data.amount > 0 && data.amount <= 1000000
       && data.pay is number && data.pay >= 0 && data.pay <= 100
       && data.entryPrice is number && data.entryPrice >= 0
       && data.exitPrice is number && data.exitPrice >= 0
       && data.pnl is number
-      && data.status is string && data.status.size() <= 16 && data.status in ['open', 'win', 'loss', 'won', 'lost', 'draw', 'cancelled']
+      && data.status is string && data.status.size() <= 16 && data.status in ['win', 'loss', 'won', 'lost', 'draw', 'cancelled']
+      && (!('result' in data) || (data.result is string && data.result.size() <= 16 && data.result in ['win', 'loss', 'won', 'lost', 'draw', 'cancelled']))
       && data.timeframe is string && data.timeframe.size() <= 16
       && data.openedAtMs is number && data.openedAtMs >= 0
       && data.endTimeMs is number && data.endTimeMs >= 0
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp
+      && data.expireAt is timestamp
+      && data.expireAt > data.createdAt;
+    }
+
+    function isValidReferralDoc(data) {
+      return data.keys().hasAll([
+        'referrerUid', 'referredUid', 'referralCode', 'bonusPaid', 'bonusAmount', 'createdAt', 'updatedAt'
+      ]) && data.keys().hasOnly([
+        'referrerUid', 'referredUid', 'referredEmail', 'referralCode', 'bonusPaid', 'bonusAmount',
+        'qualifyingDepositId', 'createdAt', 'updatedAt'
+      ])
+      && isValidId(data.referrerUid)
+      && isValidId(data.referredUid)
+      && data.referrerUid != data.referredUid
+      && (!('referredEmail' in data) || (data.referredEmail is string && data.referredEmail.size() <= 160))
+      && data.referralCode is string && data.referralCode.size() >= 6 && data.referralCode.size() <= 16
+      && data.bonusPaid is bool
+      && data.bonusAmount is number && data.bonusAmount >= 0 && data.bonusAmount <= 1000
+      && (!('qualifyingDepositId' in data) || (data.qualifyingDepositId is string && data.qualifyingDepositId.size() <= 128))
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
     }
@@ -166,12 +312,18 @@ service cloud.firestore {
         'winRate', 'minPay', 'maxPay', 'bonusOn', 'bonusMode', 'bonusValue',
         'depositBonusPct', 'depositBonusOn', 'banners', 'notifications', 'payments', 'updatedAt'
       ]) && data.keys().hasOnly([
-        'winRate', 'minPay', 'maxPay', 'bonusOn', 'bonusMode', 'bonusValue',
+        'winRate', 'minPay', 'maxPay', 'minDeposit', 'maxDeposit', 'minWithdraw', 'maxWithdraw',
+        'requestCooldownSec', 'bonusOn', 'bonusMode', 'bonusValue',
         'depositBonusPct', 'depositBonusOn', 'banners', 'notifications', 'payments', 'updatedAt'
       ])
       && data.winRate is number && data.winRate >= 0 && data.winRate <= 100
       && data.minPay is number && data.minPay >= 1 && data.minPay <= 100
       && data.maxPay is number && data.maxPay >= 1 && data.maxPay <= 100
+      && (!('minDeposit' in data) || (data.minDeposit is number && data.minDeposit >= 1 && data.minDeposit <= 1000000))
+      && (!('maxDeposit' in data) || (data.maxDeposit is number && data.maxDeposit >= 1 && data.maxDeposit <= 10000000))
+      && (!('minWithdraw' in data) || (data.minWithdraw is number && data.minWithdraw >= 1 && data.minWithdraw <= 1000000))
+      && (!('maxWithdraw' in data) || (data.maxWithdraw is number && data.maxWithdraw >= 1 && data.maxWithdraw <= 10000000))
+      && (!('requestCooldownSec' in data) || (data.requestCooldownSec is number && data.requestCooldownSec >= 0 && data.requestCooldownSec <= 86400))
       && data.bonusOn is bool
       && data.bonusMode is string && data.bonusMode.size() <= 16 && data.bonusMode in ['percent', 'fixed']
       && data.bonusValue is number && data.bonusValue >= 0 && data.bonusValue <= 1000
@@ -201,12 +353,18 @@ service cloud.firestore {
         && isOwner(userId)
         && isValidUserDoc(incoming())
         && incoming().uid == request.auth.uid
+        && userRole(incoming()) == 'user'
         && incoming().liveBal == 0
         && incoming().demoBal >= 0 && incoming().demoBal <= 100000
         && incoming().hadDeposit == false
         && userTurnoverReq(incoming()) == 0
         && userTurnoverDone(incoming()) == 0
         && userTurnoverStart(incoming()) == 0
+        && userReferralCount(incoming()) == 0
+        && userQualReferralCount(incoming()) == 0
+        && userRefBonusPending(incoming()) == 0
+        && userRefBonusEarned(incoming()) == 0
+        && userReferredBy(incoming()) != request.auth.uid
         && incoming().verified == false
         && incoming().selfieVerified == false
         && incoming().status == 'active'
@@ -226,54 +384,108 @@ service cloud.firestore {
           isAdmin() || (
             isOwner(userId)
             && existing().removed == false
+            && userRole(incoming()) == userRole(existing())
             && incoming().status == existing().status
             && incoming().blocked == existing().blocked
             && incoming().banned == existing().banned
             && incoming().removed == existing().removed
             && incoming().hadDeposit == existing().hadDeposit
+            && incoming().liveBal == existing().liveBal
             && userTurnoverReq(incoming()) == userTurnoverReq(existing())
             && userTurnoverStart(incoming()) == userTurnoverStart(existing())
-            && userTurnoverDone(incoming()) >= userTurnoverDone(existing())
-            && userTurnoverDone(incoming()) <= userTurnoverDone(existing()) + 100000
+            && userTurnoverDone(incoming()) == userTurnoverDone(existing())
             && incoming().verified == existing().verified
             && incoming().selfieVerified == existing().selfieVerified
             && incoming().userId == existing().userId
             && incoming().referralCode == existing().referralCode
+            && userReferredBy(incoming()) == userReferredBy(existing())
             && incoming().referredByEmail == existing().referredByEmail
-            && (
-              (existing().liveBal == 0 && existing().hadDeposit == false && incoming().liveBal == 0) ||
-              ((existing().liveBal > 0 || existing().hadDeposit == true) && incoming().liveBal <= existing().liveBal * 2 + 1000)
-            )
-            && incoming().demoBal <= 1000000
-            && incoming().diff(existing()).affectedKeys().hasOnly(['nickname', 'country', 'countryCode', 'liveBal', 'demoBal', 'bonusTurnoverDone', 'updatedAt'])
+            && userReferralCount(incoming()) == userReferralCount(existing())
+            && userQualReferralCount(incoming()) == userQualReferralCount(existing())
+            && userRefBonusPending(incoming()) == userRefBonusPending(existing())
+            && userRefBonusEarned(incoming()) == userRefBonusEarned(existing())
+            && incoming().demoBal >= 0 && incoming().demoBal <= 1000000
+            && incoming().diff(existing()).affectedKeys().hasOnly(['nickname', 'country', 'countryCode', 'demoBal', 'updatedAt'])
           )
         );
       allow delete: if isAdmin() && isValidId(userId);
     }
 
-    // ── /transactions/{txId} ──
-    match /transactions/{txId} {
-      allow get: if isSignedIn() && isValidId(txId) && (existing().uid == request.auth.uid || isAdmin());
+    // ── /deposits/{depositId} ──
+    match /deposits/{depositId} {
+      allow get: if isSignedIn() && isValidId(depositId) && (existing().uid == request.auth.uid || isAdmin());
       allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
       allow create: if isSignedIn()
-        && isValidId(txId)
-        && isValidTransactionDoc(incoming())
+        && isValidId(depositId)
+        && isValidDepositDoc(incoming())
         && incoming().uid == request.auth.uid
-        && incoming().id == txId
+        && incoming().id == depositId
         && incoming().status == 'pending'
         && incoming().reviewedBy == ''
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && exists(/databases/$(database)/documents/users/$(request.auth.uid))
         && (
-          incoming().type != 'deposit' ||
           get(/databases/$(database)/documents/users/$(request.auth.uid)).data.hadDeposit == false ||
           (incoming().bonusAmount == 0 && incoming().bonusValue == 0 && incoming().creditedTotal == incoming().amount)
-        )
-        && (
-          incoming().type != 'withdrawal' ||
-          userTurnoverDone(get(/databases/$(database)/documents/users/$(request.auth.uid)).data) >= userTurnoverReq(get(/databases/$(database)/documents/users/$(request.auth.uid)).data)
         );
+      allow update: if isAdmin()
+        && isValidId(depositId)
+        && isValidDepositDoc(incoming())
+        && existing().status == 'pending'
+        && incoming().status in ['approved', 'rejected']
+        && incoming().uid == existing().uid
+        && incoming().id == existing().id
+        && incoming().amount == existing().amount
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'remark', 'reviewedBy',
+          'bonusAmount', 'creditedTotal', 'bonusCode', 'bonusName', 'bonusMode', 'bonusValue',
+          'updatedAt'
+        ]);
+      allow delete: if isAdmin() && isValidId(depositId);
+    }
+
+    // ── /withdrawals/{withdrawalId} ──
+    match /withdrawals/{withdrawalId} {
+      allow get: if isSignedIn() && isValidId(withdrawalId) && (existing().uid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+      allow create: if isSignedIn()
+        && isValidId(withdrawalId)
+        && isValidWithdrawalDoc(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().id == withdrawalId
+        && incoming().status == 'pending'
+        && incoming().reviewedBy == ''
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.liveBal >= incoming().amount
+        && userTurnoverDone(get(/databases/$(database)/documents/users/$(request.auth.uid)).data) >= userTurnoverReq(get(/databases/$(database)/documents/users/$(request.auth.uid)).data);
+      allow update: if isAdmin()
+        && isValidId(withdrawalId)
+        && isValidWithdrawalDoc(incoming())
+        && existing().status == 'pending'
+        && incoming().status in ['approved', 'rejected']
+        && incoming().uid == existing().uid
+        && incoming().id == existing().id
+        && incoming().amount == existing().amount
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'remark', 'reviewedBy', 'updatedAt']);
+      allow delete: if isAdmin() && isValidId(withdrawalId);
+    }
+
+    // ── /transactions/{txId} (Immutable Audit Ledger + Legacy Review) ──
+    match /transactions/{txId} {
+      allow get: if isSignedIn() && isValidId(txId) && (existing().uid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+      allow create: if isAdmin()
+        && isValidId(txId)
+        && (isValidLedgerEntryDoc(incoming()) || isValidTransactionDoc(incoming()))
+        && incoming().id == txId
+        && incoming().createdAt == request.time;
       allow update: if isAdmin()
         && isValidId(txId)
         && isValidTransactionDoc(incoming())
@@ -291,7 +503,7 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(txId);
     }
 
-    // ── /trades/{tradeId} ──
+    // ── /trades/{tradeId} (Owner Create Only on Settle + 5-Day expireAt, Immutable) ──
     match /trades/{tradeId} {
       allow get: if isSignedIn() && isValidId(tradeId) && (existing().uid == request.auth.uid || isAdmin());
       allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
@@ -300,25 +512,53 @@ service cloud.firestore {
         && isValidTradeDoc(incoming())
         && incoming().uid == request.auth.uid
         && incoming().id == tradeId
-        && incoming().status == 'open'
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && exists(/databases/$(database)/documents/users/$(request.auth.uid));
-      allow update: if isSignedIn()
-        && isValidId(tradeId)
-        && isValidTradeDoc(incoming())
-        && incoming().uid == existing().uid
-        && incoming().id == existing().id
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && (
-          isAdmin() || (
-            existing().uid == request.auth.uid
-            && existing().status == 'open'
-            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'exitPrice', 'pnl', 'updatedAt'])
-          )
-        );
+      allow update: if false;
       allow delete: if isAdmin() && isValidId(tradeId);
+    }
+
+    // ── /referral_codes/{code} ──
+    match /referral_codes/{code} {
+      allow get: if isSignedIn() && code is string && code.size() >= 6 && code.size() <= 16 && code.matches('^[A-Z0-9\\-]+$');
+      allow list: if isAdmin();
+      allow create: if isSignedIn()
+        && code is string && code.size() >= 6 && code.size() <= 16 && code.matches('^[A-Z0-9\\-]+$')
+        && incoming().keys().hasAll(['code', 'uid', 'createdAt'])
+        && incoming().keys().hasOnly(['code', 'uid', 'createdAt'])
+        && incoming().code == code
+        && isValidId(incoming().uid)
+        && (incoming().uid == request.auth.uid || isAdmin())
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(code);
+    }
+
+    // ── /referrals/{referralId} ──
+    match /referrals/{referralId} {
+      allow get: if isSignedIn() && isValidId(referralId) && (existing().referrerUid == request.auth.uid || existing().referredUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.referrerUid == request.auth.uid || resource.data.referredUid == request.auth.uid || isAdmin());
+      allow create: if isSignedIn()
+        && isValidId(referralId)
+        && referralId == request.auth.uid
+        && isValidReferralDoc(incoming())
+        && incoming().referredUid == request.auth.uid
+        && incoming().referrerUid != request.auth.uid
+        && incoming().bonusPaid == false
+        && incoming().bonusAmount == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/users/$(incoming().referrerUid));
+      allow update: if isAdmin()
+        && isValidId(referralId)
+        && isValidReferralDoc(incoming())
+        && incoming().referrerUid == existing().referrerUid
+        && incoming().referredUid == existing().referredUid
+        && existing().bonusPaid == false
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
+      allow delete: if isAdmin() && isValidId(referralId);
     }
 
     // ── /app_settings/{settingId} ──

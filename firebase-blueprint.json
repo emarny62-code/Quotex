@@ -2,7 +2,7 @@
   "entities": {
     "UserAccount": {
       "title": "UserAccount",
-      "description": "Authenticated user trading account profile and balances.",
+      "description": "Authenticated user trading account profile, balances, and referral stats.",
       "type": "object",
       "properties": {
         "uid": {
@@ -30,6 +30,10 @@
         "countryCode": {
           "type": "string",
           "maxLength": 12
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "admin"]
         },
         "liveBal": {
           "type": "number"
@@ -63,9 +67,25 @@
           "type": "string",
           "maxLength": 32
         },
+        "referredBy": {
+          "type": "string",
+          "maxLength": 128
+        },
         "referredByEmail": {
           "type": "string",
           "maxLength": 160
+        },
+        "referralCount": {
+          "type": "number"
+        },
+        "qualifyingReferralCount": {
+          "type": "number"
+        },
+        "referralBonusPending": {
+          "type": "number"
+        },
+        "referralBonusEarned": {
+          "type": "number"
         },
         "bonusTurnoverRequired": {
           "type": "number"
@@ -110,281 +130,173 @@
         "updatedAt"
       ]
     },
-    "Transaction": {
-      "title": "Transaction",
-      "description": "Deposit, withdrawal, or bonus transaction submitted by a user and reviewed by an admin.",
+    "DepositRequest": {
+      "title": "DepositRequest",
+      "description": "User deposit request awaiting admin approval.",
       "type": "object",
       "properties": {
-        "id": {
-          "type": "string",
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "historyId": {
-          "type": "string",
-          "maxLength": 32
-        },
-        "uid": {
-          "type": "string",
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "userEmail": {
-          "type": "string",
-          "format": "email",
-          "maxLength": 160
-        },
-        "userId": {
-          "type": "string",
-          "maxLength": 32
-        },
-        "type": {
-          "type": "string",
-          "enum": ["deposit", "withdrawal", "bonus"]
-        },
-        "method": {
-          "type": "string",
-          "maxLength": 64
-        },
-        "methodId": {
-          "type": "string",
-          "maxLength": 64
-        },
-        "amount": {
-          "type": "number"
-        },
-        "bonusAmount": {
-          "type": "number"
-        },
-        "creditedTotal": {
-          "type": "number"
-        },
-        "bonusCode": {
-          "type": "string",
-          "maxLength": 64
-        },
-        "bonusName": {
-          "type": "string",
-          "maxLength": 80
-        },
-        "bonusMode": {
-          "type": "string",
-          "maxLength": 16
-        },
-        "bonusValue": {
-          "type": "number"
-        },
-        "txid": {
-          "type": "string",
-          "maxLength": 100
-        },
-        "account": {
-          "type": "string",
-          "maxLength": 40
-        },
-        "accountLabel": {
-          "type": "string",
-          "maxLength": 60
-        },
-        "status": {
-          "type": "string",
-          "enum": ["pending", "approved", "rejected"]
-        },
-        "remark": {
-          "type": "string",
-          "maxLength": 250
-        },
-        "proofImage": {
-          "type": "string",
-          "maxLength": 600000
-        },
-        "reviewedBy": {
-          "type": "string",
-          "maxLength": 120
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "historyId": { "type": "string", "maxLength": 32 },
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userEmail": { "type": "string", "format": "email", "maxLength": 160 },
+        "userId": { "type": "string", "maxLength": 32 },
+        "type": { "type": "string", "enum": ["deposit"] },
+        "method": { "type": "string", "maxLength": 64 },
+        "methodId": { "type": "string", "maxLength": 64 },
+        "amount": { "type": "number" },
+        "bonusAmount": { "type": "number" },
+        "creditedTotal": { "type": "number" },
+        "bonusCode": { "type": "string", "maxLength": 64 },
+        "bonusName": { "type": "string", "maxLength": 80 },
+        "bonusMode": { "type": "string", "maxLength": 16 },
+        "bonusValue": { "type": "number" },
+        "txid": { "type": "string", "maxLength": 100 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "remark": { "type": "string", "maxLength": 250 },
+        "proofImage": { "type": "string", "maxLength": 600000 },
+        "reviewedBy": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": [
-        "id",
-        "historyId",
-        "uid",
-        "userEmail",
-        "userId",
-        "type",
-        "method",
-        "methodId",
-        "amount",
-        "bonusAmount",
-        "creditedTotal",
-        "bonusCode",
-        "bonusName",
-        "bonusMode",
-        "bonusValue",
-        "txid",
-        "account",
-        "accountLabel",
-        "status",
-        "remark",
-        "proofImage",
-        "reviewedBy",
-        "createdAt",
-        "updatedAt"
+        "id", "historyId", "uid", "userEmail", "userId", "type", "method", "methodId",
+        "amount", "bonusAmount", "creditedTotal", "bonusCode", "bonusName", "bonusMode",
+        "bonusValue", "txid", "status", "remark", "proofImage", "reviewedBy", "createdAt", "updatedAt"
       ]
+    },
+    "WithdrawalRequest": {
+      "title": "WithdrawalRequest",
+      "description": "User withdrawal request awaiting admin approval.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "historyId": { "type": "string", "maxLength": 32 },
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userEmail": { "type": "string", "format": "email", "maxLength": 160 },
+        "userId": { "type": "string", "maxLength": 32 },
+        "type": { "type": "string", "enum": ["withdrawal"] },
+        "method": { "type": "string", "maxLength": 64 },
+        "methodId": { "type": "string", "maxLength": 64 },
+        "amount": { "type": "number" },
+        "account": { "type": "string", "maxLength": 120 },
+        "accountLabel": { "type": "string", "maxLength": 80 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "remark": { "type": "string", "maxLength": 250 },
+        "reviewedBy": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id", "historyId", "uid", "userEmail", "userId", "type", "method", "methodId",
+        "amount", "account", "accountLabel", "status", "remark", "reviewedBy", "createdAt", "updatedAt"
+      ]
+    },
+    "TransactionLedger": {
+      "title": "TransactionLedger",
+      "description": "Immutable live balance ledger written exclusively by server/admin.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userEmail": { "type": "string", "format": "email", "maxLength": 160 },
+        "type": { "type": "string", "enum": ["deposit", "withdrawal", "referral_bonus", "trade_win", "trade_loss", "bonus", "adjustment"] },
+        "amount": { "type": "number" },
+        "balanceBefore": { "type": "number" },
+        "balanceAfter": { "type": "number" },
+        "referenceId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["approved", "rejected", "credited", "settled", "pending"] },
+        "remark": { "type": "string", "maxLength": 250 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "uid", "type", "amount", "balanceBefore", "balanceAfter", "referenceId", "createdAt"]
     },
     "Trade": {
       "title": "Trade",
-      "description": "Live or demo trade order opened and settled by an authenticated user.",
+      "description": "Settled live or demo trade order stored with 5-day TTL expireAt.",
       "type": "object",
       "properties": {
-        "id": {
-          "type": "string",
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "uid": {
-          "type": "string",
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "userEmail": {
-          "type": "string",
-          "format": "email",
-          "maxLength": 160
-        },
-        "asset": {
-          "type": "string",
-          "maxLength": 64
-        },
-        "dir": {
-          "type": "string",
-          "enum": ["up", "down"]
-        },
-        "acc": {
-          "type": "string",
-          "enum": ["live", "demo"]
-        },
-        "amount": {
-          "type": "number"
-        },
-        "pay": {
-          "type": "number"
-        },
-        "entryPrice": {
-          "type": "number"
-        },
-        "exitPrice": {
-          "type": "number"
-        },
-        "pnl": {
-          "type": "number"
-        },
-        "status": {
-          "type": "string",
-          "enum": ["open", "win", "loss", "won", "lost", "draw", "cancelled"]
-        },
-        "timeframe": {
-          "type": "string",
-          "maxLength": 16
-        },
-        "openedAtMs": {
-          "type": "number"
-        },
-        "endTimeMs": {
-          "type": "number"
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userEmail": { "type": "string", "format": "email", "maxLength": 160 },
+        "asset": { "type": "string", "maxLength": 64 },
+        "dir": { "type": "string", "enum": ["up", "down"] },
+        "direction": { "type": "string", "enum": ["up", "down"] },
+        "acc": { "type": "string", "enum": ["live", "demo"] },
+        "mode": { "type": "string", "enum": ["live", "demo"] },
+        "amount": { "type": "number" },
+        "pay": { "type": "number" },
+        "entryPrice": { "type": "number" },
+        "exitPrice": { "type": "number" },
+        "pnl": { "type": "number" },
+        "status": { "type": "string", "enum": ["win", "loss", "won", "lost", "draw", "cancelled"] },
+        "result": { "type": "string", "enum": ["win", "loss", "won", "lost", "draw", "cancelled"] },
+        "timeframe": { "type": "string", "maxLength": 16 },
+        "openedAtMs": { "type": "number" },
+        "endTimeMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "expireAt": { "type": "string", "format": "date-time" }
       },
       "required": [
-        "id",
-        "uid",
-        "userEmail",
-        "asset",
-        "dir",
-        "acc",
-        "amount",
-        "pay",
-        "entryPrice",
-        "exitPrice",
-        "pnl",
-        "status",
-        "timeframe",
-        "openedAtMs",
-        "endTimeMs",
-        "createdAt",
-        "updatedAt"
+        "id", "uid", "userEmail", "asset", "dir", "acc", "amount", "pay",
+        "entryPrice", "exitPrice", "pnl", "status", "timeframe", "openedAtMs",
+        "endTimeMs", "createdAt", "updatedAt", "expireAt"
       ]
+    },
+    "ReferralRecord": {
+      "title": "ReferralRecord",
+      "description": "Tracks referrer-to-referred user links and qualifying $10+ deposit bonus status.",
+      "type": "object",
+      "properties": {
+        "referrerUid": { "type": "string", "maxLength": 128 },
+        "referredUid": { "type": "string", "maxLength": 128 },
+        "referredEmail": { "type": "string", "maxLength": 160 },
+        "referralCode": { "type": "string", "maxLength": 16 },
+        "bonusPaid": { "type": "boolean" },
+        "bonusAmount": { "type": "number" },
+        "qualifyingDepositId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["referrerUid", "referredUid", "referralCode", "bonusPaid", "bonusAmount", "createdAt"]
+    },
+    "ReferralCodeMap": {
+      "title": "ReferralCodeMap",
+      "description": "Uniqueness index for user referral codes.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "maxLength": 16 },
+        "uid": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["code", "uid", "createdAt"]
     },
     "AppSettings": {
       "title": "AppSettings",
-      "description": "Global platform configuration managed by admins (bonuses, banners, notices, payment methods).",
+      "description": "Global platform configuration managed by admins.",
       "type": "object",
       "properties": {
-        "winRate": {
-          "type": "number"
-        },
-        "minPay": {
-          "type": "number"
-        },
-        "maxPay": {
-          "type": "number"
-        },
-        "bonusOn": {
-          "type": "boolean"
-        },
-        "bonusMode": {
-          "type": "string",
-          "enum": ["percent", "fixed"]
-        },
-        "bonusValue": {
-          "type": "number"
-        },
-        "depositBonusPct": {
-          "type": "number"
-        },
-        "depositBonusOn": {
-          "type": "boolean"
-        },
-        "banners": {
-          "type": "array"
-        },
-        "notifications": {
-          "type": "array"
-        },
-        "payments": {
-          "type": "object"
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "winRate": { "type": "number" },
+        "minPay": { "type": "number" },
+        "maxPay": { "type": "number" },
+        "minDeposit": { "type": "number" },
+        "maxDeposit": { "type": "number" },
+        "minWithdraw": { "type": "number" },
+        "maxWithdraw": { "type": "number" },
+        "requestCooldownSec": { "type": "number" },
+        "bonusOn": { "type": "boolean" },
+        "bonusMode": { "type": "string", "enum": ["percent", "fixed"] },
+        "bonusValue": { "type": "number" },
+        "depositBonusPct": { "type": "number" },
+        "depositBonusOn": { "type": "boolean" },
+        "banners": { "type": "array" },
+        "notifications": { "type": "array" },
+        "payments": { "type": "object" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": [
-        "winRate",
-        "minPay",
-        "maxPay",
-        "bonusOn",
-        "bonusMode",
-        "bonusValue",
-        "depositBonusPct",
-        "depositBonusOn",
-        "banners",
-        "notifications",
-        "payments",
-        "updatedAt"
+        "winRate", "minPay", "maxPay", "bonusOn", "bonusMode", "bonusValue",
+        "depositBonusPct", "depositBonusOn", "banners", "notifications", "payments", "updatedAt"
       ]
     },
     "AdminRole": {
@@ -392,24 +304,10 @@
       "description": "Explicit admin allowlist document mapped by Firebase Auth UID.",
       "type": "object",
       "properties": {
-        "uid": {
-          "type": "string",
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "email": {
-          "type": "string",
-          "format": "email",
-          "maxLength": 160
-        },
-        "role": {
-          "type": "string",
-          "enum": ["admin"]
-        },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time"
-        }
+        "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 160 },
+        "role": { "type": "string", "enum": ["admin"] },
+        "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "email", "role", "createdAt"]
     }
@@ -419,17 +317,33 @@
       "schema": { "$ref": "#/entities/UserAccount" },
       "description": "Per-user trading account profile and balances keyed by Firebase Auth UID."
     },
+    "/deposits/{depositId}": {
+      "schema": { "$ref": "#/entities/DepositRequest" },
+      "description": "User deposit requests."
+    },
+    "/withdrawals/{withdrawalId}": {
+      "schema": { "$ref": "#/entities/WithdrawalRequest" },
+      "description": "User withdrawal requests."
+    },
     "/transactions/{txId}": {
-      "schema": { "$ref": "#/entities/Transaction" },
-      "description": "Deposit, withdrawal, and bonus requests visible to owner and admins."
+      "schema": { "$ref": "#/entities/TransactionLedger" },
+      "description": "Immutable live balance ledger written by server/admin and legacy payment docs."
     },
     "/trades/{tradeId}": {
       "schema": { "$ref": "#/entities/Trade" },
-      "description": "Live and demo trade records scoped to owner UID and admins."
+      "description": "Closed/settled trade records scoped to owner UID and expiring after 5 days."
+    },
+    "/referrals/{referralId}": {
+      "schema": { "$ref": "#/entities/ReferralRecord" },
+      "description": "Referral link and bonus payout tracking keyed by referred UID."
+    },
+    "/referral_codes/{code}": {
+      "schema": { "$ref": "#/entities/ReferralCodeMap" },
+      "description": "Unique lookup table mapping short referral codes to referrer UID."
     },
     "/app_settings/{settingId}": {
       "schema": { "$ref": "#/entities/AppSettings" },
-      "description": "Global admin-controlled platform settings, bonus notices, banners, and payment QR/address config."
+      "description": "Global admin-controlled platform settings."
     },
     "/admins/{adminUid}": {
       "schema": { "$ref": "#/entities/AdminRole" },

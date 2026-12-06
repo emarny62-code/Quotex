@@ -717,7 +717,10 @@ async function _ensureUserServerSession(email, forceRefresh){
         _setQxUserToken(res.data.token);
         return true;
       }
-      if(res.status===404){
+      if(res.unreachable){
+        return false;
+      }
+      if(res.isJson && res.status===404){
         var mig=await _qxApi('/api/auth/register','POST',{
           email:norm,
           passHash:localUser.passHash,
@@ -795,7 +798,7 @@ function _isAdminLoginIdentifier(rawUser){
   return u === 'limonabc123' || u === 'admin' || u === 'limonabc123@gmail.com';
 }
 async function _qxApi(path, method, body, useAdminToken, timeoutMs){
-  if(typeof fetch !== 'function') return { ok: false, status: 0, error: 'NO_FETCH' };
+  if(typeof fetch !== 'function') return { ok: false, status: 0, isJson: false, unreachable: true, error: 'NO_FETCH' };
   var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
   var waitMs = (Number(timeoutMs) > 0) ? Number(timeoutMs) : 8000;
   var tid = setTimeout(function(){ if(ctrl) try{ ctrl.abort(); }catch(_e){} }, waitMs);
@@ -816,10 +819,11 @@ async function _qxApi(path, method, body, useAdminToken, timeoutMs){
     var data = null;
     try{ data = await res.json(); }catch(_eJson){}
     var isJson = !!(data && typeof data === 'object');
-    return { ok: res.ok && isJson && data.ok !== false, status: res.status, isJson: isJson, data: data || {} };
+    var unreachable = !isJson && (res.status === 0 || res.status === 404 || res.status === 405 || res.status >= 502);
+    return { ok: res.ok && isJson && data.ok !== false, status: res.status, isJson: isJson, unreachable: unreachable, data: data || {} };
   }catch(err){
     clearTimeout(tid);
-    return { ok: false, status: 0, isJson: false, error: (err && err.message) || 'NETWORK_ERROR' };
+    return { ok: false, status: 0, isJson: false, unreachable: true, error: (err && err.message) || 'NETWORK_ERROR' };
   }
 }
 function _loadGlobalLocalTx(){
@@ -6313,7 +6317,7 @@ function _historyClosedMs(t){
   }
   return 0;
 }
-function _tradeHistoryDayStart(){ var d=new Date(); d.setHours(0,0,0,0); return d.getTime(); }
+function _tradeHistoryDayStart(){ return Date.now() - (5 * 24 * 60 * 60 * 1000); }
 function _mergeClosedTradeHistory(){
   // Refresh-safe history: merge both Live & Demo closed/cancelled trades by trade id,
   // preferring the record with the newest close timestamp.
@@ -6539,6 +6543,22 @@ function cancelTrade(tradeId){
             updateBal(); saveStore(STORE);
           }
         }).catch(function(e){console.warn('[TRADE] authoritative cancel refund:',e&&e.message||e);});
+    }
+  }
+  if(tradeAcc==='live'){
+    _qxApi('/api/trade/live','POST',{action:'cancel',tradeId:String(tr.id),refundAmount:refund,email:_cancelEmail},false)
+      .then(function(r){
+        if(r&&r.ok&&r.data&&Number.isFinite(Number(r.data.liveBal))){
+          S.bals.live=Number(r.data.liveBal); STORE.liveBal=S.bals.live;
+          try{ updateBal(); saveS(); }catch(_eUb){}
+        }
+      })
+      .catch(function(e){ console.error('[TRADE] cancel server sync error:', e); });
+  }
+  if(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser()){
+    window.__qxFirestore.saveTrade(tr).catch(function(e){ console.error('[TRADE] Firestore saveTrade on cancel error:', e); });
+    if(tradeAcc==='demo'){
+      window.__qxFirestore.updateUserFields('', { demoBal: S.bals.demo }).catch(function(e){ console.error('[TRADE] Firestore demoBal sync error:', e); });
     }
   }
   if(typeof sbSaveUserData==='function'){
@@ -7442,11 +7462,24 @@ function placeTrade(dir){
         return _applyAuthoritativeBalanceDelta(em,tradeAcc,-amount,_entryOp);
       }).catch(function(e){ console.warn('[TRADE] authoritative stake deduction:',e&&e.message||e); });
     }
+    if(tradeAcc==='live'){
+      const _entEmail=_canonEmail(STORE.currentUserEmail||STORE.loggedIn||'');
+      if(_entEmail){
+        Promise.resolve().then(function(){
+          return _qxApi('/api/trade/live','POST',{action:'enter',tradeId:String(tradeId),amount:amount,email:_entEmail},false);
+        }).then(function(r){
+          if(r&&r.ok&&r.data&&Number.isFinite(Number(r.data.liveBal))){
+            S.bals.live=Number(r.data.liveBal); STORE.liveBal=S.bals.live;
+            try{ updateBal(); saveS(); }catch(_eUb){}
+          }
+        }).catch(function(e){ console.error('[TRADE] live enter sync error:', e); });
+      }
+    }
     if(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser()){
       Promise.resolve().then(function(){
-        window.__qxFirestore.saveTrade(tr).catch(function(){});
-        var fsPatch=(tradeAcc==='demo')?{demoBal:S.bals.demo}:{liveBal:S.bals.live};
-        window.__qxFirestore.updateUserFields('', fsPatch).catch(function(){});
+        if(tradeAcc==='demo'){
+          window.__qxFirestore.updateUserFields('', { demoBal: S.bals.demo }).catch(function(e){ console.error('[TRADE] Firestore demoBal sync error:', e); });
+        }
       });
     }
     if(typeof _queueTradePersistence==='function') _queueTradePersistence();
@@ -7623,15 +7656,23 @@ function settleTrade(tr, suppressResult){
       try{ if(_settleEmail && typeof sbSaveUserData==='function') sbSaveUserData(_settleEmail); }catch(_eSrvSettleFallback){}
     },0);
   }
-  // Persist settled trade & updated balance to Firestore when signed in via Firebase Auth.
+  if(tradeAcc==='live' && _settleEmail){
+    _qxApi('/api/trade/live','POST',{action:'settle',tradeId:String(tr.id),amount:Number(tr.amount)||0,pay:Number(tr.pay)||88,status:tr.status,email:_settleEmail},false)
+      .then(function(r){
+        if(r&&r.ok&&r.data&&Number.isFinite(Number(r.data.liveBal))){
+          S.bals.live=Number(r.data.liveBal); STORE.liveBal=S.bals.live;
+          try{ updateBal(); saveS(); }catch(_eUb){}
+        }
+      })
+      .catch(function(e){ console.error('[TRADE] live settle sync error:', e); });
+  }
+  // Persist closed/settled trade (immutable) & demo balance only to Firestore when signed in via Firebase Auth.
   if(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser()){
     Promise.resolve().then(function(){
-      window.__qxFirestore.saveTrade(tr).catch(function(){});
-      var fsPatch=(tradeAcc==='demo')?{demoBal:S.bals.demo}:{liveBal:S.bals.live};
-      if(tradeAcc!=='demo' && Number(S.bonusTurnoverRequired)>0){
-        fsPatch.bonusTurnoverDone=Number(S.bonusTurnoverDone)||0;
+      window.__qxFirestore.saveTrade(tr).catch(function(e){ console.error('[TRADE] Firestore saveTrade error:', e); });
+      if(tradeAcc==='demo'){
+        window.__qxFirestore.updateUserFields('', { demoBal: S.bals.demo }).catch(function(e){ console.error('[TRADE] Firestore demoBal sync error:', e); });
       }
-      window.__qxFirestore.updateUserFields('', fsPatch).catch(function(){});
     });
   }
   // Persist Force Win/Loss counters after each real trade so admin and user stay in sync.
@@ -7918,6 +7959,16 @@ function updateDepositSummary(){
   const b=document.getElementById('dep-bonus-preview'),t=document.getElementById('dep-total-preview'),d=document.getElementById('dep-deposit-preview');
   if(d)d.textContent='$'+amt.toFixed(2); if(b)b.textContent=(bonus>0?'+$':'$')+bonus.toFixed(2); if(t)t.textContent='$'+total.toFixed(2);
 }
+function getPaymentLimitsConfig(){
+  var p=(S&&S.adm&&S.adm.payments)||{};
+  var clamp=function(v,minV,maxV,defV){ var n=Number(v); return (Number.isFinite(n)&&n>=minV&&n<=maxV)?n:defV; };
+  var minDeposit=clamp((S&&S.adm&&S.adm.minDeposit)!=null?S.adm.minDeposit:p.minDeposit,1,1000000,10);
+  var maxDeposit=clamp((S&&S.adm&&S.adm.maxDeposit)!=null?S.adm.maxDeposit:p.maxDeposit,minDeposit,10000000,50000);
+  var minWithdraw=clamp((S&&S.adm&&S.adm.minWithdraw)!=null?S.adm.minWithdraw:p.minWithdraw,1,1000000,10);
+  var maxWithdraw=clamp((S&&S.adm&&S.adm.maxWithdraw)!=null?S.adm.maxWithdraw:p.maxWithdraw,minWithdraw,10000000,50000);
+  var requestCooldownSec=clamp((S&&S.adm&&S.adm.requestCooldownSec)!=null?S.adm.requestCooldownSec:p.requestCooldownSec,0,86400,30);
+  return {minDeposit:minDeposit,maxDeposit:maxDeposit,minWithdraw:minWithdraw,maxWithdraw:maxWithdraw,requestCooldownSec:requestCooldownSec};
+}
 async function openDepForm(id,name){
   if(String(id)!=='binance'){
     openUnavailableDepMethod(name);
@@ -7941,7 +7992,9 @@ async function openDepForm(id,name){
   }
   let method=getDepositMethods().find(m=>String(m.id)===String(id)); if(!method){openUnavailableDepMethod(name);return;}
   document.getElementById('dep-form-title').textContent='Deposit';
-  const p=S.adm.payments||{}; const min=parseFloat(String(method.min||'$10').replace(/[^0-9.]/g,''))||10;
+  const p=S.adm.payments||{};
+  const limits=getPaymentLimitsConfig();
+  const min=Math.max(parseFloat(String(method.min||'$10').replace(/[^0-9.]/g,''))||10, limits.minDeposit);
   const suggestions=getDepositSuggestions(id,min); const bonuses=getDepositBonusOptions();
   const defaultBonus=bonuses[0]||null;
   const defaultBonusLabel=defaultBonus?`Deposit Bonus ${defaultBonus.value||0}${String(defaultBonus.mode||'percent')==='fixed'?'$':'%'}`:'Select Bonus';
@@ -7996,8 +8049,10 @@ async function proceedToPayment(id,name){
   if(!method){openUnavailableDepMethod(name);return;}
   const amountInput=document.getElementById('dep-amount-inp');
   const amt=Math.max(0,parseFloat(amountInput&&amountInput.value)||0);
-  const min=parseFloat(String(method.min||'$0').replace(/[^0-9.]/g,''))||0;
+  const limits=getPaymentLimitsConfig();
+  const min=Math.max(parseFloat(String(method.min||'$0').replace(/[^0-9.]/g,''))||0, limits.minDeposit);
   if(amt<min){toast('Minimum deposit is $'+min.toFixed(2),'down');return;}
+  if(amt>limits.maxDeposit){toast('Maximum deposit is $'+limits.maxDeposit.toFixed(2),'down');return;}
   if(window._paymentConnecting) return;
 
   window._paymentConnecting=true;
@@ -8057,8 +8112,10 @@ function _proceedToPaymentCore(id,name){
   }
   const method=getDepositMethods().find(m=>String(m.id)===String(id)); if(!method)return;
   const amt=Math.max(0,parseFloat(document.getElementById('dep-amount-inp')?.value)||0);
-  const min=parseFloat(String(method.min||'$0').replace(/[^0-9.]/g,''))||0;
+  const limits=getPaymentLimitsConfig();
+  const min=Math.max(parseFloat(String(method.min||'$0').replace(/[^0-9.]/g,''))||0, limits.minDeposit);
   if(amt<min){toast('Minimum deposit is $'+min.toFixed(2),'down');return;}
+  if(amt>limits.maxDeposit){toast('Maximum deposit is $'+limits.maxDeposit.toFixed(2),'down');return;}
   const sel=document.getElementById('dep-bonus-code');
   const bonusEligible=_isEligibleForDepositBonus();
   const code=bonusEligible?_resolveSelectedDepositBonus():null;
@@ -8226,9 +8283,19 @@ async function submitDeposit(methodId,methodName){
   const txid=document.getElementById('txid-inp')?.value.trim()||'';
   const cardAmt=parseFloat(document.querySelector('.premium-payment-page .pay-detail-card div:nth-child(2) b')?.textContent?.replace(/[^0-9.]/g,'')||0);
   const amt=Math.max(0,(Number.isFinite(cardAmt)&&cardAmt>0)?cardAmt:(parseFloat(window._paymentReturnState?.amount)||0));
-  const method=getDepositMethods().find(m=>String(m.id)===String(methodId)); const min=parseFloat(String(method?.min||'$0').replace(/[^0-9.]/g,''))||0;
+  const method=getDepositMethods().find(m=>String(m.id)===String(methodId));
+  const limits=getPaymentLimitsConfig();
+  const min=Math.max(parseFloat(String(method?.min||'$0').replace(/[^0-9.]/g,''))||0, limits.minDeposit);
   if(!txid){const txInput=document.getElementById('txid-inp');if(txInput){txInput.placeholder='Enter transaction ID';txInput.classList.add('txid-error');txInput.classList.remove('txid-shake');void txInput.offsetWidth;txInput.classList.add('txid-shake');txInput.focus();}toast('Enter transaction ID','down');return;}
   if(amt<min){toast('Minimum deposit is $'+min.toFixed(2),'down');return;}
+  if(amt>limits.maxDeposit){toast('Maximum deposit is $'+limits.maxDeposit.toFixed(2),'down');return;}
+  if(limits.requestCooldownSec>0 && window._lastDepSubmitAt){
+    const elapsedDepSec=Math.floor((Date.now()-window._lastDepSubmitAt)/1000);
+    if(elapsedDepSec<limits.requestCooldownSec){
+      toast('Please wait '+(limits.requestCooldownSec-elapsedDepSec)+'s before submitting another deposit request.','down');
+      return;
+    }
+  }
   window._depSubmitting=true;
   const submitBtn=document.querySelector('#dep-form-body .premium-pay-btn');
   if(submitBtn){ submitBtn.disabled=true; submitBtn.dataset.originalText=submitBtn.textContent; submitBtn.textContent='Submitting...'; }
@@ -8292,8 +8359,12 @@ async function submitDeposit(methodId,methodName){
         new Promise(function(resolve){ setTimeout(function(){ resolve('timeout'); }, 15000); })
       ]);
       if(tx._serverRejectedError || raceRes === false){
-        var depErrMsg = tx._serverRejectedError || tx._fsError || (tx._srvError==='Authentication required' ? 'Session expired. Please sign in again (or continue with Google) and retry.' : tx._srvError) || 'Failed to submit deposit request. Please check your connection and try again.';
-        console.error('[DEPOSIT] Request failed:', { rejected: tx._serverRejectedError||'', fsError: tx._fsError||'', srvError: tx._srvError||'', raceRes: raceRes });
+        var fallbackDepMsg = tx._srvUnreachable
+          ? 'Cloud sync required on this preview link. Please continue with Google Sign-In or open the main app link and try again.'
+          : 'Failed to submit deposit request. Please check your connection and try again.';
+        var depErrMsg = String(tx._serverRejectedError || tx._fsError || (tx._srvError==='Authentication required' ? 'Session expired. Please sign in again (or continue with Google) and retry.' : tx._srvError) || fallbackDepMsg)
+          .replace(/^(COOLDOWN|LIMIT|VALIDATION|TURNOVER_LOCKED|INSUFFICIENT_BALANCE|AUTH_REQUIRED):/,'');
+        console.error('[DEPOSIT] Request failed:', { rejected: tx._serverRejectedError||'', fsError: tx._fsError||'', srvError: tx._srvError||'', unreachable: !!tx._srvUnreachable, raceRes: raceRes });
         S.transactions=(S.transactions||[]).filter(function(item){ return item && item.id!==depInternalId; });
         _savePaymentHistoryCache(userEmail,S.transactions);
         saveS();
@@ -8302,8 +8373,9 @@ async function submitDeposit(methodId,methodName){
         toast(depErrMsg,'down');
         return;
       }
+      window._lastDepSubmitAt=Date.now();
       if(tx._fsSynced !== true){
-        setTimeout(function(){ _flushUnsyncedLocalTransactions(userEmail).catch(function(){}); }, 1500);
+        setTimeout(function(){ _flushUnsyncedLocalTransactions(userEmail).catch(function(e){ console.error('[DEPOSIT] flush retry error:', e); }); }, 1500);
       }
       sbPush();
       if(window._paymentExpiryInterval){ clearInterval(window._paymentExpiryInterval); window._paymentExpiryInterval=null; }
@@ -8321,12 +8393,15 @@ async function submitDeposit(methodId,methodName){
       }else if(hasCloudUser && tx._fsError){
         toast('⚠️ Cloud sync issue: '+tx._fsError+' (Retrying...)','down');
       }else if(tx._srvSynced===true && !hasCloudUser){
-        toast('✅ Saved on this server. Sign in with Google for cross-device Admin sync.','info');
+        toast('✅ Deposit submitted! Pending admin approval.','up');
       }else if(!hasCloudUser){
         toast('✅ Saved locally. Sign in with Google so Admin receives requests across devices.','info');
       }else{
         toast('✅ Deposit submitted! Syncing to Admin...','up');
       }
+    }catch(depErr){
+      console.error('[DEPOSIT] Unexpected submit error:', depErr);
+      toast((depErr&&depErr.message)||'Failed to submit deposit request.','down');
     }finally{
       window._depSubmitting=false;
       if(submitBtn){ submitBtn.disabled=false; submitBtn.textContent=submitBtn.dataset.originalText||'Submit Payment'; }
@@ -8414,13 +8489,27 @@ function getWithdrawalMethods(){
   });
   return out.length?out:[{id:'binance',name:'Binance Pay',bg:'#F3BA2F',txt:'BNB',clr:'#000',min:'$10.00',rate:110,cur:'BDT'}];
 }
+function _getPendingWithdrawalTotal(){
+  var arr=Array.isArray(S&&S.transactions)?S.transactions:[];
+  return arr.reduce(function(sum,t){
+    if(t && String(t.type||'').toLowerCase()==='withdrawal' && String(t.status||'pending').toLowerCase()==='pending'){
+      return sum + (Number(t.amount)||0);
+    }
+    return sum;
+  },0);
+}
 function renderWithVideoForm(selectedId){
   var el=document.getElementById('with-methods-section'); if(!el)return;
   var list=getWithdrawalMethods();
   var current=list.find(function(m){return m.id===selectedId;}) || list.find(function(m){return m.id==='binance';}) || list[0];
   if(!current)return;
   _wdRate=current.rate||1; _wdCur=current.cur||'USD'; _wdId=current.id; _wdName=current.name;
-  var bal=Number(S.bals.live||0).toFixed(2);
+  var limits=getPaymentLimitsConfig();
+  var pendingSum=_getPendingWithdrawalTotal();
+  var availableLive=Math.max(0, Math.round(((Number(S.bals.live||0))-pendingSum)*100)/100);
+  var maxAllowed=Math.max(0, Math.min(availableLive, limits.maxWithdraw));
+  var bal=maxAllowed.toFixed(2);
+  var defaultAmt=limits.minWithdraw;
   var tStatus=_getBonusTurnoverStatus();
   var fname=String(STORE.profileFname||'').replace(/"/g,'&quot;'), lname=String(STORE.profileLname||'').replace(/"/g,'&quot;');
   var opts=list.map(function(m){return '<option value="'+String(m.id).replace(/"/g,'&quot;')+'" '+(m.id===current.id?'selected':'')+'>'+String(m.name).replace(/</g,'&lt;')+'</option>';}).join('');
@@ -8433,7 +8522,7 @@ function renderWithVideoForm(selectedId){
     ? '<button class="with-confirm-btn" disabled style="opacity:.55;cursor:not-allowed;background:#334155" onclick="doWithdrawSubmit()">🔒 Turnover Locked ($'+tStatus.remaining.toFixed(2)+' left)</button>'
     : '<button class="with-confirm-btn" onclick="doWithdrawSubmit()">Confirm <span>›</span></button>';
   el.innerHTML='<div class="with-form-title">Withdrawal:</div>'+
-    '<div class="with-field-label">Amount</div><div class="with-input-row" id="with-amount-row"><input class="with-input" type="number" id="with-usd" value="10" min="10" max="'+bal+'" step="0.01" oninput="calcWithConvW(this.value);validateWithdrawalAmount(false)"><span>USD</span></div><div class="with-amount-error" id="with-amount-error"></div>'+
+    '<div class="with-field-label">Amount</div><div class="with-input-row" id="with-amount-row"><input class="with-input" type="number" id="with-usd" value="'+defaultAmt+'" min="'+limits.minWithdraw+'" max="'+bal+'" step="0.01" oninput="calcWithConvW(this.value);validateWithdrawalAmount(false)"><span>USD</span></div><div class="with-amount-error" id="with-amount-error"></div>'+
     '<div class="with-field-label with-payment-label">Payment method</div><div class="with-select-wrap with-payment-select" role="button" tabindex="0" onclick="openPaymentMethodPicker(event)"><span class="with-method-mini">◆</span><span id="with-method-current">'+String(current.name).replace(/</g,'&lt;')+'</span><span>⌄</span></div><select id="with-method-select" aria-hidden="true" tabindex="-1" style="display:none" onchange="renderWithVideoForm(this.value)">'+opts+'</select>'+
     '<div class="with-field-label">First name</div><div class="with-input-row"><input class="with-input" id="with-fname" value="'+fname+'" placeholder="First name"><span class="with-user-dot">●</span></div>'+
     '<div class="with-field-label">Last name</div><div class="with-input-row"><input class="with-input" id="with-lname" value="'+lname+'" placeholder="Last name"></div>'+ 
@@ -8467,10 +8556,10 @@ function renderWithdrawalRecent(){
     var isDeposit=type==='deposit';
     var amount=Math.abs(Number(t.amount||0)).toFixed(2);
     var isPending=st==='pending';
-    var amountColor=isPending?'#16c784':(isDeposit?'#16c784':'#f05b5b');
-    var amountPrefix=isPending?'+':(isDeposit?'+':'-');
+    var amountColor=isPending?(isDeposit?'#16c784':'#f0b90b'):(isDeposit?'#16c784':'#f05b5b');
+    var amountPrefix=isDeposit?'+':'-';
     var method=String(t.method||t.methodName||'Payment').replace(/</g,'&lt;');
-    var statusText=st==='rejected'||st==='failed'?'Failed':st==='approved'||st==='confirmed'||st==='success'?'Successed':'Pending';
+    var statusText=st==='rejected'||st==='failed'?'Failed':st==='approved'||st==='confirmed'||st==='success'?'Succeeded':'Pending';
     return '<div class="with-recent-row"><div><div class="with-request-id">'+id+'</div><div class="with-request-status" style="color:'+color+'">'+statusText+'</div></div><div class="with-request-right"><b style="color:'+amountColor+'">'+amountPrefix+'$'+amount+'</b><span>'+method+'</span></div></div>';
   }).join('');
 }
@@ -8485,29 +8574,33 @@ function validateWithdrawalAmount(showError){
   var err=document.getElementById('with-amount-error');
   if(!input||!row||!err)return true;
   var amt=parseFloat(input.value)||0;
-  var live=Number(S.bals.live||0);
-  var withdrawalLimit=Number(S.withdrawLimit||STORE.withdrawLimit||0);
-  var overLimit=withdrawalLimit>0 && amt>withdrawalLimit;
+  var limits=getPaymentLimitsConfig();
+  var pendingSum=_getPendingWithdrawalTotal();
+  var live=Math.max(0, Math.round(((Number(S.bals.live||0))-pendingSum)*100)/100);
+  var userMax=Number(S.withdrawLimit||STORE.withdrawLimit||0);
+  var maxCap=userMax>0 ? Math.min(userMax, limits.maxWithdraw) : limits.maxWithdraw;
+  var overLimit=amt>maxCap;
+  var underLimit=amt>0 && amt<limits.minWithdraw;
   var insufficient=amt>live;
   if(_withdrawFundsErrorTimer){ clearTimeout(_withdrawFundsErrorTimer); _withdrawFundsErrorTimer=null; }
-  row.classList.toggle('with-amount-insufficient', insufficient && showError);
+  row.classList.toggle('with-amount-insufficient', (insufficient||overLimit||underLimit) && showError);
   if(showError){
-    err.textContent=overLimit?'Maximum withdrawal is $'+withdrawalLimit.toFixed(2):(insufficient?'Not enough funds':'');
-    err.classList.toggle('is-visible', insufficient || overLimit);
-    if(insufficient || overLimit){
+    err.textContent=overLimit?'Maximum withdrawal is $'+maxCap.toFixed(2):(underLimit?'Minimum withdrawal is $'+limits.minWithdraw.toFixed(2):(insufficient?'Not enough funds ($'+live.toFixed(2)+' available)':''));
+    err.classList.toggle('is-visible', insufficient || overLimit || underLimit);
+    if(insufficient || overLimit || underLimit){
       _withdrawFundsErrorTimer=setTimeout(function(){
         var e=document.getElementById('with-amount-error');
         var r=document.getElementById('with-amount-row');
         if(e){e.textContent='';e.classList.remove('is-visible');}
         if(r){r.classList.remove('with-amount-insufficient');}
         _withdrawFundsErrorTimer=null;
-      },1000);
+      },1500);
     }
   }else{
     err.textContent='';
     err.classList.remove('is-visible');
   }
-  return !insufficient && !overLimit;
+  return !insufficient && !overLimit && !underLimit;
 }
 function calcWithConvW(val){
   var usd=parseFloat(val)||0; var local=(_wdCur==='USDT'||_wdCur==='USD')?usd:(usd*(_wdRate||1));
@@ -8536,7 +8629,15 @@ async function submitWithdrawal(methodId, methodName, cur){
   if(!lname){ toast('Enter your last name','down'); return; }
   if(!acct){ toast('Enter your '+methodName+' account number','down'); return; }
   if(amt<=0){ toast('Enter withdrawal amount','down'); return; }
-  if(amt<10){ toast('Minimum withdrawal $10','down'); return; }
+  var limits=getPaymentLimitsConfig();
+  if(amt<limits.minWithdraw){ validateWithdrawalAmount(true); toast('Minimum withdrawal is $'+limits.minWithdraw.toFixed(2),'down'); return; }
+  if(limits.requestCooldownSec>0 && window._lastWitSubmitAt){
+    var elapsedWitSec=Math.floor((Date.now()-window._lastWitSubmitAt)/1000);
+    if(elapsedWitSec<limits.requestCooldownSec){
+      toast('Please wait '+(limits.requestCooldownSec-elapsedWitSec)+'s before submitting another withdrawal request.','down');
+      return;
+    }
+  }
   var submitName=String(methodName||'').toLowerCase();
   var submitBinance=String(methodId||'').toLowerCase()==='binance' || submitName.indexOf('binance')>=0;
   var submitWallet=cur==='USDT' || submitName.indexOf('usdt')>=0;
@@ -8544,8 +8645,11 @@ async function submitWithdrawal(methodId, methodName, cur){
   if(!submitBinance && !submitWallet && !/^\d{11}$/.test(acct)){ toast('Enter a valid 11-digit account number.','down'); return; }
   if(submitWallet && acct.length<10){ toast('Enter a valid wallet address','down'); return; }
   var currentWithdrawLimit=Number(S.withdrawLimit||STORE.withdrawLimit||0);
-  if(currentWithdrawLimit>0 && amt>currentWithdrawLimit){ validateWithdrawalAmount(true); toast('Maximum withdrawal is $'+currentWithdrawLimit.toFixed(2),'down'); return; }
-  if(amt>Number(S.bals.live||0)){ validateWithdrawalAmount(true); toast('Not enough funds in live balance ($'+Number(S.bals.live||0).toFixed(2)+' available)','down'); return; }
+  var effMaxWd=currentWithdrawLimit>0 ? Math.min(currentWithdrawLimit, limits.maxWithdraw) : limits.maxWithdraw;
+  if(amt>effMaxWd){ validateWithdrawalAmount(true); toast('Maximum withdrawal is $'+effMaxWd.toFixed(2),'down'); return; }
+  var pendingSum=_getPendingWithdrawalTotal();
+  var availLive=Math.max(0, Math.round(((Number(S.bals.live||0))-pendingSum)*100)/100);
+  if(amt>availLive){ validateWithdrawalAmount(true); toast('Not enough funds in live balance ($'+availLive.toFixed(2)+' available)','down'); return; }
 
   window._witSubmitting=true;
   var confirmBtn=document.querySelector('#withdrawal-page .with-confirm-btn');
@@ -8556,17 +8660,9 @@ async function submitWithdrawal(methodId, methodName, cur){
     var withdrawalInternalId='WIT_'+Date.now();
     var fsCurEmail=window.__qxFirestore?.getCurrentUser?.()?.email||'';
     var _wdEmail=normalizeLoginEmail(STORE.currentUserEmail||STORE.loggedIn||fsCurEmail||S.adm.email||'')||(STORE.currentUserEmail||STORE.loggedIn||fsCurEmail||S.adm.email||'');
-    var prevLiveBal=Number(S.bals.live||0);
-    var tx={ id:withdrawalInternalId,type:'withdrawal',method:methodName,methodId:methodId,amount:amt,account:acct,accountType:'live',accountLabel:'Live Account',firstName:fname,lastName:lname,currency:cur,status:'pending',historyId:_makePaymentHistoryId(withdrawalInternalId+Math.random()),remark:'',user_email:_wdEmail,userEmail:_wdEmail,userId:STORE.userId||S.adm.userId||'',_srvSynced:false,_fsSynced:false,time:new Date().toLocaleString(),createdAt:Date.now(),created_at:new Date().toISOString() };
-    S.transactions.unshift(tx); _savePaymentHistoryCache(_wdEmail,S.transactions); renderPaymentsPage(); renderWithdrawalRecent();
-    S.bals.live=Math.round((prevLiveBal-amt)*100)/100;
-    var _wdTs=Date.now();
-    STORE.liveBal=S.bals.live;
-    STORE.liveBalUpdatedAt=_wdTs;
-    STORE.balanceUpdatedAt=Math.max(Number(STORE.balanceUpdatedAt)||0,_wdTs);
-    updateBal(); saveS();
-    _saveLocalUserBalance(_wdEmail, S.bals.live, S.bals.demo, _wdTs);
-    _updateLocalUserRecord(_wdEmail, function(u){ u.liveBal = S.bals.live; return u; });
+    var tx={ id:withdrawalInternalId,type:'withdrawal',method:methodName,methodId:methodId,amount:amt,account:acct,accountType:'live',accountLabel:'Live Account',firstName:fname,lastName:lname,currency:cur,status:'pending',deductedOnSubmit:false,historyId:_makePaymentHistoryId(withdrawalInternalId+Math.random()),remark:'',user_email:_wdEmail,userEmail:_wdEmail,userId:STORE.userId||S.adm.userId||'',_srvSynced:false,_fsSynced:false,time:new Date().toLocaleString(),createdAt:Date.now(),created_at:new Date().toISOString() };
+    // Live balance stays unchanged on submit; deduction only occurs after Admin / server approval.
+    S.transactions.unshift(tx); _savePaymentHistoryCache(_wdEmail,S.transactions); renderPaymentsPage(); renderWithdrawalRecent(); saveS();
     var txOutcome = await Promise.race([
       sbSaveTxGlobal(tx).then(function(okSrv){
         _savePaymentHistoryCache(_wdEmail, S.transactions);
@@ -8578,43 +8674,23 @@ async function submitWithdrawal(methodId, methodName, cur){
       new Promise(function(resolve){ setTimeout(function(){ resolve('timeout'); }, 15000); })
     ]);
     if(tx._serverRejectedError || txOutcome === false){
-      var wdErrMsg = tx._serverRejectedError || tx._fsError || (tx._srvError==='Authentication required' ? 'Session expired. Please sign in again (or continue with Google) and retry.' : tx._srvError) || 'Failed to submit withdrawal request. Please check your connection and try again.';
-      console.error('[WITHDRAWAL] Request failed:', { rejected: tx._serverRejectedError||'', fsError: tx._fsError||'', srvError: tx._srvError||'', outcome: txOutcome });
+      var fallbackWdMsg = tx._srvUnreachable
+        ? 'Cloud sync required on this preview link. Please continue with Google Sign-In or open the main app link and try again.'
+        : 'Failed to submit withdrawal request. Please check your connection and try again.';
+      var wdErrMsg = String(tx._serverRejectedError || tx._fsError || (tx._srvError==='Authentication required' ? 'Session expired. Please sign in again (or continue with Google) and retry.' : tx._srvError) || fallbackWdMsg)
+        .replace(/^(COOLDOWN|LIMIT|VALIDATION|TURNOVER_LOCKED|INSUFFICIENT_BALANCE|AUTH_REQUIRED):/,'');
+      console.error('[WITHDRAWAL] Request failed:', { rejected: tx._serverRejectedError||'', fsError: tx._fsError||'', srvError: tx._srvError||'', unreachable: !!tx._srvUnreachable, outcome: txOutcome });
       S.transactions = (S.transactions||[]).filter(function(item){ return item && item.id !== withdrawalInternalId; });
       _savePaymentHistoryCache(_wdEmail, S.transactions);
-      S.bals.live = prevLiveBal;
-      var _revTs = Date.now();
-      STORE.liveBal = prevLiveBal;
-      STORE.liveBalUpdatedAt = _revTs;
-      STORE.balanceUpdatedAt = Math.max(Number(STORE.balanceUpdatedAt)||0, _revTs);
-      updateBal(); saveS();
-      _saveLocalUserBalance(_wdEmail, prevLiveBal, S.bals.demo, _revTs);
-      _updateLocalUserRecord(_wdEmail, function(u){ u.liveBal = prevLiveBal; return u; });
+      saveS();
       renderPaymentsPage();
       updateWithdrawalSection();
       toast(wdErrMsg, 'down');
       return;
     }
+    window._lastWitSubmitAt=Date.now();
     if(tx._fsSynced !== true){
-      setTimeout(function(){ _flushUnsyncedLocalTransactions(_wdEmail).catch(function(){}); }, 1500);
-    }
-    if(fbDb && _fbRtdbAlive === true && _wdEmail && typeof _applyAuthoritativeBalanceDelta==='function'){
-      var _withdrawOp='withdraw:'+String(withdrawalInternalId);
-      _savePendingBalanceOp(_wdEmail,'live',-amt,_withdrawOp);
-      _applyAuthoritativeBalanceDelta(_wdEmail,'live',-amt,_withdrawOp)
-        .then(function(v){
-          if(v && Number.isFinite(Number(v.liveBal))){
-            S.bals.live=Number(v.liveBal); STORE.liveBal=S.bals.live;
-            STORE.liveBalUpdatedAt=Number(v.liveBalUpdatedAt)||Number(v.balanceUpdatedAt)||STORE.liveBalUpdatedAt||0;
-            STORE.balanceUpdatedAt=Math.max(Number(STORE.balanceUpdatedAt)||0,Number(v.balanceUpdatedAt)||0);
-            updateBal(); saveStore(STORE);
-          }
-        }).catch(function(e){console.warn('[WD] authoritative balance mutation:',e&&e.message||e);});
-    }
-    if(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser()){
-      window.__qxFirestore.updateUserFields('', { liveBal: S.bals.live }).catch(function(e){
-        console.warn('[WD] firestore balance sync:', e&&e.message||e);
-      });
+      setTimeout(function(){ _flushUnsyncedLocalTransactions(_wdEmail).catch(function(e){ console.error('[WITHDRAWAL] flush retry error:', e); }); }, 1500);
     }
     sbPush();
     try{ if(typeof renderWithdrawalRecent==='function') renderWithdrawalRecent(); }catch(_eWdRec){}
@@ -8626,12 +8702,15 @@ async function submitWithdrawal(methodId, methodName, cur){
     }else if(hasCloudUserWd && tx._fsError){
       toast('⚠️ Cloud sync issue: '+tx._fsError+' (Retrying...)','down');
     }else if(tx._srvSynced===true && !hasCloudUserWd){
-      toast('✅ Saved on this server. Sign in with Google for cross-device Admin sync.','info');
+      toast('✅ Withdrawal submitted! Pending approval.','info');
     }else if(!hasCloudUserWd){
       toast('✅ Saved locally. Sign in with Google so Admin receives requests across devices.','info');
     }else{
       toast('✅ Withdrawal submitted! Syncing to Admin...','info');
     }
+  }catch(wdErr){
+    console.error('[WITHDRAWAL] Unexpected submit error:', wdErr);
+    toast((wdErr&&wdErr.message)||'Failed to submit withdrawal request.','down');
   }finally{
     window._witSubmitting=false;
     if(confirmBtn){ confirmBtn.disabled=false; confirmBtn.innerHTML=origBtnHtml||'Confirm <span>›</span>'; }
@@ -9637,13 +9716,10 @@ function renderTrades(f){
   if(!el) return;
   const filter=f||_currentFilter;
   if(filter==='tx'){ el.innerHTML=renderTransactionHistory(); return; }
-  // Trades page is strictly for REAL-balance trades. Do not treat records with
-  // a missing account marker as live: older/demo records may lack that field.
-  // Closed history is retained only for the current local calendar day and is
-  // therefore cleared from this view at midnight.
+  // Trades page shows strictly REAL-balance trades from the last 5 days.
   try{ if(typeof _pruneClosedTradeHistory==='function') _pruneClosedTradeHistory(); }catch(_ePrune){}
   var historyCutoff=0;
-  try{ historyCutoff=typeof _tradeHistoryDayStart==='function'?_tradeHistoryDayStart():(new Date()).setHours(0,0,0,0); }catch(_eCut){ historyCutoff=(new Date()).setHours(0,0,0,0); }
+  try{ historyCutoff=typeof _tradeHistoryDayStart==='function'?_tradeHistoryDayStart():(Date.now() - 5 * 24 * 60 * 60 * 1000); }catch(_eCut){ historyCutoff=Date.now() - 5 * 24 * 60 * 60 * 1000; }
   let trades=[...(S.openTrades||[]),...(S.closedTrades||[])].filter(function(t){
     if(!t || t.isDemo===true || String(t.acc||'').toLowerCase()!=='live') return false;
     if(t.status==='open') return true;
@@ -10267,10 +10343,20 @@ function openOv(id){
       if(docLoading) docLoading.style.display='none';
       if(docSection) docSection.style.display=(!STORE.verified && STORE.documentVerificationStarted===true)?'block':'none';
     }catch(e){}
+    try{ if(typeof refreshMyReferralCode==='function') refreshMyReferralCode(); if(typeof refreshMyReferralStats==='function') refreshMyReferralStats(); }catch(eRef){ console.error('[REFERRAL] account open refresh error:', eRef); }
   }
   if(id==='trades-page'){
     window._txPage=0;
     if(typeof renderTrades==='function') renderTrades(_currentFilter);
+    if(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser() && window.__qxFirestore.fetchUserTrades){
+      window.__qxFirestore.fetchUserTrades().then(function(fsTrades){
+        if(Array.isArray(fsTrades) && fsTrades.length){
+          S.closedTrades=_mergeClosedTradeHistory(S.closedTrades, fsTrades);
+          if(typeof _pruneClosedTradeHistory==='function') _pruneClosedTradeHistory();
+          if(typeof renderTrades==='function') renderTrades(_currentFilter);
+        }
+      }).catch(function(e){ console.error('[TRADES] Firestore 5-day fetch error:', e); });
+    }
   }
   if(id==='tournament-page') renderTournaments('active');
   if(id==='top-page'){
@@ -10983,7 +11069,7 @@ function afterLogin(email){
       },delay);
     });
 
-    setTimeout(function(){ try{ initApp(); }catch(e){ console.error('[afterLogin] initApp error:', e); } try{ _restoreUserOpenPage(); }catch(e){} try{ refreshMyReferralCode(); }catch(_eRefCode){} try{ _startUserSyncPolling(email); }catch(_ePoll){} }, 30);
+    setTimeout(function(){ try{ initApp(); }catch(e){ console.error('[afterLogin] initApp error:', e); } try{ _restoreUserOpenPage(); }catch(e){} try{ refreshMyReferralCode(); if(typeof refreshMyReferralStats==='function') refreshMyReferralStats(); }catch(_eRefCode){} try{ _startUserSyncPolling(email); }catch(_ePoll){} }, 30);
   }
   function applyLocalUser(){
     _hydrateUserLocalState(email, false);
@@ -11379,7 +11465,7 @@ async function doLogin(){
       _activateDeviceRemovalLock(email, srvRes.data);
       return;
     }
-    if(srvRes.status===404){
+    if(srvRes.isJson && srvRes.status===404){
       // Migrate pre-existing local account seamlessly onto the server DB if password matches
       var localMatch=(getUsers()||[]).find(function(u){ return normalizeLoginEmail(u.email)===email; });
       if(localMatch){
@@ -11509,7 +11595,32 @@ function _referralFeedback(message,ok){
   el.style.color=ok?'#0ecb81':'#f6465d';
   el.textContent=message||'';
 }
-function _cleanReferralCode(v){return String(v||'').trim().toUpperCase().replace(/[^A-Z0-9-]/g,'').slice(0,24);}
+function _cleanReferralCode(v){return String(v||'').trim().toUpperCase().replace(/[^A-Z0-9-]/g,'').slice(0,16);}
+function _getPendingReferralCode(){
+  try{
+    var params=new URLSearchParams(window.location.search||'');
+    var fromUrl=_cleanReferralCode(params.get('ref')||'');
+    if(fromUrl && fromUrl.length>=6){
+      try{ localStorage.setItem('qx_pending_ref_code', fromUrl); }catch(_eLs){}
+      return fromUrl;
+    }
+  }catch(_eUrl){}
+  try{ return _cleanReferralCode(localStorage.getItem('qx_pending_ref_code')||''); }catch(_eLs2){ return ''; }
+}
+(function _captureReferralCodeFromUrl(){
+  try{
+    var pending=_getPendingReferralCode();
+    if(!pending) return;
+    var fill=function(){
+      var inp=document.getElementById('reg-promo');
+      if(inp && !inp.value) inp.value=pending;
+      _referralAppliedCode=pending;
+      _referralFeedback('Referral code from invite link: '+pending, true);
+    };
+    if(document.readyState==='loading') document.addEventListener('DOMContentLoaded', fill, {once:true});
+    else setTimeout(fill, 50);
+  }catch(_eCap){}
+})();
 async function applyReferralCode(ev){
   if(ev&&ev.preventDefault) ev.preventDefault();
   var input=document.getElementById('reg-promo');
@@ -11521,55 +11632,49 @@ async function applyReferralCode(ev){
     var srvRef=await _qxApi('/api/referral/apply','POST',{code:code,email:curEmail},false);
     if(srvRef.ok && srvRef.data && srvRef.data.ok){
       _referralAppliedCode=code;
-      _referralFeedback('Referral code applied. $8 bonus',true);
+      try{ localStorage.setItem('qx_pending_ref_code', code); }catch(_e){}
+      _referralFeedback('Referral code applied! Referrer gets $2 pending bonus after your first $10+ deposit.',true);
       return;
     }
     if(srvRef.isJson && srvRef.status>=400 && srvRef.status<500 && srvRef.data && typeof srvRef.data.error==='string' && srvRef.data.error.trim()){
+      if(window.__qxFirestore && window.__qxFirestore.validateReferralCode){
+        var fsChk=await window.__qxFirestore.validateReferralCode(code, window.__qxFirestore.getCurrentUser()?.uid||'');
+        if(fsChk && fsChk.valid){
+          _referralAppliedCode=fsChk.code;
+          try{ localStorage.setItem('qx_pending_ref_code', fsChk.code); }catch(_e){}
+          _referralFeedback('Referral code applied! Referrer gets $2 pending bonus after your first $10+ deposit.',true);
+          return;
+        }
+      }
       _referralFeedback(srvRef.data.error||'Referral code not found.',false);
       return;
     }
-    var ready=await _probeFirebaseRtdb(2500);
-    if(!ready || !fbDb){
-      var localOwner=(getUsers()||[]).find(function(u){ return _cleanReferralCode(u.referralCode||'')===code; });
-      if(!localOwner){ _referralFeedback('Referral code not found.',false); return; }
-      var curLocal=normalizeLoginEmail((document.getElementById('reg-email')||{}).value||'');
-      if(localOwner.email && curLocal && normalizeLoginEmail(localOwner.email)===curLocal){
-        _referralFeedback('You cannot use your own referral code.',false);
+    if(window.__qxFirestore && window.__qxFirestore.validateReferralCode){
+      var fsChk2=await window.__qxFirestore.validateReferralCode(code, window.__qxFirestore.getCurrentUser()?.uid||'');
+      if(fsChk2 && fsChk2.valid){
+        _referralAppliedCode=fsChk2.code;
+        try{ localStorage.setItem('qx_pending_ref_code', fsChk2.code); }catch(_e){}
+        _referralFeedback('Referral code applied! Referrer gets $2 pending bonus after your first $10+ deposit.',true);
         return;
       }
-      _referralAppliedCode=code;
-      _referralFeedback('Referral code applied. $8 bonus',true);
+      if(fsChk2 && fsChk2.error){ _referralFeedback(fsChk2.error,false); return; }
+    }
+    var localOwner=(getUsers()||[]).find(function(u){ return _cleanReferralCode(u.referralCode||'')===code; });
+    if(!localOwner){ _referralFeedback('Referral code not found.',false); return; }
+    if(localOwner.email && curEmail && normalizeLoginEmail(localOwner.email)===curEmail){
+      _referralFeedback('You cannot use your own referral code.',false);
       return;
     }
-    var snap=await _fbWithTimeout(fbDb.ref('qx_referral_codes/'+code).get(), 3500);
-    if(!snap.exists()) {
-      var legacy=await _fbWithTimeout(fbDb.ref('qx_users').orderByChild('referralCode').equalTo(code).limitToFirst(1).get(), 3500);
-      if(legacy.exists()){
-        var legacyUsers=legacy.val()||{}, legacyKey=Object.keys(legacyUsers)[0], legacyOwner=legacyUsers[legacyKey]||{};
-        if(legacyOwner.email){
-          var repaired=await _fbWithTimeout(fbDb.ref('qx_referral_codes/'+code).transaction(function(cur){
-            if(cur) return cur;
-            return {email:normalizeLoginEmail(legacyOwner.email),userKey:legacyKey,createdAt:Date.now()};
-          }), 3500);
-          snap=repaired&&repaired.snapshot?repaired.snapshot:snap;
-        }
-      }
-    }
-    if(!snap.exists()) {_referralFeedback('Referral code not found.',false);return;}
-    var owner=snap.val()||{};
-    var current=normalizeLoginEmail((document.getElementById('reg-email')||{}).value||'');
-    if(owner.email && current && normalizeLoginEmail(owner.email)===current){_referralFeedback('You cannot use your own referral code.',false);return;}
     _referralAppliedCode=code;
-    _referralFeedback('Referral code applied. $8 bonus',true);
+    _referralFeedback('Referral code applied! Referrer gets $2 pending bonus after your first $10+ deposit.',true);
   }catch(e){
-    console.warn('[Referral] apply failed:',e&&e.message||e);
-    var msg=String(e&&e.message||'');
-    _referralFeedback(/permission_denied|permission denied|insufficient permissions/i.test(msg)?'Firebase database rules blocked this request.':'Referral code not found.',false);
+    console.error('[Referral] apply failed:', e);
+    _referralFeedback('Could not validate referral code. Please try again.',false);
   }
 }
 function _randomReferralCode(){
-  var chars='ABCDEFGHJKLMNPQRSTUVWXYZ23456789', out='QX-';
-  for(var i=0;i<8;i++) out+=chars.charAt(Math.floor(Math.random()*chars.length));
+  var chars='ABCDEFGHJKLMNPQRSTUVWXYZ23456789', out='';
+  for(var i=0;i<7;i++) out+=chars.charAt(Math.floor(Math.random()*chars.length));
   return out;
 }
 async function _reserveReferralCode(email){
@@ -11601,7 +11706,7 @@ async function _ensureMyReferralCode(email){
         saveUsers(all);
       }
     }catch(_eSaveLocalOnlyRef){}
-    var disp=document.getElementById('my-referral-code'); if(disp) disp.textContent=localCode;
+    _updateReferralLinkDom(localCode);
     return localCode;
   }
   var key=uKey(email), userRef=fbDb.ref('qx_users/'+key), dataRef=fbDb.ref('qx_users_data/'+key);
@@ -11627,8 +11732,72 @@ async function _ensureMyReferralCode(email){
   try{
     if(localUser){ localUser.referralCode=code; var all2=getUsers()||[]; all2=all2.map(function(u){return normalizeLoginEmail(u.email||'')===email?Object.assign({},u,{referralCode:code}):u;}); saveUsers(all2); }
   }catch(_eSaveLocalReferral){}
-  var display=document.getElementById('my-referral-code'); if(display) display.textContent=code;
+  _updateReferralLinkDom(code);
   return code;
+}
+function _updateReferralLinkDom(code){
+  var disp=document.getElementById('my-referral-code');
+  if(disp && code) disp.textContent=code;
+  var linkEl=document.getElementById('my-referral-link');
+  if(linkEl){
+    var origin=(window.location&&window.location.origin&&window.location.origin!=='null')?window.location.origin:'https://quotex.app';
+    linkEl.textContent=code?(origin+'/?ref='+encodeURIComponent(code)):(origin+'/?ref=...');
+  }
+}
+function _applyReferralStatsToDom(stats){
+  stats=stats||{};
+  var code=_cleanReferralCode(stats.referralCode||STORE.referralCode||'');
+  if(code){ STORE.referralCode=code; _updateReferralLinkDom(code); }
+  var regEl=document.getElementById('ref-stat-registered');
+  var qualEl=document.getElementById('ref-stat-qualifying');
+  var earnEl=document.getElementById('ref-stat-earned');
+  var pendEl=document.getElementById('ref-stat-pending');
+  var claimBtn=document.getElementById('ref-claim-btn');
+  var regCnt=Math.max(0, Number(stats.referralCount)||0);
+  var qualCnt=Math.max(0, Number(stats.qualifyingReferralCount)||0);
+  var earned=Math.max(0, Number(stats.referralBonusEarned)||0);
+  var pending=Math.max(0, Math.round((Number(stats.referralBonusPending)||0)*100)/100);
+  if(regEl) regEl.textContent=String(regCnt);
+  if(qualEl) qualEl.textContent=String(qualCnt);
+  if(earnEl) earnEl.textContent='$'+earned.toFixed(2);
+  if(pendEl) pendEl.textContent='$'+pending.toFixed(2);
+  if(claimBtn && !window._claimBonusBusy){
+    claimBtn.disabled=!(pending>0);
+    claimBtn.style.opacity=pending>0?'1':'.5';
+    claimBtn.textContent='Claim Bonus ($'+pending.toFixed(2)+')';
+  }
+}
+async function refreshMyReferralStats(){
+  var email=normalizeLoginEmail(STORE.currentUserEmail||STORE.loggedIn||'');
+  if(!email) return;
+  try{
+    var stats={
+      referralCode:STORE.referralCode||'',
+      referralCount:Number(STORE.referralCount)||0,
+      qualifyingReferralCount:Number(STORE.qualifyingReferralCount)||0,
+      referralBonusPending:Number(STORE.referralBonusPending)||0,
+      referralBonusEarned:Number(STORE.referralBonusEarned)||0
+    };
+    _applyReferralStatsToDom(stats);
+    var srv=await _qxApi('/api/referral/stats','GET',null,false,8000);
+    if(srv && srv.ok && srv.data && srv.data.ok){
+      stats.referralCode=srv.data.referralCode||stats.referralCode;
+      stats.referralCount=Math.max(stats.referralCount, Number(srv.data.referralCount)||0);
+      stats.qualifyingReferralCount=Math.max(stats.qualifyingReferralCount, Number(srv.data.qualifyingReferralCount)||0);
+      stats.referralBonusPending=Math.max(stats.referralBonusPending, Number(srv.data.referralBonusPending)||0);
+      stats.referralBonusEarned=Math.max(stats.referralBonusEarned, Number(srv.data.referralBonusEarned)||0);
+    }
+    if(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser() && window.__qxFirestore.fetchUserReferrals){
+      var fsRef=await window.__qxFirestore.fetchUserReferrals();
+      if(fsRef){
+        stats.referralCount=Math.max(stats.referralCount, Number(fsRef.totalRegistered)||0);
+        stats.qualifyingReferralCount=Math.max(stats.qualifyingReferralCount, Number(fsRef.qualifyingCount)||0);
+      }
+    }
+    _applyReferralStatsToDom(stats);
+  }catch(e){
+    console.error('[Referral] refreshMyReferralStats error:', e);
+  }
 }
 function refreshMyReferralCode(){
   var email=normalizeLoginEmail(STORE.currentUserEmail||STORE.loggedIn||'');
@@ -11637,14 +11806,14 @@ function refreshMyReferralCode(){
   var localUser=null;
   try{ localUser=(getUsers()||[]).find(function(u){return normalizeLoginEmail(u.email||'')===email;})||null; }catch(_eLocalRefDisplay){}
   var knownCode=_cleanReferralCode((localUser&&localUser.referralCode)||STORE.referralCode||'');
-  if(knownCode && display) display.textContent=knownCode;
+  if(knownCode) _updateReferralLinkDom(knownCode);
   else if(display) display.textContent='Generating code…';
   _ensureMyReferralCode(email).then(function(code){
-    if(code && display) display.textContent=code;
+    if(code) _updateReferralLinkDom(code);
   }).catch(function(e){
-    console.warn('[Referral] code load failed:',e&&e.message||e);
+    console.error('[Referral] code load failed:', e);
     var fallbackCode=knownCode||_randomReferralCode();
-    if(display) display.textContent=fallbackCode;
+    _updateReferralLinkDom(fallbackCode);
   });
 }
 async function _qxCopyTextOneClick(text){
@@ -11668,21 +11837,82 @@ async function _qxCopyTextOneClick(text){
 }
 async function copyMyReferralCode(){
   var el=document.getElementById('my-referral-code');
-  var code=el?String(el.textContent||'').trim():'';
-  if(!/^QX-[A-Z0-9]{8}$/.test(code)){
+  var code=_cleanReferralCode(el?el.textContent:'');
+  if(!/^[A-Z0-9\-]{6,16}$/.test(code)){
     var email=normalizeLoginEmail(STORE.currentUserEmail||STORE.loggedIn||'');
     if(email){
-      try{ code=await _ensureMyReferralCode(email); if(el&&code) el.textContent=code; }
-      catch(e){ console.warn('[Referral] one-click copy could not load code:',e&&e.message||e); }
+      try{ code=await _ensureMyReferralCode(email); if(code) _updateReferralLinkDom(code); }
+      catch(e){ console.error('[Referral] one-click copy could not load code:', e); }
     }
   }
-  if(!/^QX-[A-Z0-9]{8}$/.test(String(code||''))){
+  if(!/^[A-Z0-9\-]{6,16}$/.test(String(code||''))){
     toast('Referral code is still loading. Please tap Copy again.','info');
     refreshMyReferralCode(); return;
   }
   var copied=await _qxCopyTextOneClick(code);
   if(copied) toast('Referral code copied!','up');
   else toast('Copy failed. Please select the code and copy it.','info');
+}
+async function copyMyReferralLink(){
+  var el=document.getElementById('my-referral-code');
+  var code=_cleanReferralCode(el?el.textContent:'');
+  if(!/^[A-Z0-9\-]{6,16}$/.test(code)){
+    var email=normalizeLoginEmail(STORE.currentUserEmail||STORE.loggedIn||'');
+    if(email){
+      try{ code=await _ensureMyReferralCode(email); if(code) _updateReferralLinkDom(code); }
+      catch(e){ console.error('[Referral] link copy load failed:', e); }
+    }
+  }
+  if(!/^[A-Z0-9\-]{6,16}$/.test(String(code||''))){
+    toast('Referral link is still loading. Please tap again.','info');
+    refreshMyReferralCode(); return;
+  }
+  var origin=(window.location&&window.location.origin&&window.location.origin!=='null')?window.location.origin:'https://quotex.app';
+  var url=origin+'/?ref='+encodeURIComponent(code);
+  var copied=await _qxCopyTextOneClick(url);
+  if(copied) toast('Shareable referral link copied!','up');
+  else toast('Copy failed. Please copy the link manually.','info');
+}
+async function claimMyReferralBonus(){
+  if(window._claimBonusBusy) return;
+  var btn=document.getElementById('ref-claim-btn');
+  window._claimBonusBusy=true;
+  if(btn){ btn.disabled=true; btn.textContent='Claiming...'; }
+  try{
+    var res=await _qxApi('/api/referral/claim','POST',{},false,12000);
+    if(!res.ok || !res.data || !res.data.ok){
+      var errMsg=(res.data&&res.data.error)||(res.unreachable?'Referral claim requires the active app server or Cloud Functions.':res.error)||'Could not claim referral bonus. Ensure Cloud Functions or backend session is active.';
+      console.error('[Referral] claim error:', res);
+      toast(errMsg,'down');
+      return;
+    }
+    var claimedAmt=Number(res.data.claimedAmount)||0;
+    if(Number.isFinite(Number(res.data.liveBal))){
+      S.bals.live=Number(res.data.liveBal);
+      STORE.liveBal=S.bals.live;
+      STORE.liveBalUpdatedAt=Date.now();
+    }
+    STORE.referralBonusPending=0;
+    STORE.referralBonusEarned=Number(res.data.referralBonusEarned)||((Number(STORE.referralBonusEarned)||0)+claimedAmt);
+    if(res.data.tx) S.transactions=_mergePaymentTransactions(S.transactions, [res.data.tx]);
+    updateBal();
+    saveS();
+    _applyReferralStatsToDom({
+      referralCode:STORE.referralCode,
+      referralCount:STORE.referralCount,
+      qualifyingReferralCount:STORE.qualifyingReferralCount,
+      referralBonusPending:0,
+      referralBonusEarned:STORE.referralBonusEarned
+    });
+    renderPaymentsPage();
+    toast('✅ Claimed $'+claimedAmt.toFixed(2)+' into Live Balance!','up');
+  }catch(e){
+    console.error('[Referral] claim exception:', e);
+    toast((e&&e.message)||'Claim failed. Please try again.','down');
+  }finally{
+    window._claimBonusBusy=false;
+    await refreshMyReferralStats();
+  }
 }
 async function _creditReferralRewardForFirstDeposit(email,tx){
   if(!fbDb||!email||!tx||String(tx.type||'').toLowerCase()!=='deposit'||!['approved','confirmed','success'].includes(String(tx.status||'').toLowerCase())) return;
@@ -11791,7 +12021,7 @@ async function doRegister(){
   }catch(_localRegCheckErr){}
 
   var regBtn=document.getElementById('reg-submit-btn');
-  var promoCode=_cleanReferralCode((document.getElementById('reg-promo')||{}).value||'');
+  var promoCode=_cleanReferralCode((document.getElementById('reg-promo')||{}).value||'')||_getPendingReferralCode();
   _registerBusy=true;
   if(regBtn) regBtn.disabled=true;
   try{
@@ -11805,6 +12035,7 @@ async function doRegister(){
       deviceId:_getDeviceId()
     },false);
     if(srvReg.ok && srvReg.data && srvReg.data.ok){
+      try{ localStorage.removeItem('qx_pending_ref_code'); }catch(_eClearRef){}
       _setQxUserToken(srvReg.data.token||'');
       var srvUid=srvReg.data.userId||uniqueUserId();
       var srvLive=Number(srvReg.data.liveBal)||0;
@@ -11819,8 +12050,7 @@ async function doRegister(){
       try{ applyProfileAvatar(); }catch(_eAv){}
       STORE.liveBal=srvLive; STORE.demoBal=srvDemo;
       STORE.currentUserEmail=email;
-      if(srvReg.data.referralCode) STORE.referralCode=srvReg.data.referralCode;
-      var _srvRefDisp=document.getElementById('my-referral-code'); if(_srvRefDisp && srvReg.data.referralCode) _srvRefDisp.textContent=srvReg.data.referralCode;
+      if(srvReg.data.referralCode){ STORE.referralCode=srvReg.data.referralCode; _updateReferralLinkDom(srvReg.data.referralCode); }
       setAuthStatus(errEl, '');
       afterLogin(email);
       return;
@@ -11844,6 +12074,7 @@ async function doRegister(){
     if(firebaseAlive && fbDb){
       var res=await fbRegisterUser(email, hashPass(pass), regCountry, promoCode);
       if(res && res.ok){
+        try{ localStorage.removeItem('qx_pending_ref_code'); }catch(_eClearRef2){}
         var newUid = res.userId || uniqueUserId();
         var users = getUsers().filter(function(u){ return normalizeLoginEmail(u.email) !== email; });
         users.push({email:email, passHash:hashPass(pass), liveBal:Number(res.liveBal)||0, demoBal:10000, userId:newUid, country:regCountry, countryCode:regCountry, status:'active', active:true, banned:false, blocked:false, removed:false, deviceId:_getDeviceId(), nickname:'', profileFname:'', profileLname:'', profileCountry:regCountryName, profileDob:'', profileAddress:'', profileUpdatedAt:0, verified:false, selfieVerified:false, referralCode:res.referralCode||'', referredByEmail:res.referredByEmail||'', createdAt:Date.now()});
@@ -11855,8 +12086,7 @@ async function doRegister(){
         applyProfileAvatar();
         STORE.liveBal = Number(res.liveBal)||0; STORE.demoBal = 10000;
         STORE.currentUserEmail = email;
-        if(res.referralCode) STORE.referralCode=res.referralCode;
-        var _newReferralDisplay=document.getElementById('my-referral-code'); if(_newReferralDisplay && res.referralCode) _newReferralDisplay.textContent=res.referralCode;
+        if(res.referralCode){ STORE.referralCode=res.referralCode; _updateReferralLinkDom(res.referralCode); }
         setAuthStatus(errEl, '');
         afterLogin(email);
         return;
@@ -11891,7 +12121,6 @@ async function doRegister(){
     if(promoCode){
       var localOwner=localUsers.find(function(u){ return _cleanReferralCode(u.referralCode||'')===promoCode; });
       if(localOwner && normalizeLoginEmail(localOwner.email)!==email){
-        localRefBonus=8;
         localReferrerEmail=normalizeLoginEmail(localOwner.email);
       }
     }
@@ -11907,7 +12136,8 @@ async function doRegister(){
     STORE.liveBal=localRefBonus; STORE.demoBal=10000;
     STORE.currentUserEmail=email;
     STORE.referralCode=ownLocalRefCode;
-    var _localRefDisp=document.getElementById('my-referral-code'); if(_localRefDisp) _localRefDisp.textContent=ownLocalRefCode;
+    _updateReferralLinkDom(ownLocalRefCode);
+    try{ localStorage.removeItem('qx_pending_ref_code'); }catch(_eClearRef3){}
     setAuthStatus(errEl, '');
     afterLogin(email);
   }catch(e){
@@ -12822,8 +13052,8 @@ function renderAdm(tab){
               <span class="a-badge ${_admEsc(st)}">${_admEsc(st.toUpperCase())}</span>
               ${proofHtml}
               ${!isDecided?`
-                <button class="a-btn green" style="padding:5px 11px;font-size:11px" onclick="txActionById('${txIdEsc}','approved')">✓ Accept</button>
-                <button class="a-btn red" style="padding:5px 11px;font-size:11px" onclick="txActionById('${txIdEsc}','rejected')">✗ Reject</button>
+                <button class="a-btn green" style="padding:5px 11px;font-size:11px" ${_admTxBusy[txId]?'disabled':''} onclick="txActionById('${txIdEsc}','approved')">${_admTxBusy[txId]?'...':'✓ Accept'}</button>
+                <button class="a-btn red" style="padding:5px 11px;font-size:11px" ${_admTxBusy[txId]?'disabled':''} onclick="txActionById('${txIdEsc}','rejected')">${_admTxBusy[txId]?'...':'✗ Reject'}</button>
               `:`<span style="font-size:10px;color:#64748b">Processed</span>`}
             </div>
             ${tx.proofImage?`<div id="adm-proof-${txIdEsc}" style="display:none;margin-top:8px"><img src="${_admEsc(tx.proofImage)}" alt="Deposit proof" style="max-width:100%;max-height:220px;border-radius:8px;border:1px solid #2a3148"></div>`:''}
@@ -13032,11 +13262,18 @@ function renderAdm(tab){
   }
   else if(tab==='controls'){
     const p=S.adm.payments||{};
-    let codes=[];
-    const seen={}; codes=codes.filter(x=>{const v=Number(x.value);if(seen[v])return false;seen[v]=1;return true;});
+    const lim=getPaymentLimitsConfig();
     body.innerHTML=`
       <div class="a-sec"><div class="a-sec-title">⚙️ APP CONTROLS</div>
         <div class="a-tog-row"><div><div class="a-tog-lbl">Has Deposited (unlock withdrawal)</div></div><div class="a-sw ${S.hadDeposit?'on':'off'}" onclick="toggleHadDeposit(this)"></div></div>
+      </div>
+      <div class="a-sec"><div class="a-sec-title">💳 PAYMENT LIMITS &amp; COOLDOWN</div>
+        <div class="a-row"><span class="a-lbl">Min Deposit ($)</span><input class="a-inp" id="adm-lim-min-dep" type="number" min="1" step="0.01" value="${lim.minDeposit}"></div>
+        <div class="a-row"><span class="a-lbl">Max Deposit ($)</span><input class="a-inp" id="adm-lim-max-dep" type="number" min="1" step="0.01" value="${lim.maxDeposit}"></div>
+        <div class="a-row"><span class="a-lbl">Min Withdraw ($)</span><input class="a-inp" id="adm-lim-min-wit" type="number" min="1" step="0.01" value="${lim.minWithdraw}"></div>
+        <div class="a-row"><span class="a-lbl">Max Withdraw ($)</span><input class="a-inp" id="adm-lim-max-wit" type="number" min="1" step="0.01" value="${lim.maxWithdraw}"></div>
+        <div class="a-row"><span class="a-lbl">Request Cooldown (sec)</span><input class="a-inp" id="adm-lim-cooldown" type="number" min="0" max="86400" step="1" value="${lim.requestCooldownSec}"></div>
+        <div class="a-row"><button class="a-btn blue" onclick="admSavePaymentLimits()">Save Limits</button></div>
       </div>
       <div class="a-sec">
         <div class="a-sec-title">💰 DEPOSIT BONUS %</div>
@@ -13360,6 +13597,7 @@ async function txActionById(txId, status){
     return;
   }
   _admTxBusy[txId]=true;
+  try{ if(document.getElementById('adm')?.classList.contains('open') && _admActiveTab==='transactions') renderAdm('transactions'); }catch(_eLockUi){}
   var email=normalizeLoginEmail(tx.user_email||tx.userEmail||tx.email||'');
   var tp=String(tx.type||'deposit').toLowerCase();
   var amt=Math.max(0,Number(tx.amount)||0);
@@ -13394,7 +13632,7 @@ async function txActionById(txId, status){
 
     if(hasFsAdmin){
       try{
-        var fsRes=await window.__qxFirestore.adminProcessTransaction(txId, status, '');
+        var fsRes=await window.__qxFirestore.adminProcessTransaction(txId, status, '', tx.sourceCollection || undefined);
         if(fsRes && fsRes.ok){
           fsDone=true;
           if(Number.isFinite(Number(fsRes.liveBal))) fsLiveBal=Number(fsRes.liveBal);
@@ -13425,7 +13663,7 @@ async function txActionById(txId, status){
 
     if(_qxAdminToken){
       var srvAct=await _qxApi('/api/admin/tx-action','POST',{txId:txId,status:status},true,12000);
-      if(srvAct.status===404){
+      if(srvAct.isJson && srvAct.status===404){
         await _qxApi('/api/tx','POST',Object.assign({},tx,{
           user_email:email||tx.user_email||tx.userEmail||'',
           userEmail:email||tx.userEmail||tx.user_email||'',
@@ -13456,7 +13694,7 @@ async function txActionById(txId, status){
         toast((srvAct.data&&srvAct.data.error)||'Request already processed','info');
         await admRefreshAllData(false);
         return;
-      }else if(!fsDone && srvAct.status!==0 && !(srvAct.status>=502 && !srvAct.isJson)){
+      }else if(!fsDone && srvAct.status!==0 && !srvAct.unreachable && !(srvAct.status>=502 && !srvAct.isJson)){
         toast((srvAct.data&&srvAct.data.error)||'Could not update request on server','down');
         return;
       }
@@ -13602,13 +13840,15 @@ async function txActionById(txId, status){
         }
         if(status==='approved' && tp==='deposit' && !appliedOps[txId]){
           targetLiveBal=Math.round((baseLive+creditAmt)*100)/100;
-        }else if(status==='rejected' && tp==='withdrawal' && !appliedOps[txId]){
+        }else if(status==='approved' && tp==='withdrawal' && tx.deductedOnSubmit!==true && tx.sourceCollection!=='transactions' && !appliedOps[txId]){
+          targetLiveBal=Math.max(0, Math.round((baseLive-amt)*100)/100);
+        }else if(status==='rejected' && tp==='withdrawal' && (tx.deductedOnSubmit===true || tx.sourceCollection==='transactions') && !appliedOps[txId]){
           targetLiveBal=Math.round((baseLive+amt)*100)/100;
         }else{
           targetLiveBal=baseLive;
         }
       }
-      if((status==='approved' && tp==='deposit') || (status==='rejected' && tp==='withdrawal')){
+      if((status==='approved' && (tp==='deposit'||tp==='withdrawal')) || (status==='rejected' && tp==='withdrawal')){
         appliedOps[txId]=now;
         try{ localStorage.setItem(appliedKey, JSON.stringify(appliedOps)); }catch(_eSaveOps){}
       }
@@ -13685,16 +13925,17 @@ async function txActionById(txId, status){
       }
     });
     if(status==='approved' && tp==='deposit') toast('✓ Deposit accepted: +$'+creditAmt.toFixed(2),'up');
-    else if(status==='rejected' && tp==='withdrawal') toast('✗ Withdrawal rejected: refunded $'+amt.toFixed(2),'info');
+    else if(status==='rejected' && tp==='withdrawal') toast('✗ Withdrawal rejected','info');
     else if(status==='approved') toast('✓ Withdrawal accepted ($'+amt.toFixed(2)+')','up');
     else toast('✗ Request rejected','info');
     await admRefreshAllData(false);
     if(document.getElementById('adm')?.classList.contains('open')) renderAdm(_admActiveTab);
   }catch(e){
-    console.warn('[ADM] txActionById error:',e&&e.message||e);
+    console.error('[ADM] txActionById error:', e);
     toast('Action failed: '+(e&&e.message||'Error'),'down');
   }finally{
     delete _admTxBusy[txId];
+    try{ if(document.getElementById('adm')?.classList.contains('open') && _admActiveTab==='transactions') renderAdm('transactions'); }catch(_eUnlockUi){}
   }
 }
 
@@ -13840,6 +14081,28 @@ async function toggleAdmDepositBonus(el){
   if(on&&v<=0)return toast('Write the bonus percentage first','down');
   S.adm.depositBonusPct=v; S.adm.depositBonusOn=on;
   await persistAdmDepositBonuses(); renderAdm('controls');
+}
+async function admSavePaymentLimits(){
+  var minDep=Math.max(1, parseFloat((document.getElementById('adm-lim-min-dep')||{}).value)||10);
+  var maxDep=Math.max(minDep, parseFloat((document.getElementById('adm-lim-max-dep')||{}).value)||50000);
+  var minWit=Math.max(1, parseFloat((document.getElementById('adm-lim-min-wit')||{}).value)||10);
+  var maxWit=Math.max(minWit, parseFloat((document.getElementById('adm-lim-max-wit')||{}).value)||50000);
+  var cooldown=Math.max(0, Math.min(86400, parseInt((document.getElementById('adm-lim-cooldown')||{}).value,10)));
+  if(!Number.isFinite(cooldown)) cooldown=30;
+  S.adm.minDeposit=minDep;
+  S.adm.maxDeposit=maxDep;
+  S.adm.minWithdraw=minWit;
+  S.adm.maxWithdraw=maxWit;
+  S.adm.requestCooldownSec=cooldown;
+  saveS();
+  try{
+    await sbSaveAdminSettings();
+    toast('✓ Payment limits & cooldown saved!','up');
+    renderAdm('controls');
+  }catch(e){
+    console.error('[ADM] admSavePaymentLimits error:', e);
+    toast('Failed saving limits: '+(e&&e.message||'Error'),'down');
+  }
 }
 async function setAdmBannerBonusPct(){return toggleAdmDepositBonus(document.querySelector('#adm-banner-bonus-pct')||document.querySelector('.a-sw.on,.a-sw.off'));}
 async function addAdmDepositBonus(){return toggleAdmDepositBonus(document.querySelector('.a-sw.off'));}
@@ -14428,9 +14691,22 @@ function _attachFirestoreUserListeners(email){
       if(uDoc.userId && String(uDoc.userId).startsWith('QX') && S.adm.userId!==uDoc.userId){
         S.adm.userId=uDoc.userId; STORE.userId=uDoc.userId;
       }
-      if(uDoc.referralCode && !STORE.referralCode){
+      if(uDoc.referralCode){
         STORE.referralCode=uDoc.referralCode;
-        var disp=document.getElementById('my-referral-code'); if(disp) disp.textContent=uDoc.referralCode;
+        _updateReferralLinkDom(uDoc.referralCode);
+      }
+      STORE.referralCount=Number(uDoc.referralCount)||0;
+      STORE.qualifyingReferralCount=Number(uDoc.qualifyingReferralCount)||0;
+      STORE.referralBonusPending=Number(uDoc.referralBonusPending)||0;
+      STORE.referralBonusEarned=Number(uDoc.referralBonusEarned)||0;
+      if(typeof _applyReferralStatsToDom==='function'){
+        _applyReferralStatsToDom({
+          referralCode:uDoc.referralCode||STORE.referralCode||'',
+          referralCount:STORE.referralCount,
+          qualifyingReferralCount:STORE.qualifyingReferralCount,
+          referralBonusPending:STORE.referralBonusPending,
+          referralBonusEarned:STORE.referralBonusEarned
+        });
       }
     });
   }catch(_eProf){}
@@ -14490,7 +14766,8 @@ async function loginWithGoogle(){
       showAuthErrorTemporarily(errEl, 'Google Sign-In is still initializing. Please try again.');
       return;
     }
-    var gRes=await bridge.signInWithGoogle();
+    var gRefCode=_cleanReferralCode((document.getElementById('reg-promo')||{}).value||'')||(typeof _getPendingReferralCode==='function'?_getPendingReferralCode():'');
+    var gRes=await bridge.signInWithGoogle({ refCode: gRefCode });
     if(!gRes || !gRes.user){
       if(typeof setAuthStatus==='function') setAuthStatus(errEl, '');
       return;
@@ -14500,6 +14777,7 @@ async function loginWithGoogle(){
     var srvRes=await _qxApi('/api/auth/firebase','POST',{
       idToken:idTok,
       country:regCountry,
+      referralCode:gRefCode,
       deviceId:(typeof _getDeviceId==='function'?_getDeviceId():'')
     },false,12000);
     if(srvRes && srvRes.status===403 && srvRes.data && srvRes.data.removed){
@@ -14510,6 +14788,7 @@ async function loginWithGoogle(){
       showAuthErrorTemporarily(errEl, srvRes.data.error);
       return;
     }
+    try{ localStorage.removeItem('qx_pending_ref_code'); }catch(_eClrG){}
     var email=normalizeLoginEmail((srvRes&&srvRes.data&&srvRes.data.email)||gRes.user.email||'');
     if(!email){
       showAuthErrorTemporarily(errEl, 'Could not read email from Google account.');
@@ -15468,13 +15747,9 @@ async function _sbSaveUserDataNow(email){
     var fsSyncPatch = {
       nickname: String(STORE.nickname||'').trim().slice(0,24),
       country: String(STORE.profileCountry||'BD').slice(0,12),
-      liveBal: lBalSync,
       demoBal: dBalSync
     };
-    if(Number(S.bonusTurnoverRequired)>0 && Number(S.bonusTurnoverDone)>0){
-      fsSyncPatch.bonusTurnoverDone = Number(S.bonusTurnoverDone)||0;
-    }
-    window.__qxFirestore.updateUserFields('', fsSyncPatch).catch(function(){});
+    window.__qxFirestore.updateUserFields('', fsSyncPatch).catch(function(e){ console.error('[FS] user safe sync error:', e); });
   }
   if(!fbDb || _fbRtdbAlive === false) return;
   var me = STORE.currentUserEmail || STORE.loggedIn || '';
@@ -16012,10 +16287,16 @@ function sbApplyUserData(email, data){
 
 // ── ADMIN SETTINGS ──
 async function sbSaveAdminSettings(){
+  var lim=getPaymentLimitsConfig();
   var payload = {
     winRate: S.adm.winRate,
     minPay: S.adm.minPay||85,
     maxPay: S.adm.maxPay||93,
+    minDeposit: lim.minDeposit,
+    maxDeposit: lim.maxDeposit,
+    minWithdraw: lim.minWithdraw,
+    maxWithdraw: lim.maxWithdraw,
+    requestCooldownSec: lim.requestCooldownSec,
     bonusOn: S.adm.bonusOn,
     bonusMode: S.adm.bonusMode || 'percent',
     bonusValue: parseFloat(S.adm.bonusValue)||0,
@@ -16033,9 +16314,9 @@ async function sbSaveAdminSettings(){
     updatedAt: Date.now()
   };
   try{ localStorage.setItem('qx_admin_settings_cache', JSON.stringify({payments:S.adm.payments||{}, customMethods:S.adm.customMethods||[], updatedAt:payload.updatedAt})); }catch(_e){}
-  try{ await _qxApi('/api/admin/settings','POST',payload,true); }catch(_eSrvAdm){}
+  try{ await _qxApi('/api/admin/settings','POST',payload,true); }catch(_eSrvAdm){ console.error('[ADM] server settings save error:', _eSrvAdm); }
   if(window.__qxFirestore && window.__qxFirestore.isAdminUser && window.__qxFirestore.isAdminUser()){
-    try{ await window.__qxFirestore.saveAppSettings(payload); }catch(_eFsAdmSave){ console.warn('[FS] admin settings save error:', _eFsAdmSave&&_eFsAdmSave.message||_eFsAdmSave); }
+    try{ await window.__qxFirestore.saveAppSettings(payload); }catch(_eFsAdmSave){ console.error('[FS] admin settings save error:', _eFsAdmSave); }
   }
   if(!fbDb || _fbRtdbAlive !== true) return;
   try{
@@ -16128,6 +16409,11 @@ function sbApplyAdminSettings(p){
   if(p.winRate !== undefined) S.adm.winRate = parseInt(p.winRate)||50;
   if(p.minPay !== undefined) S.adm.minPay = parseInt(p.minPay)||85;
   if(p.maxPay !== undefined) S.adm.maxPay = parseInt(p.maxPay)||93;
+  if(p.minDeposit !== undefined) S.adm.minDeposit = Number(p.minDeposit)||10;
+  if(p.maxDeposit !== undefined) S.adm.maxDeposit = Number(p.maxDeposit)||50000;
+  if(p.minWithdraw !== undefined) S.adm.minWithdraw = Number(p.minWithdraw)||10;
+  if(p.maxWithdraw !== undefined) S.adm.maxWithdraw = Number(p.maxWithdraw)||50000;
+  if(p.requestCooldownSec !== undefined) S.adm.requestCooldownSec = Math.max(0, Number(p.requestCooldownSec)||30);
   if(p.forceWin !== undefined) S.adm.forceWin = parseInt(p.forceWin)||0;
   if(p.forceLoss !== undefined) S.adm.forceLoss = parseInt(p.forceLoss)||0;
   if(p.bonusOn !== undefined) S.adm.bonusOn = p.bonusOn!==false && p.bonusOn!=='false';
@@ -16242,9 +16528,11 @@ async function sbSaveTxGlobal(tx){
   delete tx._serverRejectedError;
   delete tx._srvError;
   delete tx._fsError;
+  delete tx._srvUnreachable;
   _saveGlobalLocalTx(row);
   var srvSaved = false;
   var fsSaved = false;
+  var rtdbSaved = false;
   var latestRowPatch = {};
 
   var srvTask = (async function(){
@@ -16261,31 +16549,37 @@ async function sbSaveTxGlobal(tx){
       if(postRes.ok && postRes.data && postRes.data.ok){
         srvSaved = true;
         delete tx._srvError;
+        delete tx._srvUnreachable;
         if(postRes.data.tx) latestRowPatch = Object.assign(latestRowPatch, postRes.data.tx);
         if(postRes.data.balance && email){
           _saveLocalUserBalance(email, postRes.data.balance.liveBal, postRes.data.balance.demoBal, postRes.data.balance.balanceUpdatedAt);
         }
-      }else if(postRes.status === 400 && postRes.isJson && postRes.data && postRes.data.error){
+      }else if((postRes.status === 400 || postRes.status === 429) && postRes.isJson && postRes.data && postRes.data.error){
         tx._serverRejectedError = String(postRes.data.error);
         if(postRes.data.turnover && typeof S!=='undefined' && S){
           S.bonusTurnoverRequired = Number(postRes.data.turnover.required)||S.bonusTurnoverRequired||0;
           S.bonusTurnoverDone = Number(postRes.data.turnover.done)||S.bonusTurnoverDone||0;
           S.bonusTurnoverStartedAt = Number(postRes.data.turnover.startedAt)||S.bonusTurnoverStartedAt||0;
         }
+      }else if(postRes.unreachable || (!postRes.isJson && (postRes.status === 0 || postRes.status === 404 || postRes.status === 405 || postRes.status >= 500))){
+        tx._srvUnreachable = true;
+        console.warn('[TX] backend API unavailable on this origin:', { path: '/api/tx', status: postRes.status, error: postRes.error || '' });
       }else{
         tx._srvError = String((postRes.isJson && postRes.data && postRes.data.error) || postRes.error || ('Server error (' + (postRes.status || 0) + ')')).slice(0, 140);
       }
     }catch(_eSrvTx){
-      tx._srvError = String((_eSrvTx&&_eSrvTx.message)||_eSrvTx||'Server request failed').slice(0, 140);
-      console.warn('[TX] server save warning:', _eSrvTx&&_eSrvTx.message||_eSrvTx);
+      tx._srvUnreachable = true;
+      console.error('[TX] server save error:', _eSrvTx);
     }
   })();
 
   var fsTask = (async function(){
     try{
-      var bridge = typeof _waitForQxFirestoreAuthReady==='function' ? await _waitForQxFirestoreAuthReady(4500) : window.__qxFirestore;
+      var bridge = typeof _waitForQxFirestoreAuthReady==='function' ? await _waitForQxFirestoreAuthReady(8000) : window.__qxFirestore;
       if(bridge && bridge.getCurrentUser && bridge.getCurrentUser()){
-        var fsTx=await bridge.submitTransaction(row);
+        var fsTx = (String(row.type||'').toLowerCase()==='withdrawal' && bridge.submitWithdrawal)
+          ? await bridge.submitWithdrawal(row)
+          : (bridge.submitDeposit ? await bridge.submitDeposit(row) : await bridge.submitTransaction(row));
         if(fsTx && fsTx.id){
           fsSaved = true;
           delete tx._fsError;
@@ -16294,8 +16588,8 @@ async function sbSaveTxGlobal(tx){
       }
     }catch(_eFsTx){
       var fsMsg = String((_eFsTx&&_eFsTx.message)||_eFsTx||'');
-      if(fsMsg.indexOf('TURNOVER_LOCKED:') === 0){
-        tx._serverRejectedError = fsMsg.replace(/^TURNOVER_LOCKED:/,'');
+      if(/^(TURNOVER_LOCKED|COOLDOWN|LIMIT|VALIDATION|INSUFFICIENT_BALANCE|AUTH_REQUIRED):/.test(fsMsg)){
+        tx._serverRejectedError = fsMsg.replace(/^(TURNOVER_LOCKED|COOLDOWN|LIMIT|VALIDATION|INSUFFICIENT_BALANCE|AUTH_REQUIRED):/,'');
       }else{
         var readableFsErr = fsMsg;
         try{
@@ -16303,7 +16597,7 @@ async function sbSaveTxGlobal(tx){
           if(parsedErr && parsedErr.error) readableFsErr = String(parsedErr.error);
         }catch(_eParseFsErr){}
         tx._fsError = readableFsErr.slice(0, 140);
-        console.error('[TX] firestore save error:', fsMsg);
+        console.error('[TX] firestore save error:', _eFsTx);
       }
     }
   })();
@@ -16316,6 +16610,10 @@ async function sbSaveTxGlobal(tx){
   if(fsSaved && tx._serverRejectedError){
     console.warn('[TX] Ignoring stale server rejection because Firestore saved transaction:', tx._serverRejectedError);
     delete tx._serverRejectedError;
+  }
+  if(fsSaved){
+    delete tx._srvError;
+    delete tx._srvUnreachable;
   }
 
   tx._srvSynced = srvSaved;
@@ -16340,13 +16638,20 @@ async function sbSaveTxGlobal(tx){
         fbDb.ref('qx_all_transactions/'+tx.id).set(row),
         email ? fbDb.ref('qx_user_transactions/'+uKey(email)+'/'+tx.id).set(row) : Promise.resolve()
       ]), 3500);
+      rtdbSaved = true;
       console.log('[TX] ✅ Saved:', tx.id);
     }catch(e){
       if(_fbIsTransportError(e)){ _fbRtdbAlive=false; fbEnabled=false; }
       console.warn('[TX] save error:', e && e.message || e);
     }
   }
-  return srvSaved || fsSaved;
+  if(!srvSaved && !fsSaved && !rtdbSaved && tx._srvUnreachable && !tx._srvError && !tx._fsError){
+    var hasCurFsUser = Boolean(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser());
+    tx._srvError = hasCurFsUser
+      ? 'Cloud connection interrupted. Please check your internet and try again.'
+      : 'Please sign in with Google (or use the main app link) so your request syncs to Admin.';
+  }
+  return srvSaved || fsSaved || rtdbSaved;
 }
 
 // ── AUTH FIREBASE INTEGRATION ──

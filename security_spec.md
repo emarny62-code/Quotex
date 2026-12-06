@@ -1,26 +1,32 @@
 # Firestore Security Specification (Phase 0 TDD)
 
 ## 1. Data Invariants
-1. **Identity & Email Verification**: All reads/writes on user, transaction, trade, settings, and admin collections require `request.auth != null && request.auth.token.email_verified == true`.
-2. **PII Isolation**: User documents containing `email` and financial balances are readable (`get`) only by the owner (`userId == request.auth.uid`) or an `isAdmin()` user (`emarny62@gmail.com` or `/admins/$(request.auth.uid)`). `allow list` on `/users` is restricted to `isAdmin()` or `resource.data.uid == request.auth.uid`.
-3. **Transaction Integrity & Terminal State Locking**:
-   - A user can create a `Transaction` only for their own verified `uid`, with `status == 'pending'`, `amount > 0`, `createdAt == request.time`, `updatedAt == request.time`, and an existing `/users/$(request.auth.uid)` parent document.
-   - Only `isAdmin()` can update a `Transaction`, and only from `status == 'pending'` to `'approved'` or `'rejected'`, touching only `['status', 'remark', 'reviewedBy', 'updatedAt']`. Once decided (`approved` / `rejected`), the transaction is terminally locked.
-4. **Anti-Privilege Escalation & Anti-Free-Money**:
-   - On `/users/{userId}` creation, `liveBal == 0`, `status == 'active'`, `blocked == false`, `banned == false`, `removed == false`, `hadDeposit == false`.
-   - Non-admin updates on `/users/{userId}` cannot alter `uid`, `email`, `userId`, `status`, `blocked`, `banned`, `removed`, `hadDeposit`, `verified`, `selfieVerified`, `referralCode`, `referredByEmail`, or `createdAt`.
-5. **No Blanket Queries**: Every `allow list` rule explicitly enforces `isAdmin() || resource.data.uid == request.auth.uid`.
+1. **Identity & Email Verification**: All reads/writes on user, deposit, withdrawal, transaction ledger, trade, referral, settings, and admin collections require `request.auth != null && request.auth.token.email_verified == true`.
+2. **PII & Balance Isolation**:
+   - User documents (`/users/{userId}`) are readable (`get`) only by the owner (`userId == request.auth.uid`) or `isAdmin()` (`emarny62@gmail.com`, custom claim `admin == true`, or `/admins/$(request.auth.uid)`). `allow list` on `/users` is restricted to `isAdmin() || resource.data.uid == request.auth.uid`.
+   - `liveBal` is NEVER writable by non-admin clients (`demoBal` is separate and user-editable). `referralBonusPending`, `referralBonusEarned`, `referralCode`, `referredBy`, `referredByEmail`, `referralCount`, `qualifyingReferralCount`, `role`, `uid`, `hadDeposit`, `verified`, `selfieVerified`, `status`, `blocked`, `banned`, `removed` are locked against non-admin updates.
+3. **Separate Deposit / Withdrawal Requests & Immutable Audit Ledger**:
+   - `/deposits/{depositId}` and `/withdrawals/{withdrawalId}`: Created ONLY by the authenticated owner (`uid == request.auth.uid`), with `status == 'pending'`, `amount > 0`, `createdAt == request.time`, `updatedAt == request.time`, and an existing `/users/$(request.auth.uid)` doc. Owners can NEVER update or delete requests after creation.
+   - Only `isAdmin()` (or Firebase Cloud Functions Admin SDK) can update `/deposits/{depositId}` and `/withdrawals/{withdrawalId}`, and ONLY once from `status == 'pending'` to `'approved'` or `'rejected'`, preventing double processing.
+   - `/transactions/{txId}`: Immutable financial audit ledger written ONLY by Cloud Functions (Admin SDK) or `isAdmin()` on `create` (`allow update, delete: if false`), readable by owner (`resource.data.uid == request.auth.uid`) or `isAdmin()`.
+4. **Immutable Trade Records with 5-Day TTL**:
+   - `/trades/{tradeId}`: Created ONLY on close/settle by the owner (`uid == request.auth.uid`) with valid `expireAt > createdAt` (`expireAt` = `createdAt + 5 days`), `createdAt == request.time`, and CANNOT be edited afterwards (`allow update: if false`). Readable by owner or `isAdmin()`, deletable only by `isAdmin()` / Firestore TTL / scheduled cleanup.
+5. **Referral System & Uniqueness**:
+   - `/referral_codes/{code}`: Maps each unique 6–8 char uppercase alphanumeric `referralCode` (`^[A-Z0-9]{6,8}$`) to `{ uid, code, createdAt }`, writable once (`allow create` only when code document does not already exist) by the owning user or Admin.
+   - `/referrals/{referredUid}`: Tracks `{ referrerUid, referredUid, referralCode, bonusPaid, qualifyingDepositId, bonusAmount, createdAt, updatedAt }`. Users can NEVER directly pay bonuses or forge `bonusPaid: true`; bonus crediting happens server-side only after a qualifying approved deposit >= $10.
+   - Users cannot refer themselves (`referredBy != uid`).
+6. **No Blanket Queries**: Every `allow list` rule enforces ownership (`resource.data.uid == request.auth.uid`) or `isAdmin()`, without calling `get()`/`exists()` inside `allow list`.
 
-## 2. "Dirty Dozen" Adversarial Payloads (Must Return PERMISSION_DENIED)
-1. **Unauthenticated Deposit Create**: `auth = null` creating `/transactions/tx_1` -> DENIED.
-2. **Unverified Email Spoof**: `auth = { uid: 'evil', token: { email: 'emarny62@gmail.com', email_verified: false } }` reading `/transactions` -> DENIED.
-3. **Cross-User Transaction Creation (Identity Spoofing)**: `uid_A` creates `/transactions/tx_2` with `uid: 'uid_B'` -> DENIED.
-4. **Self-Approved Deposit Creation (State Shortcutting)**: `uid_A` creates `/transactions/tx_3` with `status: 'approved'` -> DENIED.
-5. **Client Transaction Approval Tamper**: `uid_A` updates `/transactions/tx_1` `status: 'approved'` -> DENIED.
-6. **Terminal State Re-Open**: Even after `'approved'`, updating `/transactions/tx_1` `status: 'pending'` (unless non-pending guard blocks) -> DENIED.
-7. **Shadow Field Injection on User Create**: `uid_A` creates `/users/uid_A` with extra key `{ isAdmin: true }` -> DENIED (`hasOnly` check).
-8. **Self-Credited Live Balance on Registration**: `uid_A` creates `/users/uid_A` with `liveBal: 10000` -> DENIED.
-9. **ID Poisoning**: Creating `/transactions/../../etc/passwd` or 200-char ID -> DENIED (`isValidId`).
+## 2. Adversarial Payloads (Must Return PERMISSION_DENIED)
+1. **Unauthenticated Deposit Create**: `auth = null` creating `/deposits/dep_1` -> DENIED.
+2. **Unverified Email Spoof**: `auth = { uid: 'evil', token: { email: 'emarny62@gmail.com', email_verified: false } }` listing `/deposits` or `/withdrawals` -> DENIED.
+3. **Cross-User Request Creation (Identity Spoofing)**: `uid_A` creates `/deposits/dep_2` or `/withdrawals/wit_2` with `uid: 'uid_B'` -> DENIED.
+4. **Self-Approved Deposit Creation (State Shortcutting)**: `uid_A` creates `/deposits/dep_3` with `status: 'approved'` -> DENIED.
+5. **Client Transaction Approval Tamper**: `uid_A` updates `/deposits/dep_1` or `/withdrawals/wit_1` `status: 'approved'` -> DENIED.
+6. **Terminal State Re-Open**: Even an admin updating `/deposits/dep_already_approved` to `status: 'pending'` -> DENIED.
+7. **Shadow Field Injection / Client liveBal Edit**: `uid_A` updates `/users/uid_A` changing `liveBal`, `referralBonusPending`, `role`, or `isAdmin: true` -> DENIED.
+8. **Self-Credited Live Balance on Registration**: `uid_A` creates `/users/uid_A` with `liveBal: 50000` -> DENIED.
+9. **Path/ID Poisoning**: Creating `/deposits/../../etc/passwd` or 200-char ID -> DENIED (`isValidId`).
 10. **PII Leak via Blanket Get**: `uid_A` reads `/users/uid_B` -> DENIED.
-11. **Non-Admin App Settings Tamper**: `uid_A` writes `/app_settings/main` with `depositBonusPct: 999` -> DENIED.
-12. **Client Timestamp Forgery**: `uid_A` creates `/transactions/tx_4` with `createdAt: '2020-01-01T00:00:00Z'` instead of `request.time` -> DENIED.
+11. **Non-Admin App Settings / Audit Ledger Tamper**: `uid_A` writes `/app_settings/main` or creates/updates `/transactions/ledger_1` -> DENIED.
+12. **Trade Update / Tamper After Creation**: `uid_A` updates `/trades/tr_1` `result`/`status` or omits `expireAt` -> DENIED.

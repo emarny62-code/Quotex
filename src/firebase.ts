@@ -96,7 +96,7 @@ export function handleFirestoreError(
     path,
   };
   const jsonMsg = JSON.stringify(errInfo);
-  console.error('Firestore Error: ', jsonMsg);
+  console.error('Firestore Error: ', errInfo, error);
   throw new Error(jsonMsg);
 }
 
@@ -108,9 +108,7 @@ export async function testConnection(): Promise<boolean> {
     connectionVerified = true;
     return true;
   } catch (error) {
-    if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Please check your Firebase configuration.');
-    }
+    console.error('[Firebase] Startup connection check failed:', error);
     return false;
   }
 }
@@ -118,9 +116,10 @@ export async function testConnection(): Promise<boolean> {
 void testConnection();
 
 function isOfflineFirestoreError(error: unknown): boolean {
-  const code = typeof error === 'object' && error !== null && 'code' in error
-    ? String((error as { code?: unknown }).code || '').toLowerCase()
-    : '';
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code || '').toLowerCase()
+      : '';
   const msg = (error instanceof Error ? error.message : String(error || '')).toLowerCase();
   return (
     code === 'unavailable' ||
@@ -157,6 +156,8 @@ async function getDocsPreferServer(q: Query<DocumentData>): Promise<QuerySnapsho
 
 const ADMIN_EMAIL = 'emarny62@gmail.com';
 const SAFE_ID_RE = /^[a-zA-Z0-9_\-]+$/;
+const FIVE_DAYS_MS = 5 * 24 * 60 * 60 * 1000;
+const REFERRAL_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 function cleanId(raw: unknown, prefix = 'ID'): string {
   const cleaned = String(raw || '')
@@ -196,11 +197,24 @@ function normalizeEmail(raw: unknown): string {
   return v;
 }
 
+function normalizeRefCode(raw: unknown): string {
+  return String(raw || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9\-]/g, '')
+    .slice(0, 16);
+}
+
 function toEpochMs(val: unknown): number {
   if (!val) return 0;
   if (typeof val === 'number' && Number.isFinite(val)) return val;
   if (val instanceof Timestamp) return val.toMillis();
-  if (typeof val === 'object' && val !== null && 'toMillis' in val && typeof (val as { toMillis: unknown }).toMillis === 'function') {
+  if (
+    typeof val === 'object' &&
+    val !== null &&
+    'toMillis' in val &&
+    typeof (val as { toMillis: unknown }).toMillis === 'function'
+  ) {
     return Number((val as { toMillis: () => number }).toMillis()) || 0;
   }
   if (typeof val === 'object' && val !== null && 'seconds' in val) {
@@ -217,10 +231,99 @@ function randomUserId(): string {
 }
 
 function randomReferralCode(): string {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  let out = 'QX-';
-  for (let i = 0; i < 8; i++) out += chars.charAt(Math.floor(Math.random() * chars.length));
+  let out = '';
+  for (let i = 0; i < 7; i++) {
+    out += REFERRAL_CHARS.charAt(Math.floor(Math.random() * REFERRAL_CHARS.length));
+  }
   return out;
+}
+
+async function allocateUniqueReferralCode(uid: string, preferredRaw?: unknown): Promise<string> {
+  const preferred = normalizeRefCode(preferredRaw);
+  const candidates: string[] = [];
+  if (preferred && preferred.length >= 6 && preferred.length <= 16) {
+    candidates.push(preferred);
+  }
+  for (let i = 0; i < 8; i++) {
+    candidates.push(randomReferralCode());
+  }
+
+  for (const code of candidates) {
+    const codeRef = doc(db, 'referral_codes', code);
+    try {
+      const snap = await getDocPreferServer(codeRef);
+      if (!snap.exists()) {
+        await setDoc(codeRef, {
+          code,
+          uid: cleanId(uid, 'U'),
+          createdAt: serverTimestamp(),
+        });
+        return code;
+      }
+      if (String(snap.data()?.uid || '') === uid) {
+        return code;
+      }
+    } catch (error) {
+      console.error('[Firebase] Failed checking/reserving referral code:', code, error);
+    }
+  }
+  const fallback = `${randomReferralCode().slice(0, 4)}${String(Date.now()).slice(-3)}`.toUpperCase();
+  try {
+    await setDoc(doc(db, 'referral_codes', fallback), {
+      code: fallback,
+      uid: cleanId(uid, 'U'),
+      createdAt: serverTimestamp(),
+    });
+  } catch (error) {
+    console.error('[Firebase] Fallback referral code reservation failed:', error);
+  }
+  return fallback;
+}
+
+export async function ensureReferralCodeIndexed(uid: string, codeRaw: string): Promise<void> {
+  const code = normalizeRefCode(codeRaw);
+  if (!uid || !code || code.length < 6) return;
+  try {
+    const codeRef = doc(db, 'referral_codes', code);
+    const snap = await getDoc(codeRef);
+    if (!snap.exists()) {
+      await setDoc(codeRef, {
+        code,
+        uid: cleanId(uid, 'U'),
+        createdAt: serverTimestamp(),
+      });
+    }
+  } catch (error) {
+    console.error('[Firebase] ensureReferralCodeIndexed error:', error);
+  }
+}
+
+export async function validateReferralCode(
+  codeRaw: unknown,
+  currentUid?: string,
+): Promise<{ valid: boolean; code: string; referrerUid: string; error?: string }> {
+  const code = normalizeRefCode(codeRaw);
+  if (!code) return { valid: false, code: '', referrerUid: '', error: 'Referral code is empty' };
+  if (code.length < 6 || code.length > 16) {
+    return { valid: false, code, referrerUid: '', error: 'Referral code must be 6 to 8 characters' };
+  }
+  try {
+    const snap = await getDocPreferServer(doc(db, 'referral_codes', code));
+    if (!snap.exists()) {
+      return { valid: false, code, referrerUid: '', error: 'Referral code not found' };
+    }
+    const referrerUid = String(snap.data()?.uid || '');
+    if (!referrerUid) {
+      return { valid: false, code, referrerUid: '', error: 'Invalid referral code owner' };
+    }
+    if (currentUid && referrerUid === currentUid) {
+      return { valid: false, code, referrerUid: '', error: 'You cannot use your own referral code' };
+    }
+    return { valid: true, code, referrerUid };
+  } catch (error) {
+    console.error('[Firebase] validateReferralCode error:', error);
+    return { valid: false, code, referrerUid: '', error: 'Could not validate referral code' };
+  }
 }
 
 export function isAdminAuthUser(user: User | null = auth.currentUser): boolean {
@@ -240,10 +343,20 @@ async function checkIsAdminUser(): Promise<boolean> {
     return true;
   }
   try {
+    const tokenRes = await user.getIdTokenResult();
+    if (tokenRes?.claims?.admin === true && user.emailVerified) {
+      cachedIsAdmin = true;
+      return true;
+    }
+  } catch (err) {
+    console.error('[Firebase] Failed reading token claims:', err);
+  }
+  try {
     const adminSnap = await getDoc(doc(db, 'admins', user.uid));
-    cachedIsAdmin = adminSnap.exists() && adminSnap.data()?.role === 'admin';
+    cachedIsAdmin = Boolean(user.emailVerified && adminSnap.exists() && adminSnap.data()?.role === 'admin');
     return cachedIsAdmin;
-  } catch {
+  } catch (err) {
+    console.error('[Firebase] Admin lookup error:', err);
     cachedIsAdmin = false;
     return false;
   }
@@ -256,6 +369,7 @@ export interface FsUserRecord {
   nickname: string;
   country: string;
   countryCode: string;
+  role: 'user' | 'admin';
   liveBal: number;
   demoBal: number;
   hadDeposit: boolean;
@@ -266,7 +380,12 @@ export interface FsUserRecord {
   banned: boolean;
   removed: boolean;
   referralCode: string;
+  referredBy: string;
   referredByEmail: string;
+  referralCount: number;
+  qualifyingReferralCount: number;
+  referralBonusPending: number;
+  referralBonusEarned: number;
   bonusTurnoverRequired: number;
   bonusTurnoverDone: number;
   bonusTurnoverStartedAt: number;
@@ -284,18 +403,23 @@ function mapUserDoc(uid: string, raw: Record<string, unknown>): FsUserRecord {
     nickname: String(raw.nickname || ''),
     country: String(raw.country || 'BD'),
     countryCode: String(raw.countryCode || raw.country || 'BD'),
+    role: raw.role === 'admin' ? 'admin' : 'user',
     liveBal: cleanNum(raw.liveBal, 0, 100_000_000, 0),
     demoBal: cleanNum(raw.demoBal, 0, 100_000_000, 10000),
     hadDeposit: Boolean(raw.hadDeposit),
     verified: Boolean(raw.verified),
     selfieVerified: Boolean(raw.selfieVerified),
-    status:
-      raw.status === 'banned' || raw.status === 'removed' ? raw.status : 'active',
+    status: raw.status === 'banned' || raw.status === 'removed' ? raw.status : 'active',
     blocked: Boolean(raw.blocked),
     banned: Boolean(raw.banned),
     removed: Boolean(raw.removed),
     referralCode: String(raw.referralCode || ''),
+    referredBy: String(raw.referredBy || ''),
     referredByEmail: String(raw.referredByEmail || ''),
+    referralCount: cleanNum(raw.referralCount, 0, 1_000_000, 0),
+    qualifyingReferralCount: cleanNum(raw.qualifyingReferralCount, 0, 1_000_000, 0),
+    referralBonusPending: cleanNum(raw.referralBonusPending, 0, 1_000_000, 0),
+    referralBonusEarned: cleanNum(raw.referralBonusEarned, 0, 1_000_000, 0),
     bonusTurnoverRequired: cleanNum(raw.bonusTurnoverRequired, 0, 1_000_000, 0),
     bonusTurnoverDone: cleanNum(raw.bonusTurnoverDone, 0, 100_000_000, 0),
     bonusTurnoverStartedAt: cleanNum(raw.bonusTurnoverStartedAt, 0, 9_999_999_999_999, 0),
@@ -316,16 +440,39 @@ export async function ensureUserDoc(
   try {
     const snap = await getDocPreferServer(ref);
     if (snap.exists()) {
-      return mapUserDoc(user.uid, snap.data() as Record<string, unknown>);
+      const mapped = mapUserDoc(user.uid, snap.data() as Record<string, unknown>);
+      if (mapped.referralCode) {
+        void ensureReferralCodeIndexed(user.uid, mapped.referralCode);
+      }
+      return mapped;
     }
+
     const rawEmail = normalizeEmail(user.email || profileExtras.email || 'user@quotex.app');
     const email = rawEmail.length >= 3 ? rawEmail : `${cleanId(user.uid, 'u')}@quotex.app`;
     const country = cleanStr(profileExtras.country || profileExtras.countryCode || 'BD', 12, 'BD').toUpperCase();
     const nickname = cleanStr(profileExtras.nickname || user.displayName || '', 40);
     const userId = cleanStr(profileExtras.userId || randomUserId(), 32);
     const demoBal = cleanNum(profileExtras.demoBal, 0, 100_000, 10000);
-    const referralCode = cleanStr(profileExtras.referralCode || randomReferralCode(), 32);
-    const referredByEmail = cleanStr(profileExtras.referredByEmail || '', 160);
+    const referralCode = await allocateUniqueReferralCode(user.uid, profileExtras.referralCode);
+
+    let referredBy = cleanStr(profileExtras.referredBy || '', 128);
+    let referredByEmail = cleanStr(profileExtras.referredByEmail || '', 160);
+    const incomingRefCode = normalizeRefCode(
+      profileExtras.refCode || profileExtras.promoCode || profileExtras.referredByCode || '',
+    );
+    let validatedRefCode = '';
+
+    if (incomingRefCode && !referredBy) {
+      const check = await validateReferralCode(incomingRefCode, user.uid);
+      if (check.valid && check.referrerUid && check.referrerUid !== user.uid) {
+        referredBy = check.referrerUid;
+        validatedRefCode = check.code;
+      }
+    }
+    if (referredBy === user.uid) {
+      referredBy = '';
+      referredByEmail = '';
+    }
 
     const payload = {
       uid: cleanId(user.uid, 'U'),
@@ -334,6 +481,7 @@ export async function ensureUserDoc(
       nickname,
       country,
       countryCode: cleanStr(profileExtras.countryCode || country, 12, country),
+      role: 'user',
       liveBal: 0,
       demoBal,
       hadDeposit: false,
@@ -344,7 +492,12 @@ export async function ensureUserDoc(
       banned: false,
       removed: false,
       referralCode,
+      referredBy,
       referredByEmail,
+      referralCount: 0,
+      qualifyingReferralCount: 0,
+      referralBonusPending: 0,
+      referralBonusEarned: 0,
       bonusTurnoverRequired: 0,
       bonusTurnoverDone: 0,
       bonusTurnoverStartedAt: 0,
@@ -352,6 +505,25 @@ export async function ensureUserDoc(
       updatedAt: serverTimestamp(),
     };
     await setDoc(ref, payload);
+
+    if (referredBy && validatedRefCode) {
+      try {
+        await setDoc(doc(db, 'referrals', cleanId(user.uid, 'U')), {
+          referrerUid: cleanId(referredBy, 'U'),
+          referredUid: cleanId(user.uid, 'U'),
+          referredEmail: cleanStr(email, 160),
+          referralCode: validatedRefCode,
+          bonusPaid: false,
+          bonusAmount: 0,
+          qualifyingDepositId: '',
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      } catch (refErr) {
+        console.error('[Firebase] Failed creating referral link document:', refErr);
+      }
+    }
+
     const createdSnap = await getDoc(ref);
     if (createdSnap.exists()) {
       return mapUserDoc(user.uid, createdSnap.data() as Record<string, unknown>);
@@ -362,10 +534,7 @@ export async function ensureUserDoc(
   }
 }
 
-export async function updateUserFields(
-  uid: string,
-  patch: Record<string, unknown>,
-): Promise<void> {
+export async function updateUserFields(uid: string, patch: Record<string, unknown>): Promise<void> {
   const user = auth.currentUser;
   if (!user) return;
   const targetUid = cleanId(uid || user.uid, 'U');
@@ -387,6 +556,10 @@ export async function updateUserFields(
       if (patch.blocked !== undefined) adminPatch.blocked = Boolean(patch.blocked);
       if (patch.banned !== undefined) adminPatch.banned = Boolean(patch.banned);
       if (patch.removed !== undefined) adminPatch.removed = Boolean(patch.removed);
+      if (patch.referralBonusPending !== undefined) adminPatch.referralBonusPending = Math.round(cleanNum(patch.referralBonusPending, 0, 1_000_000, 0) * 100) / 100;
+      if (patch.referralBonusEarned !== undefined) adminPatch.referralBonusEarned = Math.round(cleanNum(patch.referralBonusEarned, 0, 1_000_000, 0) * 100) / 100;
+      if (patch.referralCount !== undefined) adminPatch.referralCount = cleanNum(patch.referralCount, 0, 1_000_000, 0);
+      if (patch.qualifyingReferralCount !== undefined) adminPatch.qualifyingReferralCount = cleanNum(patch.qualifyingReferralCount, 0, 1_000_000, 0);
       if (patch.bonusTurnoverRequired !== undefined) adminPatch.bonusTurnoverRequired = cleanNum(patch.bonusTurnoverRequired, 0, 1_000_000, 0);
       if (patch.bonusTurnoverDone !== undefined) adminPatch.bonusTurnoverDone = Math.round(cleanNum(patch.bonusTurnoverDone, 0, 100_000_000, 0) * 100) / 100;
       if (patch.bonusTurnoverStartedAt !== undefined) adminPatch.bonusTurnoverStartedAt = cleanNum(patch.bonusTurnoverStartedAt, 0, 9_999_999_999_999, 0);
@@ -394,6 +567,8 @@ export async function updateUserFields(
       return;
     }
 
+    // Security guarantee: Non-admin clients can ONLY update safe fields (demoBal, nickname, country, countryCode).
+    // liveBal and all referral/role fields are strictly immutable from the frontend.
     if (user.uid !== targetUid) return;
     const snap = await getDoc(ref);
     if (!snap.exists()) {
@@ -408,21 +583,6 @@ export async function updateUserFields(
     if (patch.countryCode !== undefined) ownerPatch.countryCode = cleanStr(patch.countryCode, 12).toUpperCase();
     if (patch.demoBal !== undefined) {
       ownerPatch.demoBal = Math.round(cleanNum(patch.demoBal, 0, 1_000_000, 10000) * 100) / 100;
-    }
-    if (patch.liveBal !== undefined) {
-      const existingLive = Number(existing.liveBal) || 0;
-      const hadDep = Boolean(existing.hadDeposit);
-      const nextLive = Math.round(cleanNum(patch.liveBal, 0, 100_000_000, 0) * 100) / 100;
-      if ((existingLive > 0 || hadDep) && nextLive <= existingLive * 2 + 1000) {
-        ownerPatch.liveBal = nextLive;
-      }
-    }
-    if (patch.bonusTurnoverDone !== undefined) {
-      const existingDone = Number(existing.bonusTurnoverDone) || 0;
-      const nextDone = Math.round(cleanNum(patch.bonusTurnoverDone, 0, 100_000_000, 0) * 100) / 100;
-      if (nextDone > existingDone && nextDone <= existingDone + 100_000) {
-        ownerPatch.bonusTurnoverDone = nextDone;
-      }
     }
     if (Object.keys(ownerPatch).length > 1) {
       await updateDoc(ref, ownerPatch);
@@ -440,7 +600,8 @@ export interface FsTransactionRecord {
   user_email: string;
   userId: string;
   user_id: string;
-  type: 'deposit' | 'withdrawal' | 'bonus';
+  type: 'deposit' | 'withdrawal' | 'bonus' | 'referral_bonus' | 'trade_win' | 'trade_loss' | 'adjustment';
+  sourceCollection?: 'deposits' | 'withdrawals' | 'transactions';
   method: string;
   methodId: string;
   amount: number;
@@ -459,22 +620,29 @@ export interface FsTransactionRecord {
   txid: string;
   account: string;
   accountLabel: string;
-  status: 'pending' | 'approved' | 'rejected';
+  status: 'pending' | 'approved' | 'rejected' | 'credited' | 'settled';
   remark: string;
   proofImage: string;
   reviewedBy: string;
+  referenceId?: string;
+  balanceBefore?: number;
+  balanceAfter?: number;
   createdAt: number;
   updatedAt: number;
   created_at: string;
   time: string;
 }
 
-function mapTransactionDoc(docId: string, raw: Record<string, unknown>): FsTransactionRecord {
+function mapTransactionDoc(
+  docId: string,
+  raw: Record<string, unknown>,
+  sourceCollection: 'deposits' | 'withdrawals' | 'transactions' = 'transactions',
+): FsTransactionRecord {
   const createdMs = toEpochMs(raw.createdAt) || Date.now();
   const updatedMs = toEpochMs(raw.updatedAt) || createdMs;
   const email = normalizeEmail(raw.userEmail || raw.user_email || '');
   const uid = String(raw.uid || '');
-  const amount = cleanNum(raw.amount, 0, 10_000_000, 0);
+  const amount = cleanNum(raw.amount, 0, 100_000_000, 0);
   const bonusAmount = cleanNum(raw.bonusAmount ?? raw.bonus_amount, 0, 10_000_000, 0);
   const creditedTotal = cleanNum(
     raw.creditedTotal ?? raw.credited_total,
@@ -482,10 +650,22 @@ function mapTransactionDoc(docId: string, raw: Record<string, unknown>): FsTrans
     20_000_000,
     amount + bonusAmount,
   );
-  const tp =
-    raw.type === 'withdrawal' || raw.type === 'bonus' ? raw.type : 'deposit';
-  const st =
-    raw.status === 'approved' || raw.status === 'rejected' ? raw.status : 'pending';
+  const rawTp = String(raw.type || (sourceCollection === 'withdrawals' ? 'withdrawal' : 'deposit')).toLowerCase();
+  const tp: FsTransactionRecord['type'] =
+    rawTp === 'withdrawal' ||
+    rawTp === 'bonus' ||
+    rawTp === 'referral_bonus' ||
+    rawTp === 'trade_win' ||
+    rawTp === 'trade_loss' ||
+    rawTp === 'adjustment'
+      ? rawTp
+      : 'deposit';
+  const rawSt = String(raw.status || 'pending').toLowerCase();
+  const st: FsTransactionRecord['status'] =
+    rawSt === 'approved' || rawSt === 'rejected' || rawSt === 'credited' || rawSt === 'settled'
+      ? rawSt
+      : 'pending';
+
   return {
     id: String(raw.id || docId),
     historyId: String(raw.historyId || ''),
@@ -495,6 +675,7 @@ function mapTransactionDoc(docId: string, raw: Record<string, unknown>): FsTrans
     userId: String(raw.userId || ''),
     user_id: String(raw.userId || ''),
     type: tp,
+    sourceCollection,
     method: String(raw.method || ''),
     methodId: String(raw.methodId || ''),
     amount,
@@ -517,6 +698,9 @@ function mapTransactionDoc(docId: string, raw: Record<string, unknown>): FsTrans
     remark: String(raw.remark || ''),
     proofImage: String(raw.proofImage || ''),
     reviewedBy: String(raw.reviewedBy || ''),
+    referenceId: raw.referenceId ? String(raw.referenceId) : undefined,
+    balanceBefore: typeof raw.balanceBefore === 'number' ? raw.balanceBefore : undefined,
+    balanceAfter: typeof raw.balanceAfter === 'number' ? raw.balanceAfter : undefined,
     createdAt: createdMs,
     updatedAt: updatedMs,
     created_at: new Date(createdMs).toISOString(),
@@ -524,83 +708,112 @@ function mapTransactionDoc(docId: string, raw: Record<string, unknown>): FsTrans
   };
 }
 
-export async function submitTransaction(
-  tx: Record<string, unknown>,
-): Promise<FsTransactionRecord | null> {
+async function getLimitsConfig(): Promise<{
+  minDeposit: number;
+  maxDeposit: number;
+  minWithdraw: number;
+  maxWithdraw: number;
+  requestCooldownSec: number;
+}> {
+  const defaults = {
+    minDeposit: 10,
+    maxDeposit: 50_000,
+    minWithdraw: 10,
+    maxWithdraw: 50_000,
+    requestCooldownSec: 30,
+  };
+  try {
+    const s = await getAppSettings();
+    if (!s) return defaults;
+    return {
+      minDeposit: cleanNum(s.minDeposit, 1, 1_000_000, 10),
+      maxDeposit: cleanNum(s.maxDeposit, 1, 10_000_000, 50_000),
+      minWithdraw: cleanNum(s.minWithdraw, 1, 1_000_000, 10),
+      maxWithdraw: cleanNum(s.maxWithdraw, 1, 10_000_000, 50_000),
+      requestCooldownSec: cleanNum(s.requestCooldownSec, 0, 86400, 30),
+    };
+  } catch (err) {
+    console.error('[Firebase] Failed reading payment limits, using defaults:', err);
+    return defaults;
+  }
+}
+
+async function assertUserRequestCooldown(
+  uid: string,
+  coll: 'deposits' | 'withdrawals',
+  cooldownSec: number,
+): Promise<QuerySnapshot<DocumentData> | null> {
+  try {
+    const snap = await getDocsPreferServer(query(collection(db, coll), where('uid', '==', uid)));
+    if (cooldownSec > 0) {
+      let latestMs = 0;
+      snap.docs.forEach((d) => {
+        const ms = toEpochMs(d.data()?.createdAt);
+        if (ms > latestMs) latestMs = ms;
+      });
+      const elapsedSec = Math.floor((Date.now() - latestMs) / 1000);
+      if (latestMs > 0 && elapsedSec < cooldownSec) {
+        const waitLeft = Math.max(1, cooldownSec - elapsedSec);
+        throw new Error(`COOLDOWN:Please wait ${waitLeft}s before submitting another ${coll === 'deposits' ? 'deposit' : 'withdrawal'} request.`);
+      }
+    }
+    return snap;
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith('COOLDOWN:')) {
+      throw error;
+    }
+    console.error(`[Firebase] Could not check ${coll} cooldown:`, error);
+    return null;
+  }
+}
+
+export async function submitDeposit(tx: Record<string, unknown>): Promise<FsTransactionRecord | null> {
   const user = auth.currentUser;
-  if (!user) return null;
+  if (!user) throw new Error('AUTH_REQUIRED:Please sign in to submit a deposit.');
   const userDoc = await ensureUserDoc(user, { email: user.email || tx.userEmail || tx.user_email });
+  const limits = await getLimitsConfig();
 
-  const txId = cleanId(tx.id || `DEP_${Date.now()}`, 'TX');
-  const path = `transactions/${txId}`;
-  const ref = doc(db, 'transactions', txId);
+  const amount = Math.round(cleanNum(tx.amount, 0.01, 10_000_000, 0) * 100) / 100;
+  if (amount < limits.minDeposit || amount > limits.maxDeposit) {
+    throw new Error(`LIMIT:Deposit amount must be between $${limits.minDeposit.toFixed(2)} and $${limits.maxDeposit.toFixed(2)}.`);
+  }
+  const txid = cleanStr(tx.txid || '', 100).trim();
+  if (!txid) {
+    throw new Error('VALIDATION:Please enter the Transaction ID / reference number.');
+  }
 
-  const tp =
-    String(tx.type || 'deposit').toLowerCase() === 'withdrawal'
-      ? 'withdrawal'
-      : String(tx.type || 'deposit').toLowerCase() === 'bonus'
-        ? 'bonus'
-        : 'deposit';
+  const existingDepsSnap = await assertUserRequestCooldown(user.uid, 'deposits', limits.requestCooldownSec);
 
-  const amount = Math.round(cleanNum(tx.amount, 0.01, 10_000_000, 0.01) * 100) / 100;
-  let bonusAmount =
-    Math.round(cleanNum(tx.bonusAmount ?? tx.bonus_amount, 0, 10_000_000, 0) * 100) / 100;
+  const txId = cleanId(tx.id || `DEP_${Date.now()}`, 'DEP');
+  const path = `deposits/${txId}`;
+  const ref = doc(db, 'deposits', txId);
+
+  let bonusAmount = Math.round(cleanNum(tx.bonusAmount ?? tx.bonus_amount, 0, 10_000_000, 0) * 100) / 100;
   let bonusCode = cleanStr(tx.bonusCode ?? tx.bonus_code ?? '', 64);
   let bonusName = cleanStr(tx.bonusName ?? tx.bonus_name ?? '', 80);
   let bonusMode = cleanStr(tx.bonusMode ?? tx.bonus_mode ?? '', 16);
   let bonusValue = cleanNum(tx.bonusValue ?? tx.bonus_value, 0, 1000, 0);
 
-  if (tp === 'withdrawal' && userDoc) {
-    const reqTurnover = Number(userDoc.bonusTurnoverRequired) || 0;
-    const doneTurnover = Number(userDoc.bonusTurnoverDone) || 0;
-    if (reqTurnover > 0 && doneTurnover < reqTurnover) {
-      const remaining = Math.max(0, Math.round((reqTurnover - doneTurnover) * 100) / 100);
-      throw new Error(
-        `TURNOVER_LOCKED:Complete $${reqTurnover.toFixed(0)} trading turnover first ($${remaining.toFixed(2)} remaining before withdrawal).`,
-      );
-    }
-  }
-
-  if (tp === 'deposit') {
-    let bonusAllowed = !userDoc?.hadDeposit;
-    if (bonusAllowed) {
-      try {
-        const existingSnap = await getDocsPreferServer(
-          query(collection(db, 'transactions'), where('uid', '==', user.uid)),
-        );
-        for (const d of existingSnap.docs) {
-          const td = d.data() as Record<string, unknown>;
-          if (String(td.type || '').toLowerCase() !== 'deposit') continue;
-          const st = String(td.status || '').toLowerCase();
-          if (st === 'approved') {
-            bonusAllowed = false;
-            break;
-          }
-          if (st === 'pending' && String(td.id || d.id) !== txId && (Number(td.bonusAmount) || 0) > 0) {
-            bonusAllowed = false;
-            break;
-          }
-        }
-      } catch {
-        // Keep userDoc check if list query unavailable
+  let bonusAllowed = !userDoc?.hadDeposit;
+  if (bonusAllowed && existingDepsSnap) {
+    for (const d of existingDepsSnap.docs) {
+      const td = d.data() as Record<string, unknown>;
+      const st = String(td.status || '').toLowerCase();
+      if (st === 'approved' || (st === 'pending' && String(td.id || d.id) !== txId && (Number(td.bonusAmount) || 0) > 0)) {
+        bonusAllowed = false;
+        break;
       }
     }
-    if (!bonusAllowed) {
-      bonusAmount = 0;
-      bonusCode = '__none__';
-      bonusName = '';
-      bonusMode = '';
-      bonusValue = 0;
-    }
+  }
+  if (!bonusAllowed) {
+    bonusAmount = 0;
+    bonusCode = '__none__';
+    bonusName = '';
+    bonusMode = '';
+    bonusValue = 0;
   }
 
-  const creditedTotal =
-    tp === 'deposit'
-      ? Math.round((amount + bonusAmount) * 100) / 100
-      : Math.round(
-          cleanNum(tx.creditedTotal ?? tx.credited_total, 0, 20_000_000, amount + bonusAmount) * 100,
-        ) / 100;
-
+  const creditedTotal = Math.round((amount + bonusAmount) * 100) / 100;
   let proof = String(tx.proofImage || '');
   const proofByteLen = typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(proof).length : proof.length;
   if (proof.length > 580_000 || proofByteLen > 580_000) {
@@ -609,14 +822,15 @@ export async function submitTransaction(
 
   const rawEmail = normalizeEmail(user.email || tx.userEmail || tx.user_email || '');
   const email = rawEmail.length >= 3 ? rawEmail : `${cleanId(user.uid, 'u')}@quotex.app`;
+
   const payload = {
     id: txId,
     historyId: cleanStr(tx.historyId || tx.history_id || String(Date.now()).slice(-9), 32),
     uid: cleanId(user.uid, 'U'),
     userEmail: cleanStr(email, 160),
-    userId: cleanStr(tx.userId || tx.user_id || '', 32),
-    type: tp,
-    method: cleanStr(tx.method || '', 64),
+    userId: cleanStr(tx.userId || tx.user_id || userDoc?.userId || '', 32),
+    type: 'deposit',
+    method: cleanStr(tx.method || 'Deposit', 64) || 'Deposit',
     methodId: cleanStr(tx.methodId || '', 64),
     amount,
     bonusAmount,
@@ -625,9 +839,9 @@ export async function submitTransaction(
     bonusName,
     bonusMode,
     bonusValue,
-    txid: cleanStr(tx.txid || '', 100),
-    account: cleanStr(tp === 'deposit' ? 'live' : tx.account || '', 40),
-    accountLabel: cleanStr(tp === 'deposit' ? 'Live Account' : tx.accountLabel || '', 60),
+    txid,
+    account: 'live',
+    accountLabel: 'Live Account',
     status: 'pending',
     remark: cleanStr(tx.remark || '', 250),
     proofImage: proof,
@@ -638,29 +852,121 @@ export async function submitTransaction(
 
   try {
     await setDoc(ref, payload);
-    return mapTransactionDoc(txId, {
-      ...payload,
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-    });
+    return mapTransactionDoc(txId, { ...payload, createdAt: Date.now(), updatedAt: Date.now() }, 'deposits');
   } catch (error) {
     try {
       const existingSnap = await getDocPreferServer(ref);
-      if (existingSnap.exists()) {
-        const existingData = existingSnap.data() as Record<string, unknown>;
-        if (String(existingData.uid || '') === user.uid) {
-          return mapTransactionDoc(txId, existingData);
-        }
+      if (existingSnap.exists() && String(existingSnap.data()?.uid || '') === user.uid) {
+        return mapTransactionDoc(txId, existingSnap.data() as Record<string, unknown>, 'deposits');
       }
-    } catch {}
+    } catch (readErr) {
+      console.error('[Firebase] Deposit recovery lookup error:', readErr);
+    }
     handleFirestoreError(error, OperationType.CREATE, path);
   }
+}
+
+export async function submitWithdrawal(tx: Record<string, unknown>): Promise<FsTransactionRecord | null> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('AUTH_REQUIRED:Please sign in to submit a withdrawal.');
+  const userDoc = await ensureUserDoc(user, { email: user.email || tx.userEmail || tx.user_email });
+  const limits = await getLimitsConfig();
+
+  const amount = Math.round(cleanNum(tx.amount, 0.01, 10_000_000, 0) * 100) / 100;
+  if (amount < limits.minWithdraw || amount > limits.maxWithdraw) {
+    throw new Error(`LIMIT:Withdrawal amount must be between $${limits.minWithdraw.toFixed(2)} and $${limits.maxWithdraw.toFixed(2)}.`);
+  }
+
+  const account = cleanStr(tx.account || '', 120).trim();
+  if (!account) {
+    throw new Error('VALIDATION:Please enter your withdrawal account / wallet details.');
+  }
+
+  if (userDoc) {
+    const reqTurnover = Number(userDoc.bonusTurnoverRequired) || 0;
+    const doneTurnover = Number(userDoc.bonusTurnoverDone) || 0;
+    if (reqTurnover > 0 && doneTurnover < reqTurnover) {
+      const remaining = Math.max(0, Math.round((reqTurnover - doneTurnover) * 100) / 100);
+      throw new Error(
+        `TURNOVER_LOCKED:Complete $${reqTurnover.toFixed(0)} trading turnover first ($${remaining.toFixed(2)} remaining before withdrawal).`,
+      );
+    }
+  }
+
+  const existingWitsSnap = await assertUserRequestCooldown(user.uid, 'withdrawals', limits.requestCooldownSec);
+  let pendingSum = 0;
+  if (existingWitsSnap) {
+    existingWitsSnap.docs.forEach((d) => {
+      const wd = d.data() as Record<string, unknown>;
+      if (String(wd.status || '').toLowerCase() === 'pending') {
+        pendingSum += Number(wd.amount) || 0;
+      }
+    });
+  }
+  const availableLive = Math.max(0, Math.round(((Number(userDoc?.liveBal) || 0) - pendingSum) * 100) / 100);
+  if (amount > availableLive) {
+    throw new Error(
+      `INSUFFICIENT_BALANCE:Requested $${amount.toFixed(2)} exceeds available Live balance ($${availableLive.toFixed(2)} after $${pendingSum.toFixed(2)} pending).`,
+    );
+  }
+
+  const txId = cleanId(tx.id || `WIT_${Date.now()}`, 'WIT');
+  const path = `withdrawals/${txId}`;
+  const ref = doc(db, 'withdrawals', txId);
+
+  const rawEmail = normalizeEmail(user.email || tx.userEmail || tx.user_email || '');
+  const email = rawEmail.length >= 3 ? rawEmail : `${cleanId(user.uid, 'u')}@quotex.app`;
+
+  const payload = {
+    id: txId,
+    historyId: cleanStr(tx.historyId || tx.history_id || String(Date.now()).slice(-9), 32),
+    uid: cleanId(user.uid, 'U'),
+    userEmail: cleanStr(email, 160),
+    userId: cleanStr(tx.userId || tx.user_id || userDoc?.userId || '', 32),
+    type: 'withdrawal',
+    method: cleanStr(tx.method || 'Withdrawal', 64) || 'Withdrawal',
+    methodId: cleanStr(tx.methodId || '', 64),
+    amount,
+    account,
+    accountLabel: cleanStr(tx.accountLabel || tx.method || 'Account', 80),
+    status: 'pending',
+    remark: cleanStr(tx.remark || '', 250),
+    reviewedBy: '',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  try {
+    await setDoc(ref, payload);
+    return mapTransactionDoc(txId, { ...payload, createdAt: Date.now(), updatedAt: Date.now() }, 'withdrawals');
+  } catch (error) {
+    try {
+      const existingSnap = await getDocPreferServer(ref);
+      if (existingSnap.exists() && String(existingSnap.data()?.uid || '') === user.uid) {
+        return mapTransactionDoc(txId, existingSnap.data() as Record<string, unknown>, 'withdrawals');
+      }
+    } catch (readErr) {
+      console.error('[Firebase] Withdrawal recovery lookup error:', readErr);
+    }
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function submitTransaction(
+  tx: Record<string, unknown>,
+): Promise<FsTransactionRecord | null> {
+  const tp = String(tx.type || 'deposit').toLowerCase();
+  if (tp === 'withdrawal') {
+    return submitWithdrawal(tx);
+  }
+  return submitDeposit(tx);
 }
 
 export async function adminProcessTransaction(
   txIdRaw: string,
   status: 'approved' | 'rejected',
   remark = '',
+  collHint?: 'deposits' | 'withdrawals' | 'transactions',
 ): Promise<{
   ok: boolean;
   tx?: FsTransactionRecord;
@@ -676,11 +982,32 @@ export async function adminProcessTransaction(
   if (!isAdm) return { ok: false, error: 'Admin Google sign-in (emarny62@gmail.com) required' };
 
   const txId = cleanId(txIdRaw, 'TX');
-  const txPath = `transactions/${txId}`;
-  const txRef = doc(db, 'transactions', txId);
+  const candidateColls: ('deposits' | 'withdrawals' | 'transactions')[] = collHint
+    ? [collHint, ...(['deposits', 'withdrawals', 'transactions'] as const).filter((c) => c !== collHint)]
+    : ['deposits', 'withdrawals', 'transactions'];
+
+  let resolvedColl: 'deposits' | 'withdrawals' | 'transactions' | null = null;
+  for (const coll of candidateColls) {
+    try {
+      const s = await getDocPreferServer(doc(db, coll, txId));
+      if (s.exists()) {
+        resolvedColl = coll;
+        break;
+      }
+    } catch (err) {
+      console.error(`[Firebase] Lookup check failed for ${coll}/${txId}:`, err);
+    }
+  }
+  if (!resolvedColl) {
+    return { ok: false, error: 'Request not found in Firestore' };
+  }
+
+  const txPath = `${resolvedColl}/${txId}`;
+  const txRef = doc(db, resolvedColl, txId);
 
   try {
     const result = await runTransaction(db, async (transaction) => {
+      // ALL READS FIRST
       const txSnap = await transaction.get(txRef);
       if (!txSnap.exists()) {
         throw new Error('TX_NOT_FOUND');
@@ -691,18 +1018,39 @@ export async function adminProcessTransaction(
       }
 
       const targetUid = String(txData.uid || '');
-      const tp = String(txData.type || 'deposit').toLowerCase();
-      const amt = Math.max(0, Number(txData.amount) || 0);
-      const rawBonusAmt = Math.max(0, Number(txData.bonusAmount) || 0);
+      const tp = String(
+        txData.type || (resolvedColl === 'withdrawals' ? 'withdrawal' : 'deposit'),
+      ).toLowerCase();
+      const amt = Math.round(Math.max(0, Number(txData.amount) || 0) * 100) / 100;
+      const rawBonusAmt = Math.round(Math.max(0, Number(txData.bonusAmount) || 0) * 100) / 100;
 
-      let userSnap = null;
       const userRef = targetUid ? doc(db, 'users', targetUid) : null;
-      if (userRef) {
-        userSnap = await transaction.get(userRef);
+      const userSnap = userRef ? await transaction.get(userRef) : null;
+      const uData = userSnap && userSnap.exists() ? (userSnap.data() as Record<string, unknown>) : null;
+
+      let referralRef: DocumentReference<DocumentData> | null = null;
+      let referralSnap: DocumentSnapshot<DocumentData> | null = null;
+      let referrerRef: DocumentReference<DocumentData> | null = null;
+      let referrerSnap: DocumentSnapshot<DocumentData> | null = null;
+
+      const alreadyHadDeposit = Boolean(uData?.hadDeposit);
+      const qualifiesReferralCheck =
+        status === 'approved' && tp === 'deposit' && !alreadyHadDeposit && amt >= 10 && Boolean(targetUid);
+
+      if (qualifiesReferralCheck) {
+        referralRef = doc(db, 'referrals', targetUid);
+        referralSnap = await transaction.get(referralRef);
+        const refData = referralSnap.exists() ? (referralSnap.data() as Record<string, unknown>) : null;
+        const referrerUid =
+          (refData && refData.bonusPaid !== true ? String(refData.referrerUid || '') : '') ||
+          String(uData?.referredBy || '');
+        if (referrerUid && referrerUid !== targetUid) {
+          referrerRef = doc(db, 'users', referrerUid);
+          referrerSnap = await transaction.get(referrerRef);
+        }
       }
 
-      const uData = userSnap && userSnap.exists() ? (userSnap.data() as Record<string, unknown>) : null;
-      const alreadyHadDeposit = Boolean(uData?.hadDeposit);
+      // CALCULATIONS & MUTATION PREP
       const effectiveBonusAmt =
         status === 'approved' && tp === 'deposit'
           ? alreadyHadDeposit
@@ -724,21 +1072,21 @@ export async function adminProcessTransaction(
       let nextTurnoverDone = uData ? Number(uData.bonusTurnoverDone) || 0 : 0;
       let nextTurnoverStartedAt = uData ? Number(uData.bonusTurnoverStartedAt) || 0 : 0;
 
-      if (
-        userRef &&
-        uData &&
-        ((status === 'approved' && tp === 'deposit' && creditAmt > 0) ||
-          (status === 'rejected' && tp === 'withdrawal' && amt > 0))
-      ) {
-        const curLive = Number(uData.liveBal) || 0;
-        const delta = status === 'approved' && tp === 'deposit' ? creditAmt : amt;
-        nextLiveBal = Math.round((curLive + delta) * 100) / 100;
-        const userUpdate: Record<string, unknown> = {
-          liveBal: nextLiveBal,
-          updatedAt: serverTimestamp(),
-        };
-        if (status === 'approved' && tp === 'deposit') {
-          userUpdate.hadDeposit = true;
+      const curLive = uData ? Math.round((Number(uData.liveBal) || 0) * 100) / 100 : 0;
+      let shouldWriteLedger = false;
+      let ledgerType = tp;
+      let ledgerAmt = creditAmt;
+      let ledgerBefore = curLive;
+      let ledgerAfter = curLive;
+
+      if (userRef && uData) {
+        if (status === 'approved' && tp === 'deposit' && creditAmt > 0) {
+          nextLiveBal = Math.round((curLive + creditAmt) * 100) / 100;
+          const userUpdate: Record<string, unknown> = {
+            liveBal: nextLiveBal,
+            hadDeposit: true,
+            updatedAt: serverTimestamp(),
+          };
           if (!alreadyHadDeposit && effectiveBonusAmt > 0) {
             nextTurnoverReq = 500;
             nextTurnoverDone = 0;
@@ -747,11 +1095,45 @@ export async function adminProcessTransaction(
             userUpdate.bonusTurnoverDone = nextTurnoverDone;
             userUpdate.bonusTurnoverStartedAt = nextTurnoverStartedAt;
           }
+          transaction.update(userRef, userUpdate);
+          shouldWriteLedger = true;
+          ledgerType = 'deposit';
+          ledgerAmt = creditAmt;
+          ledgerBefore = curLive;
+          ledgerAfter = nextLiveBal;
+        } else if (status === 'approved' && tp === 'withdrawal' && amt > 0) {
+          if (resolvedColl === 'withdrawals') {
+            if (curLive < amt) {
+              throw new Error(`INSUFFICIENT_USER_BALANCE:$${amt.toFixed(2)} exceeds user's $${curLive.toFixed(2)}`);
+            }
+            nextLiveBal = Math.round((curLive - amt) * 100) / 100;
+            transaction.update(userRef, {
+              liveBal: nextLiveBal,
+              updatedAt: serverTimestamp(),
+            });
+            shouldWriteLedger = true;
+            ledgerType = 'withdrawal';
+            ledgerAmt = amt;
+            ledgerBefore = curLive;
+            ledgerAfter = nextLiveBal;
+          }
+        } else if (status === 'rejected' && tp === 'withdrawal' && amt > 0 && resolvedColl === 'transactions') {
+          // Legacy fallback: old /transactions withdrawals deducted on submit
+          nextLiveBal = Math.round((curLive + amt) * 100) / 100;
+          transaction.update(userRef, {
+            liveBal: nextLiveBal,
+            updatedAt: serverTimestamp(),
+          });
+          shouldWriteLedger = true;
+          ledgerType = 'adjustment';
+          ledgerAmt = amt;
+          ledgerBefore = curLive;
+          ledgerAfter = nextLiveBal;
         }
-        transaction.update(userRef, userUpdate);
       }
 
-      const reviewer = cleanStr(user.email || 'emarny62@gmail.com', 120);
+      // WRITES
+      const reviewer = cleanStr(user.email || ADMIN_EMAIL, 120);
       const txPatch: Record<string, unknown> = {
         status,
         remark: cleanStr(remark, 250),
@@ -768,12 +1150,62 @@ export async function adminProcessTransaction(
       }
       transaction.update(txRef, txPatch);
 
+      if (shouldWriteLedger && targetUid) {
+        const ledgerId = cleanId(`LEDGER_${txId}_${Date.now()}`, 'LDG');
+        transaction.set(doc(db, 'transactions', ledgerId), {
+          id: ledgerId,
+          uid: targetUid,
+          userEmail: cleanStr(String(txData.userEmail || uData?.email || ''), 160),
+          type: ledgerType,
+          amount: ledgerAmt,
+          balanceBefore: ledgerBefore,
+          balanceAfter: ledgerAfter,
+          referenceId: txId,
+          status: 'approved',
+          method: cleanStr(String(txData.method || ''), 64),
+          remark: cleanStr(remark || `${ledgerType} ${status}`, 250),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      // First qualifying deposit >= $10 -> credit $2 to referrer's referralBonusPending (NOT liveBal)
+      if (qualifiesReferralCheck && referrerRef && referrerSnap && referrerSnap.exists()) {
+        const rrData = referrerSnap.data() as Record<string, unknown>;
+        const curPending = Number(rrData.referralBonusPending) || 0;
+        const curQual = Number(rrData.qualifyingReferralCount) || 0;
+        const alreadyPaid = Boolean(referralSnap?.exists() && referralSnap.data()?.bonusPaid === true);
+        if (!alreadyPaid) {
+          transaction.update(referrerRef, {
+            referralBonusPending: Math.round((curPending + 2) * 100) / 100,
+            qualifyingReferralCount: curQual + 1,
+            updatedAt: serverTimestamp(),
+          });
+          if (referralRef && referralSnap && referralSnap.exists()) {
+            transaction.update(referralRef, {
+              bonusPaid: true,
+              bonusAmount: 2,
+              qualifyingDepositId: txId,
+              updatedAt: serverTimestamp(),
+            });
+          } else if (referralRef) {
+            transaction.set(referralRef, {
+              referrerUid: referrerRef.id,
+              referredUid: targetUid,
+              referredEmail: cleanStr(String(uData?.email || ''), 160),
+              referralCode: cleanStr(String(rrData.referralCode || ''), 16),
+              bonusPaid: true,
+              bonusAmount: 2,
+              qualifyingDepositId: txId,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+        }
+      }
+
       return {
-        tx: mapTransactionDoc(txId, {
-          ...txData,
-          ...txPatch,
-          updatedAt: Date.now(),
-        }),
+        tx: mapTransactionDoc(txId, { ...txData, ...txPatch, updatedAt: Date.now() }, resolvedColl!),
         liveBal: nextLiveBal,
         bonusTurnoverRequired: nextTurnoverReq,
         bonusTurnoverDone: nextTurnoverDone,
@@ -795,16 +1227,19 @@ export async function adminProcessTransaction(
       return { ok: false, error: 'Transaction not found in Firestore' };
     }
     if (msg.startsWith('TX_ALREADY_')) {
-      return { ok: false, error: `Request already processed (${msg.replace('TX_ALREADY_', '').toLowerCase()})` };
+      return {
+        ok: false,
+        error: `Request already processed (${msg.replace('TX_ALREADY_', '').toLowerCase()})`,
+      };
+    }
+    if (msg.startsWith('INSUFFICIENT_USER_BALANCE:')) {
+      return { ok: false, error: msg.split(':').slice(1).join(':') };
     }
     handleFirestoreError(error, OperationType.WRITE, txPath);
   }
 }
 
-export async function adminUpdateUser(
-  uid: string,
-  patch: Record<string, unknown>,
-): Promise<void> {
+export async function adminUpdateUser(uid: string, patch: Record<string, unknown>): Promise<void> {
   const isAdm = await checkIsAdminUser();
   if (!isAdm) return;
   await updateUserFields(uid, patch);
@@ -818,6 +1253,12 @@ function packAppSettings(raw: Record<string, unknown>) {
       ? { ...(raw.payments as Record<string, unknown>) }
       : { paymentOrder: ['binance', 'usdt_trc', 'usdt_bep', 'bkash', 'nagad', 'rocket'] };
 
+  const minDeposit = cleanNum(raw.minDeposit ?? paymentsRaw.minDeposit, 1, 1_000_000, 10);
+  const maxDeposit = cleanNum(raw.maxDeposit ?? paymentsRaw.maxDeposit, minDeposit, 10_000_000, 50_000);
+  const minWithdraw = cleanNum(raw.minWithdraw ?? paymentsRaw.minWithdraw, 1, 1_000_000, 10);
+  const maxWithdraw = cleanNum(raw.maxWithdraw ?? paymentsRaw.maxWithdraw, minWithdraw, 10_000_000, 50_000);
+  const requestCooldownSec = cleanNum(raw.requestCooldownSec ?? paymentsRaw.requestCooldownSec, 0, 86400, 30);
+
   paymentsRaw._qxExtra = {
     forceWin: Number(raw.forceWin) || 0,
     forceLoss: Number(raw.forceLoss) || 0,
@@ -826,6 +1267,11 @@ function packAppSettings(raw: Record<string, unknown>) {
     customMethods: Array.isArray(raw.customMethods) ? raw.customMethods.slice(0, 20) : [],
     appLogo: cleanStr(raw.appLogo || '', 150_000),
     premiumAppLink: cleanStr(raw.premiumAppLink || '', 500),
+    minDeposit,
+    maxDeposit,
+    minWithdraw,
+    maxWithdraw,
+    requestCooldownSec,
   };
 
   const banners = Array.isArray(raw.banners)
@@ -839,6 +1285,11 @@ function packAppSettings(raw: Record<string, unknown>) {
     winRate: cleanNum(raw.winRate, 0, 100, 50),
     minPay: cleanNum(raw.minPay, 1, 100, 85),
     maxPay: cleanNum(raw.maxPay, 1, 100, 93),
+    minDeposit,
+    maxDeposit,
+    minWithdraw,
+    maxWithdraw,
+    requestCooldownSec,
     bonusOn: raw.bonusOn !== false,
     bonusMode: raw.bonusMode === 'fixed' ? 'fixed' : 'percent',
     bonusValue: cleanNum(raw.bonusValue, 0, 1000, 0),
@@ -865,6 +1316,11 @@ function unpackAppSettings(raw: Record<string, unknown>): Record<string, unknown
     winRate: raw.winRate ?? 50,
     minPay: raw.minPay ?? 85,
     maxPay: raw.maxPay ?? 93,
+    minDeposit: cleanNum(raw.minDeposit ?? extra.minDeposit, 1, 1_000_000, 10),
+    maxDeposit: cleanNum(raw.maxDeposit ?? extra.maxDeposit, 1, 10_000_000, 50_000),
+    minWithdraw: cleanNum(raw.minWithdraw ?? extra.minWithdraw, 1, 1_000_000, 10),
+    maxWithdraw: cleanNum(raw.maxWithdraw ?? extra.maxWithdraw, 1, 10_000_000, 50_000),
+    requestCooldownSec: cleanNum(raw.requestCooldownSec ?? extra.requestCooldownSec, 0, 86400, 30),
     bonusOn: raw.bonusOn !== false,
     bonusMode: raw.bonusMode === 'fixed' ? 'fixed' : 'percent',
     bonusValue: Number(raw.bonusValue) || 0,
@@ -911,11 +1367,14 @@ export async function getAppSettings(): Promise<Record<string, unknown> | null> 
 export async function saveTrade(trade: Record<string, unknown>): Promise<void> {
   const user = auth.currentUser;
   if (!user) return;
+  const rawStatus = String(trade.status || 'open').toLowerCase();
+  // Trade records are immutable after creation (rules forbid update), so persist only settled/closed trades with 5-day TTL.
+  if (rawStatus === 'open') return;
+
   await ensureUserDoc(user, { email: user.email || trade.userEmail });
 
   const tradeId = cleanId(trade.id || `TR_${Date.now()}`, 'TR');
   const path = `trades/${tradeId}`;
-  const rawStatus = String(trade.status || 'open').toLowerCase();
   const status =
     rawStatus === 'win' ||
     rawStatus === 'loss' ||
@@ -924,67 +1383,43 @@ export async function saveTrade(trade: Record<string, unknown>): Promise<void> {
     rawStatus === 'draw' ||
     rawStatus === 'cancelled'
       ? rawStatus
-      : 'open';
+      : 'loss';
 
+  const dir = trade.dir === 'down' || trade.direction === 'down' ? 'down' : 'up';
+  const acc = trade.acc === 'demo' || trade.mode === 'demo' || trade.isDemo === true ? 'demo' : 'live';
   const ref = doc(db, 'trades', tradeId);
+  const nowMs = Date.now();
+  const expireAtTs = Timestamp.fromMillis(nowMs + FIVE_DAYS_MS);
+
   try {
-    if (status === 'open') {
-      await setDoc(ref, {
-        id: tradeId,
-        uid: cleanId(user.uid, 'U'),
-        userEmail: cleanStr(normalizeEmail(user.email || trade.userEmail || ''), 160),
-        asset: cleanStr(trade.asset || 'EUR/USD', 64),
-        dir: trade.dir === 'down' ? 'down' : 'up',
-        acc: trade.acc === 'demo' || trade.isDemo === true ? 'demo' : 'live',
-        amount: cleanNum(trade.amount, 0.01, 1_000_000, 1),
-        pay: cleanNum(trade.pay, 0, 100, 88),
-        entryPrice: cleanNum(trade.entryPrice ?? trade.price, 0, 100_000_000, 0),
-        exitPrice: cleanNum(trade.exitPrice ?? trade.closePrice, 0, 100_000_000, 0),
-        pnl: Number(trade.pnl ?? trade.profit) || 0,
-        status: 'open',
-        timeframe: cleanStr(trade.timeframe || '1m', 16),
-        openedAtMs: cleanNum(trade.openedAtMs, 0, 9_999_999_999_999, Date.now()),
-        endTimeMs: cleanNum(trade.endTimeMs || (Number(trade.endTime) || 0) * 1000, 0, 9_999_999_999_999, Date.now() + 60000),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      const userRef = doc(db, 'users', cleanId(user.uid, 'U'));
-      await runTransaction(db, async (transaction) => {
-        const existing = await transaction.get(ref);
-        if (!existing.exists() || String(existing.data()?.status) !== 'open') return;
-        const tradeData = existing.data() as Record<string, unknown>;
-        const tradeAcc = String(tradeData.acc || 'live');
-        const tradeAmt = cleanNum(tradeData.amount ?? trade.amount, 0, 1_000_000, 0);
-        const tradeOpenedMs = Number(tradeData.openedAtMs || trade.openedAtMs || 0);
-
-        let userSnap = null;
-        if (tradeAcc === 'live' && status !== 'cancelled' && tradeAmt > 0) {
-          userSnap = await transaction.get(userRef);
-        }
-
-        transaction.update(ref, {
-          status,
-          exitPrice: cleanNum(trade.exitPrice ?? trade.closePrice, 0, 100_000_000, 0),
-          pnl: Number(trade.pnl ?? trade.profit) || 0,
-          updatedAt: serverTimestamp(),
-        });
-
-        if (userSnap && userSnap.exists()) {
-          const uData = userSnap.data() as Record<string, unknown>;
-          const reqTurnover = Number(uData.bonusTurnoverRequired) || 0;
-          const startedAt = Number(uData.bonusTurnoverStartedAt) || 0;
-          const curDone = Number(uData.bonusTurnoverDone) || 0;
-          if (reqTurnover > 0 && tradeOpenedMs >= startedAt - 5000) {
-            const nextDone = Math.round((curDone + tradeAmt) * 100) / 100;
-            transaction.update(userRef, {
-              bonusTurnoverDone: nextDone,
-              updatedAt: serverTimestamp(),
-            });
-          }
-        }
-      });
-    }
+    await setDoc(ref, {
+      id: tradeId,
+      uid: cleanId(user.uid, 'U'),
+      userEmail: cleanStr(normalizeEmail(user.email || trade.userEmail || ''), 160),
+      asset: cleanStr(trade.asset || 'EUR/USD', 64),
+      dir,
+      direction: dir,
+      acc,
+      mode: acc,
+      amount: cleanNum(trade.amount, 0.01, 1_000_000, 1),
+      pay: cleanNum(trade.pay, 0, 100, 88),
+      entryPrice: cleanNum(trade.entryPrice ?? trade.price, 0, 100_000_000, 0),
+      exitPrice: cleanNum(trade.exitPrice ?? trade.closePrice, 0, 100_000_000, 0),
+      pnl: Number(trade.pnl ?? trade.profit) || 0,
+      status,
+      result: status,
+      timeframe: cleanStr(trade.timeframe || '1m', 16),
+      openedAtMs: cleanNum(trade.openedAtMs, 0, 9_999_999_999_999, nowMs),
+      endTimeMs: cleanNum(
+        trade.endTimeMs || (Number(trade.endTime) || 0) * 1000,
+        0,
+        9_999_999_999_999,
+        nowMs,
+      ),
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+      expireAt: expireAtTs,
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -995,6 +1430,7 @@ export async function fetchUserTrades(uid?: string): Promise<Record<string, unkn
   if (!user) return [];
   const targetUid = cleanId(uid || user.uid, 'U');
   const path = 'trades';
+  const cutoffMs = Date.now() - FIVE_DAYS_MS;
   try {
     const q = query(collection(db, path), where('uid', '==', targetUid));
     const snap = await getDocs(q);
@@ -1005,12 +1441,45 @@ export async function fetchUserTrades(uid?: string): Promise<Record<string, unkn
           ...data,
           createdAt: toEpochMs(data.createdAt),
           updatedAt: toEpochMs(data.updatedAt),
+          expireAt: toEpochMs(data.expireAt),
         };
       })
+      .filter((t) => {
+        const ts = Number(t.createdAt) || Number(t.endTimeMs) || Number(t.openedAtMs) || 0;
+        return ts >= cutoffMs;
+      })
       .sort((a, b) => (Number(b.openedAtMs) || 0) - (Number(a.openedAtMs) || 0))
-      .slice(0, 100);
+      .slice(0, 200);
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function fetchUserReferrals(uid?: string): Promise<{
+  totalRegistered: number;
+  qualifyingCount: number;
+  records: Record<string, unknown>[];
+}> {
+  const user = auth.currentUser;
+  if (!user) return { totalRegistered: 0, qualifyingCount: 0, records: [] };
+  const targetUid = cleanId(uid || user.uid, 'U');
+  try {
+    const snap = await getDocsPreferServer(
+      query(collection(db, 'referrals'), where('referrerUid', '==', targetUid)),
+    );
+    const records: Record<string, unknown>[] = snap.docs.map((d) => ({
+      id: d.id,
+      ...(d.data() as Record<string, unknown>),
+    }));
+    const qualifyingCount = records.filter((r) => Boolean(r.bonusPaid)).length;
+    return {
+      totalRegistered: records.length,
+      qualifyingCount,
+      records,
+    };
+  } catch (error) {
+    console.error('[Firebase] fetchUserReferrals error:', error);
+    return { totalRegistered: 0, qualifyingCount: 0, records: [] };
   }
 }
 
@@ -1030,24 +1499,76 @@ export function subscribeUserProfile(
   );
 }
 
+function mergeTxBuckets(
+  deposits: FsTransactionRecord[],
+  withdrawals: FsTransactionRecord[],
+  legacyOrLedger: FsTransactionRecord[],
+): FsTransactionRecord[] {
+  const map = new Map<string, FsTransactionRecord>();
+  deposits.forEach((tx) => map.set(tx.id, tx));
+  withdrawals.forEach((tx) => map.set(tx.id, tx));
+  legacyOrLedger.forEach((tx) => {
+    const refId = tx.referenceId || '';
+    if (refId && map.has(refId) && (tx.type === 'deposit' || tx.type === 'withdrawal')) {
+      return;
+    }
+    if (!map.has(tx.id)) {
+      map.set(tx.id, tx);
+    }
+  });
+  return Array.from(map.values()).sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
+}
+
 export function subscribeUserTransactions(
   uid: string,
   onData: (txs: FsTransactionRecord[]) => void,
 ): Unsubscribe {
-  const path = 'transactions';
-  const q = query(collection(db, path), where('uid', '==', uid));
-  return onSnapshot(
-    q,
+  let depList: FsTransactionRecord[] = [];
+  let witList: FsTransactionRecord[] = [];
+  let legList: FsTransactionRecord[] = [];
+
+  const emit = () => {
+    onData(mergeTxBuckets(depList, witList, legList));
+  };
+
+  const unsubDeps = onSnapshot(
+    query(collection(db, 'deposits'), where('uid', '==', uid)),
     (snap) => {
-      const list = snap.docs
-        .map((d) => mapTransactionDoc(d.id, d.data() as Record<string, unknown>))
-        .sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
-      onData(list);
+      depList = snap.docs.map((d) => mapTransactionDoc(d.id, d.data() as Record<string, unknown>, 'deposits'));
+      emit();
     },
     (error) => {
-      handleFirestoreError(error, OperationType.LIST, path);
+      handleFirestoreError(error, OperationType.LIST, 'deposits');
     },
   );
+
+  const unsubWits = onSnapshot(
+    query(collection(db, 'withdrawals'), where('uid', '==', uid)),
+    (snap) => {
+      witList = snap.docs.map((d) => mapTransactionDoc(d.id, d.data() as Record<string, unknown>, 'withdrawals'));
+      emit();
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, 'withdrawals');
+    },
+  );
+
+  const unsubLegacy = onSnapshot(
+    query(collection(db, 'transactions'), where('uid', '==', uid)),
+    (snap) => {
+      legList = snap.docs.map((d) => mapTransactionDoc(d.id, d.data() as Record<string, unknown>, 'transactions'));
+      emit();
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, 'transactions');
+    },
+  );
+
+  return () => {
+    try { unsubDeps(); } catch {}
+    try { unsubWits(); } catch {}
+    try { unsubLegacy(); } catch {}
+  };
 }
 
 export function subscribeAppSettings(
@@ -1076,7 +1597,9 @@ export async function fetchAdminSnapshot(): Promise<{
     return { ok: false, users: {}, transactions: [], settings: null };
   }
   let usersList: FsUserRecord[] = [];
-  let txsList: FsTransactionRecord[] = [];
+  let depList: FsTransactionRecord[] = [];
+  let witList: FsTransactionRecord[] = [];
+  let legList: FsTransactionRecord[] = [];
   let settings: Record<string, unknown> | null = null;
 
   try {
@@ -1087,10 +1610,22 @@ export async function fetchAdminSnapshot(): Promise<{
   }
 
   try {
+    const dSnap = await getDocsPreferServer(collection(db, 'deposits'));
+    depList = dSnap.docs.map((d) => mapTransactionDoc(d.id, d.data() as Record<string, unknown>, 'deposits'));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'deposits');
+  }
+
+  try {
+    const wSnap = await getDocsPreferServer(collection(db, 'withdrawals'));
+    witList = wSnap.docs.map((d) => mapTransactionDoc(d.id, d.data() as Record<string, unknown>, 'withdrawals'));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, 'withdrawals');
+  }
+
+  try {
     const tSnap = await getDocsPreferServer(collection(db, 'transactions'));
-    txsList = tSnap.docs
-      .map((d) => mapTransactionDoc(d.id, d.data() as Record<string, unknown>))
-      .sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
+    legList = tSnap.docs.map((d) => mapTransactionDoc(d.id, d.data() as Record<string, unknown>, 'transactions'));
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, 'transactions');
   }
@@ -1106,7 +1641,12 @@ export async function fetchAdminSnapshot(): Promise<{
     const k = `u_${u.email.replace(/[^a-z0-9]/gi, '_').slice(0, 50)}`;
     usersMap[k] = u;
   }
-  return { ok: true, users: usersMap, transactions: txsList, settings };
+  return {
+    ok: true,
+    users: usersMap,
+    transactions: mergeTxBuckets(depList, witList, legList),
+    settings,
+  };
 }
 
 export function subscribeAdminDashboard(handlers: {
@@ -1140,14 +1680,43 @@ export function subscribeAdminDashboard(handlers: {
   }
 
   if (handlers.onTransactions) {
+    let depList: FsTransactionRecord[] = [];
+    let witList: FsTransactionRecord[] = [];
+    let legList: FsTransactionRecord[] = [];
+    const emitTx = () => {
+      handlers.onTransactions?.(mergeTxBuckets(depList, witList, legList));
+    };
+
+    unsubs.push(
+      onSnapshot(
+        collection(db, 'deposits'),
+        (snap) => {
+          depList = snap.docs.map((d) => mapTransactionDoc(d.id, d.data() as Record<string, unknown>, 'deposits'));
+          emitTx();
+        },
+        (error) => {
+          handleFirestoreError(error, OperationType.LIST, 'deposits');
+        },
+      ),
+    );
+    unsubs.push(
+      onSnapshot(
+        collection(db, 'withdrawals'),
+        (snap) => {
+          witList = snap.docs.map((d) => mapTransactionDoc(d.id, d.data() as Record<string, unknown>, 'withdrawals'));
+          emitTx();
+        },
+        (error) => {
+          handleFirestoreError(error, OperationType.LIST, 'withdrawals');
+        },
+      ),
+    );
     unsubs.push(
       onSnapshot(
         collection(db, 'transactions'),
         (snap) => {
-          const list = snap.docs
-            .map((d) => mapTransactionDoc(d.id, d.data() as Record<string, unknown>))
-            .sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
-          handlers.onTransactions?.(list);
+          legList = snap.docs.map((d) => mapTransactionDoc(d.id, d.data() as Record<string, unknown>, 'transactions'));
+          emitTx();
         },
         (error) => {
           handleFirestoreError(error, OperationType.LIST, 'transactions');
@@ -1169,13 +1738,13 @@ export function subscribeAdminDashboard(handlers: {
   };
 }
 
-export async function signInWithGooglePopup(): Promise<{
+export async function signInWithGooglePopup(profileExtras: Record<string, unknown> = {}): Promise<{
   user: User;
   userDoc: FsUserRecord | null;
   isAdmin: boolean;
 }> {
   const cred = await signInWithPopup(auth, googleProvider);
-  const userDoc = await ensureUserDoc(cred.user);
+  const userDoc = await ensureUserDoc(cred.user, profileExtras);
   const isAdmin = await checkIsAdminUser();
   return { user: cred.user, userDoc, isAdmin };
 }
@@ -1195,7 +1764,7 @@ onAuthStateChanged(auth, async (user) => {
     try {
       cb(user, isAdm);
     } catch (err) {
-      console.warn('[Firebase] auth listener error:', err);
+      console.error('[Firebase] auth listener error:', err);
     }
   });
   window.dispatchEvent(
@@ -1226,7 +1795,11 @@ export interface QxFirestoreBridge {
   onAuthChange: (cb: (user: User | null, isAdmin: boolean) => void) => () => void;
   ensureUserDoc: typeof ensureUserDoc;
   updateUserFields: typeof updateUserFields;
+  submitDeposit: typeof submitDeposit;
+  submitWithdrawal: typeof submitWithdrawal;
   submitTransaction: typeof submitTransaction;
+  validateReferralCode: typeof validateReferralCode;
+  fetchUserReferrals: typeof fetchUserReferrals;
   subscribeUserProfile: typeof subscribeUserProfile;
   subscribeUserTransactions: typeof subscribeUserTransactions;
   subscribeAppSettings: typeof subscribeAppSettings;
@@ -1273,7 +1846,11 @@ const bridge: QxFirestoreBridge = {
   },
   ensureUserDoc,
   updateUserFields,
+  submitDeposit,
+  submitWithdrawal,
   submitTransaction,
+  validateReferralCode,
+  fetchUserReferrals,
   subscribeUserProfile,
   subscribeUserTransactions,
   subscribeAppSettings,

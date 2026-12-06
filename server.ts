@@ -34,8 +34,13 @@ interface StoredUser {
   profileAddress?: string;
   profileUpdatedAt?: number;
   referralCode?: string;
+  referredBy?: string;
   referredByEmail?: string;
   referredByCode?: string;
+  referralCount?: number;
+  qualifyingReferralCount?: number;
+  referralBonusPending?: number;
+  referralBonusEarned?: number;
   referralSignupBonusGranted?: boolean;
   hadDeposit?: boolean;
   bonusTurnoverRequired?: number;
@@ -101,11 +106,15 @@ interface QuotexDb {
   usersData: Record<string, { email: string; updated_at: string; payload: Record<string, unknown> }>;
   balances: Record<string, StoredBalance>;
   transactions: Record<string, StoredTransaction>;
+  deposits: Record<string, StoredTransaction>;
+  withdrawals: Record<string, StoredTransaction>;
+  ledgerTransactions: Record<string, Record<string, unknown>>;
   userTransactions: Record<string, Record<string, StoredTransaction>>;
   adminSettings: Record<string, unknown>;
   removedDevices: Record<string, Record<string, unknown>>;
   deletedEmails: Record<string, Record<string, unknown>>;
   referralCodes: Record<string, { email: string; userKey: string; createdAt: number }>;
+  referrals: Record<string, Record<string, unknown>>;
   referralClaims: Record<string, Record<string, unknown>>;
   updatedAt: number;
 }
@@ -226,13 +235,13 @@ function cleanReferralCode(v: unknown): string {
     .trim()
     .toUpperCase()
     .replace(/[^A-Z0-9-]/g, '')
-    .slice(0, 24);
+    .slice(0, 16);
 }
 
 function randomReferralCode(): string {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  let out = 'QX-';
-  for (let i = 0; i < 8; i++) {
+  let out = '';
+  for (let i = 0; i < 7; i++) {
     out += chars.charAt(crypto.randomInt(0, chars.length));
   }
   return out;
@@ -316,11 +325,19 @@ function createEmptyDb(): QuotexDb {
     usersData: Object.create(null),
     balances: Object.create(null),
     transactions: Object.create(null),
+    deposits: Object.create(null),
+    withdrawals: Object.create(null),
+    ledgerTransactions: Object.create(null),
     userTransactions: Object.create(null),
     adminSettings: {
       winRate: 50,
       minPay: 85,
       maxPay: 93,
+      minDeposit: 10,
+      maxDeposit: 50000,
+      minWithdraw: 10,
+      maxWithdraw: 50000,
+      requestCooldownSec: 30,
       bonusOn: true,
       bonusMode: 'percent',
       bonusValue: 0,
@@ -334,6 +351,7 @@ function createEmptyDb(): QuotexDb {
     removedDevices: Object.create(null),
     deletedEmails: Object.create(null),
     referralCodes: Object.create(null),
+    referrals: Object.create(null),
     referralClaims: Object.create(null),
     updatedAt: Date.now(),
   };
@@ -365,6 +383,11 @@ function loadDb(): QuotexDb {
     if (parsed.usersData && typeof parsed.usersData === 'object') Object.assign(base.usersData, parsed.usersData);
     if (parsed.balances && typeof parsed.balances === 'object') Object.assign(base.balances, parsed.balances);
     if (parsed.transactions && typeof parsed.transactions === 'object') Object.assign(base.transactions, parsed.transactions);
+    if (parsed.deposits && typeof parsed.deposits === 'object') Object.assign(base.deposits, parsed.deposits);
+    if (parsed.withdrawals && typeof parsed.withdrawals === 'object') Object.assign(base.withdrawals, parsed.withdrawals);
+    if (parsed.ledgerTransactions && typeof parsed.ledgerTransactions === 'object') {
+      Object.assign(base.ledgerTransactions, parsed.ledgerTransactions);
+    }
     if (parsed.userTransactions && typeof parsed.userTransactions === 'object') {
       Object.assign(base.userTransactions, parsed.userTransactions);
     }
@@ -379,6 +402,9 @@ function loadDb(): QuotexDb {
     }
     if (parsed.referralCodes && typeof parsed.referralCodes === 'object') {
       Object.assign(base.referralCodes, parsed.referralCodes);
+    }
+    if (parsed.referrals && typeof parsed.referrals === 'object') {
+      Object.assign(base.referrals, parsed.referrals);
     }
     if (parsed.referralClaims && typeof parsed.referralClaims === 'object') {
       Object.assign(base.referralClaims, parsed.referralClaims);
@@ -669,76 +695,114 @@ function verifyAdminCredentials(usernameRaw: string, passwordRaw: string): boole
   return userOk && passOk;
 }
 
-function creditReferralRewardForFirstDeposit(childEmail: string): void {
+function getServerPaymentLimits(): {
+  minDeposit: number;
+  maxDeposit: number;
+  minWithdraw: number;
+  maxWithdraw: number;
+  requestCooldownSec: number;
+} {
+  const s = (db.adminSettings || {}) as Record<string, unknown>;
+  const payExtra = ((s.payments as Record<string, unknown>)?._qxExtra || {}) as Record<string, unknown>;
+  const clamp = (v: unknown, min: number, max: number, def: number) => {
+    const n = Number(v);
+    return Number.isFinite(n) && n >= min && n <= max ? n : def;
+  };
+  const minDeposit = clamp(s.minDeposit ?? payExtra.minDeposit, 1, 1_000_000, 10);
+  const maxDeposit = clamp(s.maxDeposit ?? payExtra.maxDeposit, minDeposit, 10_000_000, 50000);
+  const minWithdraw = clamp(s.minWithdraw ?? payExtra.minWithdraw, 1, 1_000_000, 10);
+  const maxWithdraw = clamp(s.maxWithdraw ?? payExtra.maxWithdraw, minWithdraw, 10_000_000, 50000);
+  const requestCooldownSec = clamp(s.requestCooldownSec ?? payExtra.requestCooldownSec, 0, 86400, 30);
+  return { minDeposit, maxDeposit, minWithdraw, maxWithdraw, requestCooldownSec };
+}
+
+function writeLedgerEntry(params: {
+  uid: string;
+  email: string;
+  type: string;
+  amount: number;
+  balanceBefore: number;
+  balanceAfter: number;
+  referenceId: string;
+  remark?: string;
+}): void {
+  const now = Date.now();
+  const id = `LDG_${params.type}_${params.referenceId}_${now}`;
+  db.ledgerTransactions[id] = {
+    id,
+    uid: params.uid,
+    userEmail: params.email,
+    type: params.type,
+    amount: Math.round(params.amount * 100) / 100,
+    balanceBefore: Math.round(params.balanceBefore * 100) / 100,
+    balanceAfter: Math.round(params.balanceAfter * 100) / 100,
+    referenceId: params.referenceId,
+    remark: params.remark || '',
+    createdAt: now,
+    created_at: new Date(now).toISOString(),
+  };
+}
+
+function creditReferralRewardForFirstDeposit(
+  childEmail: string,
+  qualifyingDepositId = '',
+  depositAmount = 0,
+): void {
   const childKey = makeUserKey(childEmail);
   const childUser = db.users[childKey];
   if (!childUser || !childUser.referredByEmail) return;
   const referrerEmail = normalizeEmail(childUser.referredByEmail);
   if (!referrerEmail || referrerEmail === normalizeEmail(childEmail)) return;
+  if (depositAmount < 10) return;
+
   const existingClaim = db.referralClaims[childKey];
-  if (existingClaim && existingClaim.status === 'credited') return;
+  const existingRef = db.referrals[childKey];
+  if ((existingClaim && existingClaim.status === 'credited') || (existingRef && existingRef.bonusPaid === true)) {
+    return;
+  }
 
   const rewardAmount = Math.max(
     0,
-    Math.min(100000, Number(db.adminSettings.referralDepositBonus ?? 5) || 0),
+    Math.min(100000, Number(db.adminSettings.referralDepositBonus ?? 2) || 2),
   );
   if (rewardAmount <= 0) return;
 
   const refKey = makeUserKey(referrerEmail);
-  const refBal = db.balances[refKey] || {
-    liveBal: 0,
-    demoBal: 10000,
-    liveBalUpdatedAt: Date.now(),
-    demoBalUpdatedAt: Date.now(),
-    balanceUpdatedAt: Date.now(),
-    source: 'referral',
-    updatedAt: Date.now(),
-  };
+  const refUser = db.users[refKey];
   const now = Date.now();
-  refBal.liveBal = Math.round((Number(refBal.liveBal || 0) + rewardAmount) * 100) / 100;
-  refBal.liveBalUpdatedAt = now;
-  refBal.balanceUpdatedAt = now;
-  refBal.updatedAt = now;
-  refBal.source = 'referral';
-  db.balances[refKey] = refBal;
+
+  if (refUser) {
+    refUser.referralBonusPending = Math.round(((Number(refUser.referralBonusPending) || 0) + rewardAmount) * 100) / 100;
+    refUser.qualifyingReferralCount = (Number(refUser.qualifyingReferralCount) || 0) + 1;
+  }
 
   if (db.usersData[refKey]?.payload) {
-    db.usersData[refKey].payload.liveBal = refBal.liveBal;
-    db.usersData[refKey].payload.liveBalUpdatedAt = now;
-    db.usersData[refKey].payload.balanceUpdatedAt = now;
+    db.usersData[refKey].payload.referralBonusPending = refUser?.referralBonusPending ?? rewardAmount;
+    db.usersData[refKey].payload.qualifyingReferralCount = refUser?.qualifyingReferralCount ?? 1;
+    db.usersData[refKey].payload.updatedAt = now;
   }
+
+  db.referrals[childKey] = {
+    ...(db.referrals[childKey] || {}),
+    referrerUid: refKey,
+    referrerEmail,
+    referredUid: childKey,
+    referredEmail: normalizeEmail(childEmail),
+    referralCode: childUser.referredByCode || refUser?.referralCode || '',
+    bonusPaid: true,
+    bonusAmount: rewardAmount,
+    qualifyingDepositId,
+    updatedAt: now,
+    createdAt: Number(db.referrals[childKey]?.createdAt || now),
+  };
 
   db.referralClaims[childKey] = {
     referrerEmail,
     amount: rewardAmount,
     status: 'credited',
+    qualifyingDepositId,
     creditedAt: now,
   };
-
-  const rewardTxId = `REFDEPOSIT_${childKey}`;
-  const rewardTx: StoredTransaction = {
-    id: rewardTxId,
-    historyId: makeHistoryId(),
-    user_email: referrerEmail,
-    userEmail: referrerEmail,
-    user_id: db.users[refKey]?.userId || '',
-    userId: db.users[refKey]?.userId || '',
-    type: 'bonus',
-    method: 'Referral Bonus',
-    amount: rewardAmount,
-    status: 'approved',
-    remark: `$${rewardAmount.toFixed(2)} referral bonus after first successful deposit`,
-    reason: 'referral_first_deposit',
-    referred_user_email: normalizeEmail(childEmail),
-    account: 'live',
-    accountLabel: 'Live Account',
-    time: new Date().toLocaleString(),
-    created_at: new Date().toISOString(),
-    createdAt: now,
-  };
-  db.transactions[rewardTxId] = rewardTx;
-  if (!db.userTransactions[refKey]) db.userTransactions[refKey] = Object.create(null);
-  db.userTransactions[refKey][rewardTxId] = rewardTx;
 }
 
 async function startServer(): Promise<void> {
@@ -863,6 +927,7 @@ async function startServer(): Promise<void> {
     }
 
     let referrerEmail = '';
+    let referrerKey = '';
     if (referralCode) {
       const refEntry = db.referralCodes[referralCode];
       let foundRefEmail = refEntry?.email || '';
@@ -875,7 +940,8 @@ async function startServer(): Promise<void> {
         return;
       }
       referrerEmail = normalizeEmail(foundRefEmail);
-      if (!referrerEmail || referrerEmail === email) {
+      referrerKey = makeUserKey(referrerEmail);
+      if (!referrerEmail || referrerEmail === email || referrerKey === key) {
         res.status(400).json({ ok: false, error: 'You cannot use your own referral code.' });
         return;
       }
@@ -884,19 +950,12 @@ async function startServer(): Promise<void> {
     let ownRef = randomReferralCode();
     while (db.referralCodes[ownRef]) ownRef = randomReferralCode();
 
-    const configuredSignupBonus = Math.max(
-      0,
-      Math.min(100000, Number(db.adminSettings.referralSignupBonus ?? 8) || 0),
-    );
     const localSeed = req.body?.localSeed && typeof req.body.localSeed === 'object' ? req.body.localSeed : null;
-    const signupBonus = referrerEmail ? configuredSignupBonus : 0;
-    const startLiveBal =
-      localSeed && Number.isFinite(Number(localSeed.liveBal))
-        ? Math.max(0, Number(localSeed.liveBal))
-        : signupBonus;
+    // Security rule: new registrations always start with $0 liveBal (referral bonus is earned to pending balance on qualifying deposit >= $10).
+    const startLiveBal = 0;
     const startDemoBal =
       localSeed && Number.isFinite(Number(localSeed.demoBal))
-        ? Math.max(0, Number(localSeed.demoBal))
+        ? Math.max(0, Math.min(100000, Number(localSeed.demoBal)))
         : 10000;
     const userId =
       localSeed && typeof localSeed.userId === 'string' && localSeed.userId.startsWith('QX')
@@ -946,9 +1005,14 @@ async function startServer(): Promise<void> {
       profileAddress: '',
       profileUpdatedAt: 0,
       referralCode: ownRef,
+      referredBy: referrerKey,
       referredByEmail: referrerEmail,
       referredByCode: referralCode,
-      referralSignupBonusGranted: Boolean(referrerEmail && signupBonus > 0),
+      referralCount: 0,
+      qualifyingReferralCount: 0,
+      referralBonusPending: 0,
+      referralBonusEarned: 0,
+      referralSignupBonusGranted: false,
       hadDeposit: false,
       bonusTurnoverRequired: 0,
       bonusTurnoverDone: 0,
@@ -960,10 +1024,25 @@ async function startServer(): Promise<void> {
 
     db.users[key] = userRecord;
     db.referralCodes[ownRef] = { email, userKey: key, createdAt: now };
+
+    if (referrerKey && db.users[referrerKey]) {
+      db.users[referrerKey].referralCount = (Number(db.users[referrerKey].referralCount) || 0) + 1;
+      db.referrals[key] = {
+        referrerUid: referrerKey,
+        referrerEmail,
+        referredUid: key,
+        referredEmail: email,
+        referralCode,
+        bonusPaid: false,
+        bonusAmount: 0,
+        qualifyingDepositId: '',
+        createdAt: now,
+        updatedAt: now,
+      };
+    }
+
     const prevBal = db.balances[key];
-    const effectiveLiveBal = prevBal
-      ? Math.max(Number(prevBal.liveBal) || 0, startLiveBal)
-      : startLiveBal;
+    const effectiveLiveBal = prevBal ? Math.max(Number(prevBal.liveBal) || 0, startLiveBal) : startLiveBal;
     const effectiveDemoBal = prevBal && Number.isFinite(Number(prevBal.demoBal))
       ? Number(prevBal.demoBal)
       : startDemoBal;
@@ -1003,37 +1082,16 @@ async function startServer(): Promise<void> {
         blocked: false,
         removed: false,
         referralCode: ownRef,
+        referredBy: referrerKey,
         referredByEmail: referrerEmail,
         referredByCode: referralCode,
+        referralCount: 0,
+        qualifyingReferralCount: 0,
+        referralBonusPending: 0,
+        referralBonusEarned: 0,
         updatedAt: now,
       },
     };
-
-    if (referrerEmail && signupBonus > 0) {
-      const signupTxId = `REFSIGNUP_${key}_${now}`;
-      const signupTx: StoredTransaction = {
-        id: signupTxId,
-        historyId: makeHistoryId(),
-        user_email: email,
-        userEmail: email,
-        user_id: userId,
-        userId,
-        type: 'bonus',
-        method: 'Registration Referral Bonus',
-        amount: signupBonus,
-        status: 'approved',
-        remark: `$${signupBonus.toFixed(2)} referral signup bonus`,
-        reason: 'referral_signup_bonus',
-        account: 'live',
-        accountLabel: 'Live Account',
-        time: new Date(now).toLocaleString(),
-        created_at: createdAtIso,
-        createdAt: now,
-      };
-      db.transactions[signupTxId] = signupTx;
-      if (!db.userTransactions[key]) db.userTransactions[key] = Object.create(null);
-      db.userTransactions[key][signupTxId] = signupTx;
-    }
 
     saveDb();
     const token = signSession({ role: 'user', email, key });
@@ -1042,6 +1100,7 @@ async function startServer(): Promise<void> {
       ok: true,
       userId,
       referralCode: ownRef,
+      referredBy: referrerKey,
       referredByEmail: referrerEmail,
       liveBal: effectiveLiveBal,
       demoBal: effectiveDemoBal,
@@ -1221,6 +1280,27 @@ async function startServer(): Promise<void> {
       if (!user) {
         let ownRef = randomReferralCode();
         while (db.referralCodes[ownRef]) ownRef = randomReferralCode();
+
+        const incomingRefCode = cleanReferralCode(req.body?.referralCode || req.body?.refCode);
+        let referrerEmail = '';
+        let referrerKey = '';
+        if (incomingRefCode) {
+          const refEntry = db.referralCodes[incomingRefCode];
+          let foundRefEmail = refEntry?.email || '';
+          if (!foundRefEmail) {
+            const match = Object.values(db.users).find((u) => cleanReferralCode(u.referralCode) === incomingRefCode);
+            if (match) foundRefEmail = match.email;
+          }
+          if (foundRefEmail) {
+            const normRef = normalizeEmail(foundRefEmail);
+            const rKey = makeUserKey(normRef);
+            if (normRef && normRef !== email && rKey !== key) {
+              referrerEmail = normRef;
+              referrerKey = rKey;
+            }
+          }
+        }
+
         const userId = generateUserId();
         const createdAtIso = new Date(now).toISOString();
         const devMap: Record<string, boolean> = Object.create(null);
@@ -1244,8 +1324,13 @@ async function startServer(): Promise<void> {
           selfieVerified: false,
           nickname: String(fbUser.displayName || '').trim().slice(0, 24),
           referralCode: ownRef,
-          referredByEmail: '',
-          referredByCode: '',
+          referredBy: referrerKey,
+          referredByEmail: referrerEmail,
+          referredByCode: referrerKey ? incomingRefCode : '',
+          referralCount: 0,
+          qualifyingReferralCount: 0,
+          referralBonusPending: 0,
+          referralBonusEarned: 0,
           hadDeposit: false,
           bonusTurnoverRequired: 0,
           bonusTurnoverDone: 0,
@@ -1256,6 +1341,23 @@ async function startServer(): Promise<void> {
         };
         db.users[key] = user;
         db.referralCodes[ownRef] = { email, userKey: key, createdAt: now };
+
+        if (referrerKey && db.users[referrerKey]) {
+          db.users[referrerKey].referralCount = (Number(db.users[referrerKey].referralCount) || 0) + 1;
+          db.referrals[key] = {
+            referrerUid: referrerKey,
+            referrerEmail,
+            referredUid: key,
+            referredEmail: email,
+            referralCode: incomingRefCode,
+            bonusPaid: false,
+            bonusAmount: 0,
+            qualifyingDepositId: '',
+            createdAt: now,
+            updatedAt: now,
+          };
+        }
+
         if (!db.balances[key]) {
           db.balances[key] = {
             liveBal: 0,
@@ -1293,6 +1395,12 @@ async function startServer(): Promise<void> {
               blocked: false,
               removed: false,
               referralCode: ownRef,
+              referredBy: referrerKey,
+              referredByEmail: referrerEmail,
+              referralCount: 0,
+              qualifyingReferralCount: 0,
+              referralBonusPending: 0,
+              referralBonusEarned: 0,
               updatedAt: now,
             },
           };
@@ -1341,6 +1449,11 @@ async function startServer(): Promise<void> {
         bonusTurnoverDone: fbTurnover.done,
         bonusTurnoverStartedAt: fbTurnover.startedAt,
         referralCode: user.referralCode || '',
+        referredBy: user.referredBy || '',
+        referralCount: Number(user.referralCount) || 0,
+        qualifyingReferralCount: Number(user.qualifyingReferralCount) || 0,
+        referralBonusPending: Number(user.referralBonusPending) || 0,
+        referralBonusEarned: Number(user.referralBonusEarned) || 0,
         token: userToken,
         isAdmin,
         adminToken,
@@ -1372,7 +1485,125 @@ async function startServer(): Promise<void> {
       res.status(400).json({ ok: false, error: 'You cannot use your own referral code.' });
       return;
     }
-    res.json({ ok: true, code, bonus: 8 });
+    res.json({ ok: true, code, valid: true, bonus: 2 });
+  });
+
+  app.get('/api/referral/stats', requireUserOrAdmin, (req: AuthedRequest, res: Response) => {
+    const userKey = req.session?.key || (req.session?.email ? makeUserKey(req.session.email) : '');
+    const user = userKey ? db.users[userKey] : undefined;
+    if (!user) {
+      res.status(404).json({ ok: false, error: 'User not found.' });
+      return;
+    }
+    const refRecords = Object.values(db.referrals || {}).filter(
+      (r) => String(r.referrerUid || '') === userKey || normalizeEmail(r.referrerEmail) === normalizeEmail(user.email),
+    );
+    const regCount = Math.max(Number(user.referralCount) || 0, refRecords.length);
+    const qualCount = Math.max(
+      Number(user.qualifyingReferralCount) || 0,
+      refRecords.filter((r) => Boolean(r.bonusPaid)).length,
+    );
+    res.json({
+      ok: true,
+      referralCode: user.referralCode || '',
+      referralCount: regCount,
+      qualifyingReferralCount: qualCount,
+      referralBonusPending: Math.round((Number(user.referralBonusPending) || 0) * 100) / 100,
+      referralBonusEarned: Math.round((Number(user.referralBonusEarned) || 0) * 100) / 100,
+      referrals: refRecords,
+    });
+  });
+
+  app.post('/api/referral/claim', requireUserOrAdmin, (req: AuthedRequest, res: Response) => {
+    const userKey = req.session?.key || (req.session?.email ? makeUserKey(req.session.email) : '');
+    const user = userKey ? db.users[userKey] : undefined;
+    if (!user) {
+      res.status(404).json({ ok: false, error: 'User not found.' });
+      return;
+    }
+    const pending = Math.round((Number(user.referralBonusPending) || 0) * 100) / 100;
+    if (pending <= 0) {
+      res.status(400).json({ ok: false, error: 'No pending referral bonus available to claim.' });
+      return;
+    }
+    const now = Date.now();
+    const bal = db.balances[userKey] || {
+      liveBal: 0,
+      demoBal: 10000,
+      liveBalUpdatedAt: now,
+      demoBalUpdatedAt: now,
+      balanceUpdatedAt: now,
+      adminCreditedAt: 0,
+      source: 'referral_claim',
+      updatedAt: now,
+    };
+    const balBefore = Number(bal.liveBal) || 0;
+    const balAfter = Math.round((balBefore + pending) * 100) / 100;
+    bal.liveBal = balAfter;
+    bal.liveBalUpdatedAt = now;
+    bal.balanceUpdatedAt = now;
+    bal.adminCreditedAt = now;
+    bal.source = 'referral_claim';
+    bal.updatedAt = now;
+    db.balances[userKey] = bal;
+
+    user.referralBonusPending = 0;
+    user.referralBonusEarned = Math.round(((Number(user.referralBonusEarned) || 0) + pending) * 100) / 100;
+
+    if (db.usersData[userKey]?.payload) {
+      db.usersData[userKey].payload.liveBal = balAfter;
+      db.usersData[userKey].payload.liveBalUpdatedAt = now;
+      db.usersData[userKey].payload.balanceUpdatedAt = now;
+      db.usersData[userKey].payload.referralBonusPending = 0;
+      db.usersData[userKey].payload.referralBonusEarned = user.referralBonusEarned;
+      db.usersData[userKey].payload.updatedAt = now;
+    }
+
+    const claimTxId = `REFCLAIM_${userKey}_${now}`;
+    const claimTx: StoredTransaction = {
+      id: claimTxId,
+      historyId: makeHistoryId(),
+      user_email: user.email,
+      userEmail: user.email,
+      user_id: user.userId || '',
+      userId: user.userId || '',
+      type: 'bonus',
+      method: 'Referral Bonus Claim',
+      amount: pending,
+      status: 'approved',
+      remark: `Claimed $${pending.toFixed(2)} referral bonus to Live Balance`,
+      reason: 'referral_claim',
+      account: 'live',
+      accountLabel: 'Live Account',
+      time: new Date(now).toLocaleString(),
+      created_at: new Date(now).toISOString(),
+      createdAt: now,
+    };
+    db.transactions[claimTxId] = claimTx;
+    if (!db.userTransactions[userKey]) db.userTransactions[userKey] = Object.create(null);
+    db.userTransactions[userKey][claimTxId] = claimTx;
+
+    writeLedgerEntry({
+      uid: userKey,
+      email: user.email,
+      type: 'referral_bonus',
+      amount: pending,
+      balanceBefore: balBefore,
+      balanceAfter: balAfter,
+      referenceId: claimTxId,
+      remark: 'Claimed referral bonus into live balance',
+    });
+
+    saveDb();
+    res.json({
+      ok: true,
+      claimedAmount: pending,
+      liveBal: balAfter,
+      referralBonusPending: 0,
+      referralBonusEarned: user.referralBonusEarned,
+      tx: claimTx,
+      balance: bal,
+    });
   });
 
   // ── TRANSACTIONS (DEPOSIT / WITHDRAWAL) ──
@@ -1396,7 +1627,57 @@ async function startServer(): Promise<void> {
 
     const tp = String(body.type || 'deposit').toLowerCase();
     const amount = Math.round(Math.max(0, Number(body.amount) || 0) * 100) / 100;
-    const existingTx = db.transactions[txId];
+    const existingTx = db.transactions[txId] || db.deposits[txId] || db.withdrawals[txId];
+    const limits = getServerPaymentLimits();
+
+    if (!existingTx) {
+      if (tp === 'deposit') {
+        if (amount < limits.minDeposit || amount > limits.maxDeposit) {
+          res.status(400).json({
+            ok: false,
+            error: `Deposit amount must be between $${limits.minDeposit.toFixed(2)} and $${limits.maxDeposit.toFixed(2)}.`,
+          });
+          return;
+        }
+        if (!String(body.txid || '').trim()) {
+          res.status(400).json({ ok: false, error: 'Transaction ID is required.' });
+          return;
+        }
+      } else if (tp === 'withdrawal') {
+        if (amount < limits.minWithdraw || amount > limits.maxWithdraw) {
+          res.status(400).json({
+            ok: false,
+            error: `Withdrawal amount must be between $${limits.minWithdraw.toFixed(2)} and $${limits.maxWithdraw.toFixed(2)}.`,
+          });
+          return;
+        }
+        if (!String(body.account || '').trim()) {
+          res.status(400).json({ ok: false, error: 'Withdrawal account details are required.' });
+          return;
+        }
+      }
+
+      if (limits.requestCooldownSec > 0 && req.session?.role !== 'admin') {
+        const userTxs = Object.values(db.userTransactions[userKey] || {});
+        let latestMs = 0;
+        for (const ut of userTxs) {
+          if (ut && String(ut.type || '').toLowerCase() === tp) {
+            const tMs = Number(ut.createdAt) || 0;
+            if (tMs > latestMs) latestMs = tMs;
+          }
+        }
+        const elapsedSec = Math.floor((Date.now() - latestMs) / 1000);
+        if (latestMs > 0 && elapsedSec < limits.requestCooldownSec) {
+          const waitLeft = Math.max(1, limits.requestCooldownSec - elapsedSec);
+          res.status(429).json({
+            ok: false,
+            cooldownRemaining: waitLeft,
+            error: `Please wait ${waitLeft}s before submitting another ${tp} request.`,
+          });
+          return;
+        }
+      }
+    }
 
     if (tp === 'withdrawal' && !existingTx) {
       const tState = getUserTurnoverState(userKey);
@@ -1411,9 +1692,19 @@ async function startServer(): Promise<void> {
         });
         return;
       }
+      const pendingWits = Object.values(db.userTransactions[userKey] || {}).reduce((acc, t) => {
+        if (t && String(t.type || '').toLowerCase() === 'withdrawal' && String(t.status || '').toLowerCase() === 'pending') {
+          return acc + (Number(t.amount) || 0);
+        }
+        return acc;
+      }, 0);
       const curLive = Number(db.balances[userKey]?.liveBal ?? db.usersData[userKey]?.payload?.liveBal ?? 0) || 0;
-      if (amount <= 0 || amount > curLive + 0.001) {
-        res.status(400).json({ ok: false, error: 'Insufficient live balance for withdrawal.' });
+      const availableLive = Math.max(0, Math.round((curLive - pendingWits) * 100) / 100);
+      if (amount <= 0 || amount > availableLive + 0.001) {
+        res.status(400).json({
+          ok: false,
+          error: `Insufficient available Live balance ($${availableLive.toFixed(2)} available after pending withdrawals).`,
+        });
         return;
       }
     }
@@ -1459,7 +1750,8 @@ async function startServer(): Promise<void> {
       tp === 'deposit'
         ? Math.round((amount + bonusAmount) * 100) / 100
         : Math.round((Number(body.credited_total ?? body.creditedTotal) || amount + bonusAmount) * 100) / 100;
-    const now = Number(body.createdAt) || Date.now();
+    // Use server timestamp rather than device clock
+    const now = Date.now();
 
     const record: StoredTransaction = {
       id: txId,
@@ -1472,13 +1764,14 @@ async function startServer(): Promise<void> {
       method: String(body.method || '').slice(0, 64),
       methodId: String(body.methodId || '').slice(0, 64),
       amount,
-      txid: String(body.txid || '').slice(0, 80),
-      account: tp === 'deposit' ? 'live' : String(body.account || '').slice(0, 60),
-      accountLabel: tp === 'deposit' ? 'Live Account' : String(body.accountLabel || '').slice(0, 60),
+      txid: String(body.txid || '').slice(0, 100),
+      account: tp === 'deposit' ? 'live' : String(body.account || '').slice(0, 120),
+      accountLabel: tp === 'deposit' ? 'Live Account' : String(body.accountLabel || '').slice(0, 80),
       firstName: body.firstName ? String(body.firstName).slice(0, 60) : undefined,
       lastName: body.lastName ? String(body.lastName).slice(0, 60) : undefined,
       currency: String(body.currency || 'USD').slice(0, 12),
-      status: existingTx ? existingTx.status : String(body.status || 'pending').toLowerCase(),
+      // Pending requests must NEVER auto-approve from non-admin client payload
+      status: existingTx ? existingTx.status : 'pending',
       bonus_amount: bonusAmount,
       bonusAmount,
       credited_total: creditedTotal,
@@ -1489,40 +1782,17 @@ async function startServer(): Promise<void> {
       bonus_value: bonusValue,
       proofImage: typeof body.proofImage === 'string' ? body.proofImage.slice(0, 3_000_000) : '',
       remark: String(body.remark || '').slice(0, 200),
-      time: String(body.time || new Date(now).toLocaleString()),
-      created_at: String(body.created_at || new Date(now).toISOString()),
+      time: new Date(now).toLocaleString(),
+      created_at: new Date(now).toISOString(),
       createdAt: now,
     };
 
-    if (!existingTx && tp === 'withdrawal' && amount > 0) {
-      const bal = db.balances[userKey] || {
-        liveBal: 0,
-        demoBal: 10000,
-        liveBalUpdatedAt: now,
-        demoBalUpdatedAt: now,
-        balanceUpdatedAt: now,
-        source: 'user',
-        updatedAt: now,
-        tradeOps: Object.create(null),
-      };
-      const tradeOps = bal.tradeOps || Object.create(null);
-      bal.tradeOps = tradeOps;
-      const opKey = `withdraw_${txId}`;
-      if (!tradeOps[opKey]) {
-        bal.liveBal = Math.max(0, Math.round((Number(bal.liveBal || 0) - amount) * 100) / 100);
-        bal.liveBalUpdatedAt = now;
-        bal.balanceUpdatedAt = now;
-        bal.updatedAt = now;
-        tradeOps[opKey] = { delta: -amount, acc: 'live', at: now };
-        db.balances[userKey] = bal;
-        if (db.usersData[userKey]?.payload) {
-          db.usersData[userKey].payload.liveBal = bal.liveBal;
-          db.usersData[userKey].payload.liveBalUpdatedAt = now;
-          db.usersData[userKey].payload.balanceUpdatedAt = now;
-        }
-      }
+    // Pending withdrawals do NOT change liveBal — balance changes only on admin approval
+    if (tp === 'withdrawal') {
+      db.withdrawals[txId] = record;
+    } else if (tp === 'deposit') {
+      db.deposits[txId] = record;
     }
-
     db.transactions[txId] = record;
     if (!db.userTransactions[userKey]) db.userTransactions[userKey] = Object.create(null);
     db.userTransactions[userKey][txId] = record;
@@ -1538,7 +1808,7 @@ async function startServer(): Promise<void> {
       return;
     }
 
-    const tx = db.transactions[txId];
+    const tx = db.transactions[txId] || db.deposits[txId] || db.withdrawals[txId];
     if (!tx) {
       res.status(404).json({ ok: false, error: 'Transaction not found.' });
       return;
@@ -1554,8 +1824,8 @@ async function startServer(): Promise<void> {
     const email = normalizeEmail(tx.user_email || tx.userEmail || '');
     const key = email ? makeUserKey(email) : '';
     const tp = String(tx.type || 'deposit').toLowerCase();
-    const amt = Math.max(0, Number(tx.amount) || 0);
-    const rawBonusAmt = Math.max(0, Number(tx.bonus_amount ?? tx.bonusAmount) || 0);
+    const amt = Math.round(Math.max(0, Number(tx.amount) || 0) * 100) / 100;
+    const rawBonusAmt = Math.round(Math.max(0, Number(tx.bonus_amount ?? tx.bonusAmount) || 0) * 100) / 100;
     const alreadyHadDeposit = key ? hasUserApprovedDeposit(key) : false;
     const effectiveBonusAmt =
       status === 'approved' && tp === 'deposit'
@@ -1572,9 +1842,139 @@ async function startServer(): Promise<void> {
           : amt) * 100,
       ) / 100;
 
+    if (key) {
+      const bal = db.balances[key] || {
+        liveBal: Number(db.usersData[key]?.payload?.liveBal) || 0,
+        demoBal: Number.isFinite(Number(db.usersData[key]?.payload?.demoBal))
+          ? Number(db.usersData[key]?.payload?.demoBal)
+          : 10000,
+        liveBalUpdatedAt: now,
+        demoBalUpdatedAt: now,
+        balanceUpdatedAt: now,
+        adminCreditedAt: 0,
+        source: 'admin',
+        updatedAt: now,
+        tradeOps: Object.create(null),
+      };
+      const tradeOps = bal.tradeOps || Object.create(null);
+      bal.tradeOps = tradeOps;
+      const deductedOnSubmit = Boolean(tradeOps[`withdraw_${txId}`]);
+      const curLive = Math.round((Number(bal.liveBal) || 0) * 100) / 100;
+
+      if (status === 'approved' && tp === 'withdrawal' && amt > 0 && !deductedOnSubmit) {
+        if (curLive < amt) {
+          res.status(400).json({
+            ok: false,
+            error: `Cannot approve withdrawal: requested $${amt.toFixed(2)} exceeds user's live balance ($${curLive.toFixed(2)}).`,
+          });
+          return;
+        }
+        const opKey = 'adm_wit_approve_' + txId.replace(/[^a-zA-Z0-9_\-]/g, '_');
+        if (!tradeOps[opKey]) {
+          const nextLive = Math.round((curLive - amt) * 100) / 100;
+          bal.liveBal = nextLive;
+          bal.liveBalUpdatedAt = now;
+          bal.balanceUpdatedAt = now;
+          bal.adminCreditedAt = now;
+          bal.updatedAt = now;
+          bal.source = 'admin';
+          tradeOps[opKey] = { delta: -amt, acc: 'live', at: now, by: 'admin' };
+          db.balances[key] = bal;
+          writeLedgerEntry({
+            uid: key,
+            email,
+            type: 'withdrawal',
+            amount: amt,
+            balanceBefore: curLive,
+            balanceAfter: nextLive,
+            referenceId: txId,
+            remark: 'Withdrawal approved by admin',
+          });
+        }
+      } else if (status === 'rejected' && tp === 'withdrawal' && amt > 0 && deductedOnSubmit) {
+        // Legacy refund only if deducted on old client submit
+        const opKey = 'adm_wit_refund_' + txId.replace(/[^a-zA-Z0-9_\-]/g, '_');
+        if (!tradeOps[opKey]) {
+          const nextLive = Math.round((curLive + amt) * 100) / 100;
+          bal.liveBal = nextLive;
+          bal.liveBalUpdatedAt = now;
+          bal.balanceUpdatedAt = now;
+          bal.adminCreditedAt = now;
+          bal.updatedAt = now;
+          bal.source = 'admin';
+          tradeOps[opKey] = { delta: amt, acc: 'live', at: now, by: 'admin' };
+          db.balances[key] = bal;
+        }
+      } else if (status === 'approved' && tp === 'deposit' && creditAmt > 0) {
+        const opKey = 'adm_dep_' + txId.replace(/[^a-zA-Z0-9_\-]/g, '_');
+        if (!tradeOps[opKey]) {
+          const nextLive = Math.round((curLive + creditAmt) * 100) / 100;
+          bal.liveBal = nextLive;
+          bal.liveBalUpdatedAt = now;
+          bal.balanceUpdatedAt = now;
+          bal.adminCreditedAt = now;
+          bal.updatedAt = now;
+          bal.source = 'admin';
+          tradeOps[opKey] = { delta: creditAmt, acc: 'live', at: now, by: 'admin' };
+          db.balances[key] = bal;
+          writeLedgerEntry({
+            uid: key,
+            email,
+            type: 'deposit',
+            amount: creditAmt,
+            balanceBefore: curLive,
+            balanceAfter: nextLive,
+            referenceId: txId,
+            remark: 'Deposit approved by admin',
+          });
+        }
+      }
+
+      const uRec = db.users[key];
+      const prevUserData = db.usersData[key];
+      const prevPayload = (prevUserData && prevUserData.payload) || Object.create(null);
+      let nextTurnoverReq = Number(uRec?.bonusTurnoverRequired ?? prevPayload.bonusTurnoverRequired ?? 0) || 0;
+      let nextTurnoverDone = Number(uRec?.bonusTurnoverDone ?? prevPayload.bonusTurnoverDone ?? 0) || 0;
+      let nextTurnoverStartedAt = Number(uRec?.bonusTurnoverStartedAt ?? prevPayload.bonusTurnoverStartedAt ?? 0) || 0;
+
+      if (status === 'approved' && tp === 'deposit') {
+        if (uRec) uRec.hadDeposit = true;
+        if (!alreadyHadDeposit && effectiveBonusAmt > 0) {
+          nextTurnoverReq = 500;
+          nextTurnoverDone = 0;
+          nextTurnoverStartedAt = now;
+          if (uRec) {
+            uRec.bonusTurnoverRequired = nextTurnoverReq;
+            uRec.bonusTurnoverDone = nextTurnoverDone;
+            uRec.bonusTurnoverStartedAt = nextTurnoverStartedAt;
+            uRec.countedTurnoverTradeIds = Object.create(null);
+          }
+        }
+      }
+
+      db.usersData[key] = {
+        email: prevUserData?.email || email,
+        updated_at: new Date(now).toISOString(),
+        payload: {
+          ...prevPayload,
+          liveBal: bal.liveBal,
+          demoBal: bal.demoBal,
+          liveBalUpdatedAt: now,
+          balanceUpdatedAt: now,
+          adminCreditedAt: bal.adminCreditedAt || now,
+          balanceSource: 'admin',
+          hadDeposit: status === 'approved' && tp === 'deposit' ? true : Boolean(prevPayload.hadDeposit),
+          bonusTurnoverRequired: nextTurnoverReq,
+          bonusTurnoverDone: nextTurnoverDone,
+          bonusTurnoverStartedAt: nextTurnoverStartedAt,
+          updatedAt: now,
+        },
+      };
+    }
+
     tx.status = status;
     tx.reviewedAt = now;
-    tx.reviewedBy = 'limonabc123';
+    tx.reviewedBy = req.session?.email || 'admin';
     if (status === 'approved' && tp === 'deposit') {
       (tx as unknown as Record<string, unknown>).approvedAmount = amt;
       if (alreadyHadDeposit && rawBonusAmt > 0) {
@@ -1589,82 +1989,13 @@ async function startServer(): Promise<void> {
       }
     }
     db.transactions[txId] = tx;
-
+    if (tp === 'deposit') db.deposits[txId] = tx;
+    if (tp === 'withdrawal') db.withdrawals[txId] = tx;
     if (key) {
       if (!db.userTransactions[key]) db.userTransactions[key] = Object.create(null);
       db.userTransactions[key][txId] = { ...tx };
-
-      if ((status === 'approved' && tp === 'deposit' && creditAmt > 0) || (status === 'rejected' && tp === 'withdrawal' && amt > 0)) {
-        const delta = status === 'approved' && tp === 'deposit' ? creditAmt : amt;
-        const opKey = (tp === 'deposit' ? 'adm_dep_' : 'adm_wit_refund_') + txId.replace(/[^a-zA-Z0-9_\-]/g, '_');
-        const bal = db.balances[key] || {
-          liveBal: Number(db.usersData[key]?.payload?.liveBal) || 0,
-          demoBal: Number.isFinite(Number(db.usersData[key]?.payload?.demoBal))
-            ? Number(db.usersData[key]?.payload?.demoBal)
-            : 10000,
-          liveBalUpdatedAt: now,
-          demoBalUpdatedAt: now,
-          balanceUpdatedAt: now,
-          adminCreditedAt: 0,
-          source: 'admin',
-          updatedAt: now,
-          tradeOps: Object.create(null),
-        };
-        const tradeOps = bal.tradeOps || Object.create(null);
-        bal.tradeOps = tradeOps;
-        if (!tradeOps[opKey]) {
-          bal.liveBal = Math.round((Number(bal.liveBal || 0) + delta) * 100) / 100;
-          bal.liveBalUpdatedAt = now;
-          bal.balanceUpdatedAt = now;
-          bal.adminCreditedAt = now;
-          bal.updatedAt = now;
-          bal.source = 'admin';
-          tradeOps[opKey] = { delta, acc: 'live', at: now, by: 'limonabc123' };
-          db.balances[key] = bal;
-        }
-        const uRec = db.users[key];
-        const prevUserData = db.usersData[key];
-        const prevPayload = (prevUserData && prevUserData.payload) || Object.create(null);
-        let nextTurnoverReq = Number(uRec?.bonusTurnoverRequired ?? prevPayload.bonusTurnoverRequired ?? 0) || 0;
-        let nextTurnoverDone = Number(uRec?.bonusTurnoverDone ?? prevPayload.bonusTurnoverDone ?? 0) || 0;
-        let nextTurnoverStartedAt = Number(uRec?.bonusTurnoverStartedAt ?? prevPayload.bonusTurnoverStartedAt ?? 0) || 0;
-
-        if (status === 'approved' && tp === 'deposit') {
-          if (uRec) uRec.hadDeposit = true;
-          if (!alreadyHadDeposit && effectiveBonusAmt > 0) {
-            nextTurnoverReq = 500;
-            nextTurnoverDone = 0;
-            nextTurnoverStartedAt = now;
-            if (uRec) {
-              uRec.bonusTurnoverRequired = nextTurnoverReq;
-              uRec.bonusTurnoverDone = nextTurnoverDone;
-              uRec.bonusTurnoverStartedAt = nextTurnoverStartedAt;
-              uRec.countedTurnoverTradeIds = Object.create(null);
-            }
-          }
-        }
-
-        db.usersData[key] = {
-          email: prevUserData?.email || email,
-          updated_at: new Date(now).toISOString(),
-          payload: {
-            ...prevPayload,
-            liveBal: db.balances[key].liveBal,
-            demoBal: db.balances[key].demoBal,
-            liveBalUpdatedAt: now,
-            balanceUpdatedAt: now,
-            adminCreditedAt: db.balances[key].adminCreditedAt || now,
-            balanceSource: 'admin',
-            hadDeposit: status === 'approved' && tp === 'deposit' ? true : Boolean(prevPayload.hadDeposit),
-            bonusTurnoverRequired: nextTurnoverReq,
-            bonusTurnoverDone: nextTurnoverDone,
-            bonusTurnoverStartedAt: nextTurnoverStartedAt,
-            updatedAt: now,
-          },
-        };
-        if (status === 'approved' && tp === 'deposit' && email) {
-          creditReferralRewardForFirstDeposit(email);
-        }
+      if (status === 'approved' && tp === 'deposit' && email) {
+        creditReferralRewardForFirstDeposit(email, txId, amt);
       }
     }
 
@@ -1855,9 +2186,6 @@ async function startServer(): Promise<void> {
     }
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     const now = Date.now();
-    const incomingLiveTs = Number(body.liveBalUpdatedAt) || 0;
-    const incomingBalTs = Math.max(incomingLiveTs, Number(body.balanceUpdatedAt) || 0);
-    const knownAdminBalTs = Number(body.knownAdminBalTs || 0);
     const curBal = db.balances[key] || {
       liveBal: 0,
       demoBal: 10000,
@@ -1869,19 +2197,14 @@ async function startServer(): Promise<void> {
       updatedAt: now,
     };
 
-    const serverAdminCreditedAt = Number(curBal.adminCreditedAt || 0);
-    const clientKnowsAdminCredit = serverAdminCreditedAt <= 0 || knownAdminBalTs >= serverAdminCreditedAt;
-    if (
-      clientKnowsAdminCredit &&
-      Number.isFinite(Number(body.liveBal)) &&
-      Number(body.liveBal) >= 0 &&
-      incomingLiveTs > Number(curBal.liveBalUpdatedAt || 0) &&
-      (curBal.source !== 'admin' || incomingLiveTs > serverAdminCreditedAt)
-    ) {
+    // Security guarantee: liveBal is NEVER directly writable by non-admin clients via /sync.
+    // Demo balance remains freely editable for demo trading.
+    if (req.session?.role === 'admin' && Number.isFinite(Number(body.liveBal)) && Number(body.liveBal) >= 0) {
       curBal.liveBal = Math.round(Number(body.liveBal) * 100) / 100;
-      curBal.liveBalUpdatedAt = incomingLiveTs;
-      curBal.balanceUpdatedAt = Math.max(curBal.balanceUpdatedAt, incomingLiveTs);
-      curBal.source = 'user';
+      curBal.liveBalUpdatedAt = Number(body.liveBalUpdatedAt) || now;
+      curBal.balanceUpdatedAt = Math.max(curBal.balanceUpdatedAt, curBal.liveBalUpdatedAt);
+      curBal.adminCreditedAt = now;
+      curBal.source = 'admin';
     }
     if (Number.isFinite(Number(body.demoBal)) && Number(body.demoBal) >= 0) {
       const demoTs = Number(body.demoBalUpdatedAt) || 0;
@@ -1978,12 +2301,15 @@ async function startServer(): Promise<void> {
       }
     }
 
+    const fiveDaysAgoMs = now - 5 * 24 * 60 * 60 * 1000;
     const closedMap = new Map<string, Record<string, unknown>>();
     const ingestClosed = (arr: unknown) => {
       if (!Array.isArray(arr)) return;
       for (const item of arr) {
         const clean = sanitizeTradeRec(item, false);
         if (!clean) continue;
+        const tMs = Number(clean.closedAtMs || 0) || Number(clean.openedAtMs || 0);
+        if (tMs > 0 && tMs < fiveDaysAgoMs) continue;
         const cid = String(clean.id);
         if (clean.status === 'cancelled') cancelledSet.add(cid);
         const existing = closedMap.get(cid);
@@ -1996,7 +2322,7 @@ async function startServer(): Promise<void> {
     ingestClosed(body.closedTrades);
     const mergedClosedTrades = Array.from(closedMap.values())
       .sort((a, b) => (Number(b.closedAtMs || 0) || Number(b.openedAtMs || 0)) - (Number(a.closedAtMs || 0) || Number(a.openedAtMs || 0)))
-      .slice(0, 100);
+      .slice(0, 200);
     const closedIdSet = new Set<string>(mergedClosedTrades.map((t) => String(t.id)));
 
     const incomingTradesTs = Number(body.tradesUpdatedAt) || 0;
@@ -2120,6 +2446,127 @@ async function startServer(): Promise<void> {
       user: sanitizeUserForClient(user),
       userData: db.usersData[key],
     });
+  });
+
+  // Server-authoritative live trade balance mutations (stake / settle / cancel)
+  app.post('/api/trade/live', requireUserOrAdmin, (req: AuthedRequest, res: Response) => {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const action = String(body.action || '').toLowerCase();
+    const tradeId = String(body.tradeId || '').trim();
+    const rawEmail = normalizeEmail(body.email || req.session?.email || '');
+    const key = req.session?.key || (rawEmail ? makeUserKey(rawEmail) : '');
+    if (!key || !SAFE_KEY_RE.test(key) || !tradeId || !SAFE_TX_ID_RE.test(tradeId)) {
+      res.status(400).json({ ok: false, error: 'Invalid trade request.' });
+      return;
+    }
+    if (req.session?.role !== 'admin' && req.session?.key !== key) {
+      res.status(403).json({ ok: false, error: 'Access denied.' });
+      return;
+    }
+    const user = db.users[key];
+    if (!user) {
+      res.status(404).json({ ok: false, error: 'User not found.' });
+      return;
+    }
+    const now = Date.now();
+    const curBal = db.balances[key] || {
+      liveBal: 0,
+      demoBal: 10000,
+      liveBalUpdatedAt: now,
+      demoBalUpdatedAt: now,
+      balanceUpdatedAt: now,
+      source: 'trade',
+      updatedAt: now,
+      tradeOps: Object.create(null),
+    };
+    const tradeOps = curBal.tradeOps || Object.create(null);
+    curBal.tradeOps = tradeOps;
+    const curLive = Math.round((Number(curBal.liveBal) || 0) * 100) / 100;
+
+    if (action === 'enter') {
+      const amount = Math.round((Number(body.amount) || 0) * 100) / 100;
+      const enterKey = `trade_enter_${tradeId}`;
+      if (tradeOps[enterKey]) {
+        res.json({ ok: true, liveBal: curLive, balance: curBal, idempotent: true });
+        return;
+      }
+      if (amount <= 0 || amount > 1_000_000 || amount > curLive + 0.001) {
+        res.status(400).json({ ok: false, error: 'Insufficient live balance for this trade.' });
+        return;
+      }
+      const nextLive = Math.round((curLive - amount) * 100) / 100;
+      curBal.liveBal = nextLive;
+      curBal.liveBalUpdatedAt = now;
+      curBal.balanceUpdatedAt = now;
+      curBal.updatedAt = now;
+      tradeOps[enterKey] = { delta: -amount, amount, acc: 'live', at: now };
+      db.balances[key] = curBal;
+      if (db.usersData[key]?.payload) {
+        db.usersData[key].payload.liveBal = nextLive;
+        db.usersData[key].payload.liveBalUpdatedAt = now;
+        db.usersData[key].payload.balanceUpdatedAt = now;
+      }
+      saveDb();
+      res.json({ ok: true, liveBal: nextLive, balance: curBal });
+      return;
+    }
+
+    if (action === 'settle' || action === 'cancel') {
+      const enterOp = tradeOps[`trade_enter_${tradeId}`] as { amount?: number } | undefined;
+      const settleKey = `trade_settle_${tradeId}`;
+      if (tradeOps[settleKey]) {
+        res.json({ ok: true, liveBal: curLive, balance: curBal, idempotent: true });
+        return;
+      }
+      const origStake = enterOp ? Math.max(0, Number(enterOp.amount) || 0) : Math.max(0, Number(body.amount) || 0);
+      const payPct = Math.max(0, Math.min(100, Number(body.pay) || 88));
+      const status = String(body.status || 'loss').toLowerCase();
+      let credit = 0;
+      if (action === 'cancel' || status === 'cancelled') {
+        const reqRefund = Number(body.refundAmount);
+        credit = Number.isFinite(reqRefund)
+          ? Math.max(0, Math.min(origStake, Math.round(reqRefund * 100) / 100))
+          : Math.round(origStake * 0.9 * 100) / 100;
+      } else if (status === 'win' || status === 'won') {
+        credit = Math.round((origStake + (origStake * payPct) / 100) * 100) / 100;
+      } else if (status === 'draw') {
+        credit = origStake;
+      }
+
+      const nextLive = Math.round((curLive + credit) * 100) / 100;
+      curBal.liveBal = nextLive;
+      curBal.liveBalUpdatedAt = now;
+      curBal.balanceUpdatedAt = now;
+      curBal.updatedAt = now;
+      tradeOps[settleKey] = { delta: credit, status, acc: 'live', at: now };
+      db.balances[key] = curBal;
+      if (db.usersData[key]?.payload) {
+        db.usersData[key].payload.liveBal = nextLive;
+        db.usersData[key].payload.liveBalUpdatedAt = now;
+        db.usersData[key].payload.balanceUpdatedAt = now;
+      }
+      if (credit > 0 || status === 'loss' || status === 'lost') {
+        writeLedgerEntry({
+          uid: key,
+          email: user.email,
+          type: status === 'win' || status === 'won' ? 'trade_win' : 'trade_loss',
+          amount: credit > 0 ? credit : origStake,
+          balanceBefore: curLive,
+          balanceAfter: nextLive,
+          referenceId: tradeId,
+          remark: `Live trade ${action === 'cancel' ? 'cancelled' : status}`,
+        });
+      }
+      saveDb();
+      res.json({ ok: true, liveBal: nextLive, credit, balance: curBal });
+      return;
+    }
+
+    res.status(400).json({ ok: false, error: 'Unsupported trade action.' });
+  });
+
+  app.use('/api', (_req: Request, res: Response) => {
+    res.status(404).json({ ok: false, error: 'API endpoint not found.' });
   });
 
   app.use('/api', (_err: unknown, _req: Request, res: Response, _next: NextFunction) => {
