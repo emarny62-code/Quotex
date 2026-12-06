@@ -24,5 +24,5 @@
     "allowImportingTsExtensions": true,
     "noEmit": true
   },
-  "exclude": ["dist", "functions-reference"]
+  "exclude": ["dist", "functions-reference", "functions"]
 }

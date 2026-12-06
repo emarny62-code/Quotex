@@ -1,10 +1,17 @@
 import { initializeApp } from 'firebase/app';
 import {
+  browserLocalPersistence,
+  browserSessionPersistence,
+  createUserWithEmailAndPassword,
   getAuth,
   GoogleAuthProvider,
   onAuthStateChanged,
+  sendPasswordResetEmail,
+  setPersistence,
+  signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
+  updatePassword,
   type User,
 } from 'firebase/auth';
 import {
@@ -15,7 +22,9 @@ import {
   getDocs,
   getDocsFromServer,
   initializeFirestore,
+  limit,
   onSnapshot,
+  orderBy,
   query,
   runTransaction,
   serverTimestamp,
@@ -23,6 +32,7 @@ import {
   Timestamp,
   updateDoc,
   where,
+  writeBatch,
   type DocumentData,
   type DocumentReference,
   type DocumentSnapshot,
@@ -31,6 +41,11 @@ import {
   type Unsubscribe,
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
+
+const envApiBaseUrl = String(import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '');
+if (typeof window !== 'undefined' && envApiBaseUrl) {
+  window.__QX_API_BASE_URL__ = envApiBaseUrl;
+}
 
 const app = initializeApp(firebaseConfig);
 export const db = initializeFirestore(
@@ -76,8 +91,13 @@ export function handleFirestoreError(
   operationType: OperationType,
   path: string | null,
 ): never {
+  const errCode =
+    typeof error === 'object' && error !== null && 'code' in error
+      ? String((error as { code?: unknown }).code || '')
+      : '';
+  const errMsg = error instanceof Error ? error.message : String(error);
   const errInfo: FirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : String(error),
+    error: errCode ? `${errCode}: ${errMsg}` : errMsg,
     authInfo: {
       userId: auth.currentUser?.uid,
       email: auth.currentUser?.email,
@@ -96,8 +116,11 @@ export function handleFirestoreError(
     path,
   };
   const jsonMsg = JSON.stringify(errInfo);
-  console.error('Firestore Error: ', errInfo, error);
-  throw new Error(jsonMsg);
+  console.error(errCode || 'firestore/error', errMsg, errInfo, error);
+  const wrapped = new Error(jsonMsg) as Error & { code?: string; rawMessage?: string };
+  if (errCode) wrapped.code = errCode;
+  wrapped.rawMessage = errMsg;
+  throw wrapped;
 }
 
 let connectionVerified = false;
@@ -344,19 +367,21 @@ async function checkIsAdminUser(): Promise<boolean> {
   }
   try {
     const tokenRes = await user.getIdTokenResult();
-    if (tokenRes?.claims?.admin === true && user.emailVerified) {
+    if (tokenRes?.claims?.admin === true) {
       cachedIsAdmin = true;
       return true;
     }
   } catch (err) {
-    console.error('[Firebase] Failed reading token claims:', err);
+    const e = err as { code?: string; message?: string };
+    console.error(e?.code || 'auth/claims-error', e?.message || err);
   }
   try {
     const adminSnap = await getDoc(doc(db, 'admins', user.uid));
-    cachedIsAdmin = Boolean(user.emailVerified && adminSnap.exists() && adminSnap.data()?.role === 'admin');
+    cachedIsAdmin = Boolean(adminSnap.exists() && adminSnap.data()?.role === 'admin');
     return cachedIsAdmin;
   } catch (err) {
-    console.error('[Firebase] Admin lookup error:', err);
+    const e = err as { code?: string; message?: string };
+    console.error(e?.code || 'firestore/admin-lookup', e?.message || err);
     cachedIsAdmin = false;
     return false;
   }
@@ -389,6 +414,10 @@ export interface FsUserRecord {
   bonusTurnoverRequired: number;
   bonusTurnoverDone: number;
   bonusTurnoverStartedAt: number;
+  lastDepositRequestAt?: unknown;
+  lastWithdrawalRequestAt?: unknown;
+  lastDepositRequestAtMs?: number;
+  lastWithdrawalRequestAtMs?: number;
   createdAt: unknown;
   updatedAt: unknown;
   createdAtMs?: number;
@@ -423,6 +452,10 @@ function mapUserDoc(uid: string, raw: Record<string, unknown>): FsUserRecord {
     bonusTurnoverRequired: cleanNum(raw.bonusTurnoverRequired, 0, 1_000_000, 0),
     bonusTurnoverDone: cleanNum(raw.bonusTurnoverDone, 0, 100_000_000, 0),
     bonusTurnoverStartedAt: cleanNum(raw.bonusTurnoverStartedAt, 0, 9_999_999_999_999, 0),
+    lastDepositRequestAt: raw.lastDepositRequestAt,
+    lastWithdrawalRequestAt: raw.lastWithdrawalRequestAt,
+    lastDepositRequestAtMs: toEpochMs(raw.lastDepositRequestAt),
+    lastWithdrawalRequestAtMs: toEpochMs(raw.lastWithdrawalRequestAt),
     createdAt: raw.createdAt,
     updatedAt: raw.updatedAt,
     createdAtMs: toEpochMs(raw.createdAt),
@@ -777,11 +810,18 @@ export async function submitDeposit(tx: Record<string, unknown>): Promise<FsTran
   if (amount < limits.minDeposit || amount > limits.maxDeposit) {
     throw new Error(`LIMIT:Deposit amount must be between $${limits.minDeposit.toFixed(2)} and $${limits.maxDeposit.toFixed(2)}.`);
   }
-  const txid = cleanStr(tx.txid || '', 100).trim();
+  const txid = cleanStr(tx.transactionId || tx.txid || '', 100).trim();
   if (!txid) {
     throw new Error('VALIDATION:Please enter the Transaction ID / reference number.');
   }
 
+  if (limits.requestCooldownSec > 0 && userDoc?.lastDepositRequestAtMs) {
+    const elapsedStampSec = Math.floor((Date.now() - userDoc.lastDepositRequestAtMs) / 1000);
+    if (elapsedStampSec >= 0 && elapsedStampSec < limits.requestCooldownSec) {
+      const waitLeft = Math.max(1, limits.requestCooldownSec - elapsedStampSec);
+      throw new Error(`COOLDOWN:Please wait ${waitLeft}s before submitting another deposit request.`);
+    }
+  }
   const existingDepsSnap = await assertUserRequestCooldown(user.uid, 'deposits', limits.requestCooldownSec);
 
   const txId = cleanId(tx.id || `DEP_${Date.now()}`, 'DEP');
@@ -814,7 +854,7 @@ export async function submitDeposit(tx: Record<string, unknown>): Promise<FsTran
   }
 
   const creditedTotal = Math.round((amount + bonusAmount) * 100) / 100;
-  let proof = String(tx.proofImage || '');
+  let proof = String(tx.proofUrl || tx.proofImage || '');
   const proofByteLen = typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(proof).length : proof.length;
   if (proof.length > 580_000 || proofByteLen > 580_000) {
     proof = '';
@@ -840,27 +880,38 @@ export async function submitDeposit(tx: Record<string, unknown>): Promise<FsTran
     bonusMode,
     bonusValue,
     txid,
+    transactionId: txid,
     account: 'live',
     accountLabel: 'Live Account',
     status: 'pending',
     remark: cleanStr(tx.remark || '', 250),
     proofImage: proof,
+    proofUrl: proof,
     reviewedBy: '',
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
 
   try {
-    await setDoc(ref, payload);
+    const batch = writeBatch(db);
+    batch.set(ref, payload);
+    batch.update(doc(db, 'users', user.uid), {
+      lastDepositRequestAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
     return mapTransactionDoc(txId, { ...payload, createdAt: Date.now(), updatedAt: Date.now() }, 'deposits');
   } catch (error) {
+    const e = error as { code?: string; message?: string };
+    console.error(e?.code || 'firestore/deposit-submit', e?.message || error);
     try {
       const existingSnap = await getDocPreferServer(ref);
       if (existingSnap.exists() && String(existingSnap.data()?.uid || '') === user.uid) {
         return mapTransactionDoc(txId, existingSnap.data() as Record<string, unknown>, 'deposits');
       }
     } catch (readErr) {
-      console.error('[Firebase] Deposit recovery lookup error:', readErr);
+      const re = readErr as { code?: string; message?: string };
+      console.error(re?.code || 'firestore/deposit-recovery', re?.message || readErr);
     }
     handleFirestoreError(error, OperationType.CREATE, path);
   }
@@ -893,6 +944,13 @@ export async function submitWithdrawal(tx: Record<string, unknown>): Promise<FsT
     }
   }
 
+  if (limits.requestCooldownSec > 0 && userDoc?.lastWithdrawalRequestAtMs) {
+    const elapsedStampSec = Math.floor((Date.now() - userDoc.lastWithdrawalRequestAtMs) / 1000);
+    if (elapsedStampSec >= 0 && elapsedStampSec < limits.requestCooldownSec) {
+      const waitLeft = Math.max(1, limits.requestCooldownSec - elapsedStampSec);
+      throw new Error(`COOLDOWN:Please wait ${waitLeft}s before submitting another withdrawal request.`);
+    }
+  }
   const existingWitsSnap = await assertUserRequestCooldown(user.uid, 'withdrawals', limits.requestCooldownSec);
   let pendingSum = 0;
   if (existingWitsSnap) {
@@ -937,18 +995,110 @@ export async function submitWithdrawal(tx: Record<string, unknown>): Promise<FsT
   };
 
   try {
-    await setDoc(ref, payload);
+    const batch = writeBatch(db);
+    batch.set(ref, payload);
+    batch.update(doc(db, 'users', user.uid), {
+      lastWithdrawalRequestAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    await batch.commit();
     return mapTransactionDoc(txId, { ...payload, createdAt: Date.now(), updatedAt: Date.now() }, 'withdrawals');
   } catch (error) {
+    const e = error as { code?: string; message?: string };
+    console.error(e?.code || 'firestore/withdrawal-submit', e?.message || error);
     try {
       const existingSnap = await getDocPreferServer(ref);
       if (existingSnap.exists() && String(existingSnap.data()?.uid || '') === user.uid) {
         return mapTransactionDoc(txId, existingSnap.data() as Record<string, unknown>, 'withdrawals');
       }
     } catch (readErr) {
-      console.error('[Firebase] Withdrawal recovery lookup error:', readErr);
+      const re = readErr as { code?: string; message?: string };
+      console.error(re?.code || 'firestore/withdrawal-recovery', re?.message || readErr);
     }
     handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function claimReferralBonus(): Promise<{
+  ok: boolean;
+  claimedAmount?: number;
+  liveBal?: number;
+  referralBonusPending?: number;
+  referralBonusEarned?: number;
+  tx?: FsTransactionRecord;
+  error?: string;
+  code?: string;
+}> {
+  const user = auth.currentUser;
+  if (!user) return { ok: false, error: 'Please sign in first.', code: 'auth/unauthenticated' };
+  const userRef = doc(db, 'users', user.uid);
+  const ledgerId = cleanId(`REFCLAIM_${user.uid}_${Date.now()}`, 'RC');
+  const ledgerRef = doc(db, 'transactions', ledgerId);
+
+  try {
+    const res = await runTransaction(db, async (transaction) => {
+      const uSnap = await transaction.get(userRef);
+      if (!uSnap.exists()) throw new Error('USER_NOT_FOUND');
+      const uData = uSnap.data() as Record<string, unknown>;
+      const pending = Math.round((Number(uData.referralBonusPending) || 0) * 100) / 100;
+      if (pending < 10) {
+        throw new Error(`MIN_CLAIM:Minimum $10.00 pending referral bonus required to claim (current $${pending.toFixed(2)}).`);
+      }
+      const curLive = Math.round((Number(uData.liveBal) || 0) * 100) / 100;
+      const nextLive = Math.round((curLive + pending) * 100) / 100;
+      const curEarned = Math.round((Number(uData.referralBonusEarned) || 0) * 100) / 100;
+      const nextEarned = Math.round((curEarned + pending) * 100) / 100;
+      const email = cleanStr(normalizeEmail(user.email || uData.email || ''), 160);
+
+      transaction.update(userRef, {
+        liveBal: nextLive,
+        referralBonusPending: 0,
+        referralBonusEarned: nextEarned,
+        updatedAt: serverTimestamp(),
+      });
+
+      const ledgerPayload = {
+        id: ledgerId,
+        uid: user.uid,
+        userEmail: email,
+        type: 'referral_bonus',
+        amount: pending,
+        balanceBefore: curLive,
+        balanceAfter: nextLive,
+        referenceId: ledgerId,
+        status: 'approved',
+        method: 'Referral Bonus Claim',
+        remark: `Claimed $${pending.toFixed(2)} referral bonus into Live Balance`,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      transaction.set(ledgerRef, ledgerPayload);
+
+      return {
+        claimedAmount: pending,
+        liveBal: nextLive,
+        referralBonusPending: 0,
+        referralBonusEarned: nextEarned,
+        tx: mapTransactionDoc(ledgerId, { ...ledgerPayload, createdAt: Date.now(), updatedAt: Date.now() }, 'transactions'),
+      };
+    });
+
+    return { ok: true, ...res };
+  } catch (error) {
+    const e = error as { code?: string; message?: string };
+    const msg = e?.message || String(error);
+    console.error(e?.code || 'firestore/claim-bonus', msg, error);
+    if (msg === 'USER_NOT_FOUND') {
+      return { ok: false, error: 'User profile not found.', code: 'not-found' };
+    }
+    if (msg.startsWith('MIN_CLAIM:')) {
+      return { ok: false, error: msg.slice('MIN_CLAIM:'.length), code: 'failed-precondition' };
+    }
+    return {
+      ok: false,
+      error: e?.code ? `${e.code}: ${msg}` : msg,
+      code: e?.code || 'unknown',
+    };
   }
 }
 
@@ -987,19 +1137,34 @@ export async function adminProcessTransaction(
     : ['deposits', 'withdrawals', 'transactions'];
 
   let resolvedColl: 'deposits' | 'withdrawals' | 'transactions' | null = null;
+  let preTxData: Record<string, unknown> | null = null;
   for (const coll of candidateColls) {
     try {
       const s = await getDocPreferServer(doc(db, coll, txId));
       if (s.exists()) {
         resolvedColl = coll;
+        preTxData = s.data() as Record<string, unknown>;
         break;
       }
     } catch (err) {
       console.error(`[Firebase] Lookup check failed for ${coll}/${txId}:`, err);
     }
   }
-  if (!resolvedColl) {
+  if (!resolvedColl || !preTxData) {
     return { ok: false, error: 'Request not found in Firestore' };
+  }
+
+  let fallbackTargetUid = String(preTxData.uid || '');
+  if (!fallbackTargetUid && preTxData.userEmail) {
+    try {
+      const emailNorm = normalizeEmail(preTxData.userEmail);
+      const uq = await getDocsPreferServer(query(collection(db, 'users'), where('email', '==', emailNorm), limit(1)));
+      if (!uq.empty) {
+        fallbackTargetUid = uq.docs[0].id;
+      }
+    } catch (lookupErr) {
+      console.error('[Firebase] Email fallback lookup failed:', lookupErr);
+    }
   }
 
   const txPath = `${resolvedColl}/${txId}`;
@@ -1017,7 +1182,7 @@ export async function adminProcessTransaction(
         throw new Error(`TX_ALREADY_${String(txData.status).toUpperCase()}`);
       }
 
-      const targetUid = String(txData.uid || '');
+      const targetUid = String(txData.uid || fallbackTargetUid || '');
       const tp = String(
         txData.type || (resolvedColl === 'withdrawals' ? 'withdrawal' : 'deposit'),
       ).toLowerCase();
@@ -1027,6 +1192,9 @@ export async function adminProcessTransaction(
       const userRef = targetUid ? doc(db, 'users', targetUid) : null;
       const userSnap = userRef ? await transaction.get(userRef) : null;
       const uData = userSnap && userSnap.exists() ? (userSnap.data() as Record<string, unknown>) : null;
+      if (status === 'approved' && (tp === 'deposit' || tp === 'withdrawal') && (!userRef || !uData)) {
+        throw new Error('USER_NOT_FOUND');
+      }
 
       let referralRef: DocumentReference<DocumentData> | null = null;
       let referralSnap: DocumentSnapshot<DocumentData> | null = null;
@@ -1225,6 +1393,9 @@ export async function adminProcessTransaction(
     const msg = error instanceof Error ? error.message : String(error);
     if (msg === 'TX_NOT_FOUND') {
       return { ok: false, error: 'Transaction not found in Firestore' };
+    }
+    if (msg === 'USER_NOT_FOUND') {
+      return { ok: false, error: 'User account not found in Firestore — balance could not be credited.' };
     }
     if (msg.startsWith('TX_ALREADY_')) {
       return {
@@ -1649,87 +1820,214 @@ export async function fetchAdminSnapshot(): Promise<{
   };
 }
 
+function subscribePendingCollWithFallback(
+  collName: 'deposits' | 'withdrawals',
+  onList: (items: FsTransactionRecord[]) => void,
+): Unsubscribe {
+  let activeUnsub: Unsubscribe | null = null;
+  let stopped = false;
+
+  const subscribeUnordered = () => {
+    if (stopped) return;
+    const fallbackQ = query(collection(db, collName), where('status', '==', 'pending'), limit(200));
+    activeUnsub = onSnapshot(
+      fallbackQ,
+      (snap) => {
+        const rows = snap.docs
+          .map((d) => mapTransactionDoc(d.id, d.data() as Record<string, unknown>, collName))
+          .sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
+        onList(rows);
+      },
+      (err) => {
+        handleFirestoreError(err, OperationType.LIST, collName);
+      },
+    );
+  };
+
+  const orderedQ = query(
+    collection(db, collName),
+    where('status', '==', 'pending'),
+    orderBy('createdAt', 'desc'),
+    limit(200),
+  );
+  activeUnsub = onSnapshot(
+    orderedQ,
+    (snap) => {
+      onList(snap.docs.map((d) => mapTransactionDoc(d.id, d.data() as Record<string, unknown>, collName)));
+    },
+    (error) => {
+      const e = error as { code?: string; message?: string };
+      console.error(e?.code || 'firestore/pending-listener', e?.message || error);
+      if (e?.code === 'failed-precondition') {
+        try { activeUnsub?.(); } catch {}
+        subscribeUnordered();
+        return;
+      }
+      handleFirestoreError(error, OperationType.LIST, collName);
+    },
+  );
+
+  return () => {
+    stopped = true;
+    try { activeUnsub?.(); } catch {}
+  };
+}
+
+export function subscribeAdminPendingRequests(
+  onPending: (txs: FsTransactionRecord[]) => void,
+): () => void {
+  let stopped = false;
+  let u1: Unsubscribe | null = null;
+  let u2: Unsubscribe | null = null;
+  const start = () => {
+    if (stopped) return;
+    let depPending: FsTransactionRecord[] = [];
+    let witPending: FsTransactionRecord[] = [];
+    const emit = () => {
+      onPending(mergeTxBuckets(depPending, witPending, []));
+    };
+    u1 = subscribePendingCollWithFallback('deposits', (items) => {
+      depPending = items;
+      emit();
+    });
+    u2 = subscribePendingCollWithFallback('withdrawals', (items) => {
+      witPending = items;
+      emit();
+    });
+  };
+  if (isAdminAuthUser(auth.currentUser) || cachedIsAdmin) {
+    start();
+  } else {
+    void checkIsAdminUser().then((ok) => {
+      if (ok) start();
+    });
+  }
+  return () => {
+    stopped = true;
+    try { u1?.(); } catch {}
+    try { u2?.(); } catch {}
+  };
+}
+
 export function subscribeAdminDashboard(handlers: {
   onUsers?: (usersMap: Record<string, FsUserRecord>) => void;
   onTransactions?: (txs: FsTransactionRecord[]) => void;
   onSettings?: (settings: Record<string, unknown> | null) => void;
 }): () => void {
-  if (!isAdminAuthUser(auth.currentUser) && !cachedIsAdmin) {
-    return () => {};
-  }
+  let stopped = false;
   const unsubs: Unsubscribe[] = [];
 
-  if (handlers.onUsers) {
-    unsubs.push(
-      onSnapshot(
-        collection(db, 'users'),
-        (snap) => {
-          const usersMap: Record<string, FsUserRecord> = {};
-          snap.docs.forEach((d) => {
-            const u = mapUserDoc(d.id, d.data() as Record<string, unknown>);
-            const k = `u_${u.email.replace(/[^a-z0-9]/gi, '_').slice(0, 50)}`;
-            usersMap[k] = u;
-          });
-          handlers.onUsers?.(usersMap);
-        },
-        (error) => {
-          handleFirestoreError(error, OperationType.LIST, 'users');
-        },
-      ),
-    );
-  }
+  const attachAll = () => {
+    if (stopped) return;
+    if (handlers.onUsers) {
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'users'), limit(300)),
+          (snap) => {
+            const usersMap: Record<string, FsUserRecord> = {};
+            snap.docs.forEach((d) => {
+              const u = mapUserDoc(d.id, d.data() as Record<string, unknown>);
+              const k = `u_${u.email.replace(/[^a-z0-9]/gi, '_').slice(0, 50)}`;
+              usersMap[k] = u;
+            });
+            handlers.onUsers?.(usersMap);
+          },
+          (error) => {
+            handleFirestoreError(error, OperationType.LIST, 'users');
+          },
+        ),
+      );
+    }
 
-  if (handlers.onTransactions) {
-    let depList: FsTransactionRecord[] = [];
-    let witList: FsTransactionRecord[] = [];
-    let legList: FsTransactionRecord[] = [];
-    const emitTx = () => {
-      handlers.onTransactions?.(mergeTxBuckets(depList, witList, legList));
-    };
+    if (handlers.onTransactions) {
+      let pendingDeps: FsTransactionRecord[] = [];
+      let pendingWits: FsTransactionRecord[] = [];
+      let allDeps: FsTransactionRecord[] = [];
+      let allWits: FsTransactionRecord[] = [];
+      let legList: FsTransactionRecord[] = [];
+      const emitTx = () => {
+        const mergedDeps = new Map<string, FsTransactionRecord>();
+        allDeps.forEach((t) => mergedDeps.set(t.id, t));
+        pendingDeps.forEach((t) => mergedDeps.set(t.id, t));
+        const mergedWits = new Map<string, FsTransactionRecord>();
+        allWits.forEach((t) => mergedWits.set(t.id, t));
+        pendingWits.forEach((t) => mergedWits.set(t.id, t));
+        handlers.onTransactions?.(
+          mergeTxBuckets(Array.from(mergedDeps.values()), Array.from(mergedWits.values()), legList),
+        );
+      };
 
-    unsubs.push(
-      onSnapshot(
-        collection(db, 'deposits'),
-        (snap) => {
-          depList = snap.docs.map((d) => mapTransactionDoc(d.id, d.data() as Record<string, unknown>, 'deposits'));
+      // Dedicated real-time listeners for status == "pending" ordered by createdAt desc
+      unsubs.push(
+        subscribePendingCollWithFallback('deposits', (items) => {
+          pendingDeps = items;
           emitTx();
-        },
-        (error) => {
-          handleFirestoreError(error, OperationType.LIST, 'deposits');
-        },
-      ),
-    );
-    unsubs.push(
-      onSnapshot(
-        collection(db, 'withdrawals'),
-        (snap) => {
-          witList = snap.docs.map((d) => mapTransactionDoc(d.id, d.data() as Record<string, unknown>, 'withdrawals'));
+        }),
+      );
+      unsubs.push(
+        subscribePendingCollWithFallback('withdrawals', (items) => {
+          pendingWits = items;
           emitTx();
-        },
-        (error) => {
-          handleFirestoreError(error, OperationType.LIST, 'withdrawals');
-        },
-      ),
-    );
-    unsubs.push(
-      onSnapshot(
-        collection(db, 'transactions'),
-        (snap) => {
-          legList = snap.docs.map((d) => mapTransactionDoc(d.id, d.data() as Record<string, unknown>, 'transactions'));
-          emitTx();
-        },
-        (error) => {
-          handleFirestoreError(error, OperationType.LIST, 'transactions');
-        },
-      ),
-    );
-  }
+        }),
+      );
 
-  if (handlers.onSettings) {
-    unsubs.push(subscribeAppSettings(handlers.onSettings));
+      // Recent processed & ledger snapshots for All / Accepted / Rejected filter tabs
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'deposits'), orderBy('createdAt', 'desc'), limit(150)),
+          (snap) => {
+            allDeps = snap.docs.map((d) => mapTransactionDoc(d.id, d.data() as Record<string, unknown>, 'deposits'));
+            emitTx();
+          },
+          (error) => {
+            const e = error as { code?: string; message?: string };
+            console.error(e?.code || 'firestore/deposits-list', e?.message || error);
+          },
+        ),
+      );
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'withdrawals'), orderBy('createdAt', 'desc'), limit(150)),
+          (snap) => {
+            allWits = snap.docs.map((d) => mapTransactionDoc(d.id, d.data() as Record<string, unknown>, 'withdrawals'));
+            emitTx();
+          },
+          (error) => {
+            const e = error as { code?: string; message?: string };
+            console.error(e?.code || 'firestore/withdrawals-list', e?.message || error);
+          },
+        ),
+      );
+      unsubs.push(
+        onSnapshot(
+          query(collection(db, 'transactions'), limit(200)),
+          (snap) => {
+            legList = snap.docs.map((d) => mapTransactionDoc(d.id, d.data() as Record<string, unknown>, 'transactions'));
+            emitTx();
+          },
+          (error) => {
+            const e = error as { code?: string; message?: string };
+            console.error(e?.code || 'firestore/transactions-list', e?.message || error);
+          },
+        ),
+      );
+    }
+
+    if (handlers.onSettings) {
+      unsubs.push(subscribeAppSettings(handlers.onSettings));
+    }
+  };
+
+  if (isAdminAuthUser(auth.currentUser) || cachedIsAdmin) {
+    attachAll();
+  } else {
+    void checkIsAdminUser().then((ok) => {
+      if (ok) attachAll();
+    });
   }
 
   return () => {
+    stopped = true;
     unsubs.forEach((u) => {
       try {
         u();
@@ -1738,15 +2036,105 @@ export function subscribeAdminDashboard(handlers: {
   };
 }
 
-export async function signInWithGooglePopup(profileExtras: Record<string, unknown> = {}): Promise<{
+export async function applyAuthPersistence(remember = true): Promise<void> {
+  try {
+    await setPersistence(auth, remember ? browserLocalPersistence : browserSessionPersistence);
+  } catch (err) {
+    const e = err as { code?: string; message?: string };
+    console.error(e?.code || 'auth/persistence-error', e?.message || err);
+  }
+}
+
+export async function signInWithEmail(
+  emailRaw: string,
+  password: string,
+  remember = true,
+  profileExtras: Record<string, unknown> = {},
+): Promise<{
   user: User;
   userDoc: FsUserRecord | null;
   isAdmin: boolean;
 }> {
-  const cred = await signInWithPopup(auth, googleProvider);
-  const userDoc = await ensureUserDoc(cred.user, profileExtras);
-  const isAdmin = await checkIsAdminUser();
-  return { user: cred.user, userDoc, isAdmin };
+  const email = normalizeEmail(emailRaw);
+  try {
+    await applyAuthPersistence(remember);
+    const cred = await signInWithEmailAndPassword(auth, email, password);
+    const userDoc = await ensureUserDoc(cred.user, { ...profileExtras, email: cred.user.email || email });
+    const isAdmin = await checkIsAdminUser();
+    return { user: cred.user, userDoc, isAdmin };
+  } catch (err) {
+    const e = err as { code?: string; message?: string };
+    console.error(e?.code || 'auth/signin-error', e?.message || err);
+    throw err;
+  }
+}
+
+export async function registerWithEmail(
+  emailRaw: string,
+  password: string,
+  remember = true,
+  profileExtras: Record<string, unknown> = {},
+): Promise<{
+  user: User;
+  userDoc: FsUserRecord | null;
+  isAdmin: boolean;
+}> {
+  const email = normalizeEmail(emailRaw);
+  try {
+    await applyAuthPersistence(remember);
+    const cred = await createUserWithEmailAndPassword(auth, email, password);
+    const userDoc = await ensureUserDoc(cred.user, { ...profileExtras, email: cred.user.email || email });
+    const isAdmin = await checkIsAdminUser();
+    return { user: cred.user, userDoc, isAdmin };
+  } catch (err) {
+    const e = err as { code?: string; message?: string };
+    console.error(e?.code || 'auth/register-error', e?.message || err);
+    throw err;
+  }
+}
+
+export async function sendPasswordReset(emailRaw: string): Promise<void> {
+  const email = normalizeEmail(emailRaw);
+  try {
+    await sendPasswordResetEmail(auth, email);
+  } catch (err) {
+    const e = err as { code?: string; message?: string };
+    console.error(e?.code || 'auth/reset-password-error', e?.message || err);
+    throw err;
+  }
+}
+
+export async function updateAuthPassword(newPassword: string): Promise<void> {
+  const user = auth.currentUser;
+  if (!user) throw new Error('AUTH_REQUIRED:Please sign in again to change your password.');
+  try {
+    await updatePassword(user, newPassword);
+  } catch (err) {
+    const e = err as { code?: string; message?: string };
+    console.error(e?.code || 'auth/update-password-error', e?.message || err);
+    throw err;
+  }
+}
+
+export async function signInWithGooglePopup(
+  profileExtras: Record<string, unknown> = {},
+  remember = true,
+): Promise<{
+  user: User;
+  userDoc: FsUserRecord | null;
+  isAdmin: boolean;
+}> {
+  try {
+    await applyAuthPersistence(remember);
+    const cred = await signInWithPopup(auth, googleProvider);
+    const userDoc = await ensureUserDoc(cred.user, profileExtras);
+    const isAdmin = await checkIsAdminUser();
+    return { user: cred.user, userDoc, isAdmin };
+  } catch (err) {
+    const e = err as { code?: string; message?: string };
+    console.error(e?.code || 'auth/google-signin-error', e?.message || err);
+    throw err;
+  }
 }
 
 export async function signOutFirebase(): Promise<void> {
@@ -1755,11 +2143,29 @@ export async function signOutFirebase(): Promise<void> {
 }
 
 const authListeners = new Set<(user: User | null, isAdmin: boolean) => void>();
+const authReadyWaiters = new Set<(ready: { user: User | null; isAdmin: boolean }) => void>();
 let currentAuthReady = false;
+let currentAuthAdmin = false;
+
+export function waitForAuthReady(): Promise<{ user: User | null; isAdmin: boolean }> {
+  if (currentAuthReady) {
+    return Promise.resolve({ user: auth.currentUser, isAdmin: currentAuthAdmin });
+  }
+  return new Promise((resolve) => {
+    authReadyWaiters.add(resolve);
+  });
+}
 
 onAuthStateChanged(auth, async (user) => {
-  currentAuthReady = true;
   const isAdm = user ? await checkIsAdminUser() : false;
+  currentAuthReady = true;
+  currentAuthAdmin = isAdm;
+  authReadyWaiters.forEach((resolve) => {
+    try {
+      resolve({ user, isAdmin: isAdm });
+    } catch {}
+  });
+  authReadyWaiters.clear();
   authListeners.forEach((cb) => {
     try {
       cb(user, isAdm);
@@ -1770,6 +2176,7 @@ onAuthStateChanged(auth, async (user) => {
   window.dispatchEvent(
     new CustomEvent('qx-firebase-auth-changed', {
       detail: {
+        ready: true,
         uid: user?.uid || null,
         email: user?.email || null,
         isAdmin: isAdm,
@@ -1780,6 +2187,7 @@ onAuthStateChanged(auth, async (user) => {
 
 export interface QxFirestoreBridge {
   isReady: () => boolean;
+  waitForAuthReady: typeof waitForAuthReady;
   isConnectionVerified: () => boolean;
   testConnection: typeof testConnection;
   getCurrentUser: () => {
@@ -1789,7 +2197,13 @@ export interface QxFirestoreBridge {
     emailVerified: boolean;
   } | null;
   isAdminUser: () => boolean;
+  refreshAdminStatus: () => Promise<boolean>;
   getIdToken: (forceRefresh?: boolean) => Promise<string>;
+  applyAuthPersistence: typeof applyAuthPersistence;
+  signInWithEmail: typeof signInWithEmail;
+  registerWithEmail: typeof registerWithEmail;
+  sendPasswordReset: typeof sendPasswordReset;
+  updateAuthPassword: typeof updateAuthPassword;
   signInWithGoogle: typeof signInWithGooglePopup;
   signOut: typeof signOutFirebase;
   onAuthChange: (cb: (user: User | null, isAdmin: boolean) => void) => () => void;
@@ -1798,11 +2212,13 @@ export interface QxFirestoreBridge {
   submitDeposit: typeof submitDeposit;
   submitWithdrawal: typeof submitWithdrawal;
   submitTransaction: typeof submitTransaction;
+  claimReferralBonus: typeof claimReferralBonus;
   validateReferralCode: typeof validateReferralCode;
   fetchUserReferrals: typeof fetchUserReferrals;
   subscribeUserProfile: typeof subscribeUserProfile;
   subscribeUserTransactions: typeof subscribeUserTransactions;
   subscribeAppSettings: typeof subscribeAppSettings;
+  subscribeAdminPendingRequests: typeof subscribeAdminPendingRequests;
   subscribeAdminDashboard: typeof subscribeAdminDashboard;
   fetchAdminSnapshot: typeof fetchAdminSnapshot;
   adminProcessTransaction: typeof adminProcessTransaction;
@@ -1815,6 +2231,7 @@ export interface QxFirestoreBridge {
 
 const bridge: QxFirestoreBridge = {
   isReady: () => currentAuthReady,
+  waitForAuthReady,
   isConnectionVerified: () => connectionVerified,
   testConnection,
   getCurrentUser: () => {
@@ -1828,11 +2245,17 @@ const bridge: QxFirestoreBridge = {
     };
   },
   isAdminUser: () => isAdminAuthUser(auth.currentUser) || cachedIsAdmin,
+  refreshAdminStatus: checkIsAdminUser,
   getIdToken: async (forceRefresh = false) => {
     const u = auth.currentUser;
     if (!u) return '';
     return u.getIdToken(forceRefresh);
   },
+  applyAuthPersistence,
+  signInWithEmail,
+  registerWithEmail,
+  sendPasswordReset,
+  updateAuthPassword,
   signInWithGoogle: signInWithGooglePopup,
   signOut: signOutFirebase,
   onAuthChange: (cb) => {
@@ -1849,11 +2272,13 @@ const bridge: QxFirestoreBridge = {
   submitDeposit,
   submitWithdrawal,
   submitTransaction,
+  claimReferralBonus,
   validateReferralCode,
   fetchUserReferrals,
   subscribeUserProfile,
   subscribeUserTransactions,
   subscribeAppSettings,
+  subscribeAdminPendingRequests,
   subscribeAdminDashboard,
   fetchAdminSnapshot,
   adminProcessTransaction,
@@ -1867,6 +2292,7 @@ const bridge: QxFirestoreBridge = {
 declare global {
   interface Window {
     __qxFirestore?: QxFirestoreBridge;
+    __QX_API_BASE_URL__?: string;
   }
 }
 

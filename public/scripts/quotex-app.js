@@ -360,16 +360,8 @@ function _readUserStoreObj(email){
 function loadStore(){
   try{
     var _authState='';
-    var _savedAuth=null;
-    var _savedAuthEmail='';
-    try{
-      _authState=localStorage.getItem('qx_auth_state_v1')||'';
-      _savedAuth=JSON.parse(localStorage.getItem('qx_logged_in')||'null');
-      _savedAuthEmail=_canonEmail(_savedAuth&&_savedAuth.email||'');
-    }catch(_eAuthRead){ _savedAuth=null; _savedAuthEmail=''; }
-    // A deliberate Logout removes qx_logged_in. Otherwise the durable login
-    // marker is the source of truth across refreshes and browser re-entry.
-    if(_authState==='logged_out' && !_savedAuthEmail){
+    try{ _authState=localStorage.getItem('qx_auth_state_v1')||''; }catch(_eAuthRead){}
+    if(_authState==='logged_out'){
       var _loggedOut=JSON.parse(localStorage.getItem('qx_store')||'{}');
       _loggedOut.loggedIn=''; _loggedOut.currentUserEmail='';
       delete _loggedOut.liveBal; delete _loggedOut.liveBalUpdatedAt;
@@ -379,19 +371,16 @@ function loadStore(){
       return _loggedOut;
     }
     var base = JSON.parse(localStorage.getItem('qx_store')||'{}');
-    var _emSeed = _savedAuthEmail || _canonEmail(base.loggedIn||base.currentUserEmail||'');
+    var _emSeed = _canonEmail(base.loggedIn||base.currentUserEmail||'');
     var data = _emSeed ? _readUserStoreObj(_emSeed) : JSON.parse(localStorage.getItem(_getStoreKey())||'{}');
     if(!data || typeof data!=='object') data={};
-    // Never inherit transient runtime flags from an older localStorage write.
+    // Never treat localStorage alone as an active session; onAuthStateChanged is the single source of truth.
+    data.loggedIn='';
+    data.currentUserEmail='';
     delete data._authoritativeBalancesLoaded;
     delete data._authoritativeBalanceTs;
     delete data._depositForceLiveUntil;
     delete data.pendingTradeBalance;
-    if(_savedAuthEmail){
-      data.loggedIn=_savedAuthEmail;
-      data.currentUserEmail=_savedAuthEmail;
-      try{ localStorage.setItem('qx_auth_state_v1','logged_in'); }catch(_eAuthStateRestore){}
-    }
     // Dedicated refresh-safe account state. Demo/Live balance and selected account
     // are restored before any Firebase/bootstrap code can replace them.
     try{
@@ -704,49 +693,15 @@ async function _ensureUserServerSession(email, forceRefresh){
     }
   }
   try{
-    var localUser=(typeof getUsers==='function' ? (getUsers()||[]) : []).find(function(u){
-      return (typeof normalizeLoginEmail==='function' ? normalizeLoginEmail(u.email) : String(u.email||'').toLowerCase())===norm;
-    });
-    if(localUser && localUser.passHash){
-      var res=await _qxApi('/api/auth/login','POST',{
-        email:norm,
-        passHash:localUser.passHash,
-        deviceId:(typeof _getDeviceId==='function'?_getDeviceId():'')
-      },false,10000);
-      if(res.ok && res.data && res.data.ok && res.data.token){
-        _setQxUserToken(res.data.token);
-        return true;
-      }
-      if(res.unreachable){
-        return false;
-      }
-      if(res.isJson && res.status===404){
-        var mig=await _qxApi('/api/auth/register','POST',{
-          email:norm,
-          passHash:localUser.passHash,
-          country:localUser.country||localUser.countryCode||'BD',
-          deviceId:(typeof _getDeviceId==='function'?_getDeviceId():''),
-          localSeed:{
-            userId:localUser.userId||'',
-            liveBal:_getSavedLiveBalance(norm, Number(localUser.liveBal)||0),
-            demoBal:_getSavedDemoBalance(norm, Number.isFinite(Number(localUser.demoBal))?Number(localUser.demoBal):10000)
-          }
-        },false,10000);
-        if(mig.ok && mig.data && mig.data.ok && mig.data.token){
-          _setQxUserToken(mig.data.token);
-          return true;
-        }
-      }
-    }
-    var fsBridge=(typeof _waitForQxFirestoreAuthReady==='function') ? await _waitForQxFirestoreAuthReady(2500) : window.__qxFirestore;
+    var fsBridge=(typeof _waitForQxFirestoreAuthReady==='function') ? await _waitForQxFirestoreAuthReady(4000) : window.__qxFirestore;
     if(fsBridge && fsBridge.getCurrentUser && fsBridge.getIdToken){
       var fsU=fsBridge.getCurrentUser();
-      if(fsU && fsU.email && (normalizeLoginEmail(fsU.email)===norm || (fsBridge.isAdminUser && fsBridge.isAdminUser()))){
+      if(fsU && fsU.uid && (normalizeLoginEmail(fsU.email||'')===norm || (fsBridge.isAdminUser && fsBridge.isAdminUser()))){
         var idTok=await fsBridge.getIdToken(Boolean(forceRefresh));
         if(idTok){
           var fbEx=await _qxApi('/api/auth/firebase','POST',{
             idToken:idTok,
-            country:(localUser&&(localUser.country||localUser.countryCode))||'BD',
+            country:'BD',
             deviceId:(typeof _getDeviceId==='function'?_getDeviceId():'')
           },false,10000);
           if(fbEx.ok && fbEx.data && fbEx.data.ok && fbEx.data.token){
@@ -759,7 +714,9 @@ async function _ensureUserServerSession(email, forceRefresh){
         }
       }
     }
-  }catch(_e){}
+  }catch(_e){
+    console.error(_e?.code || 'session/error', _e?.message || _e);
+  }
   return false;
 }
 function _markAdminLocalLiveBalance(email, liveBal, ts, hadDep){
@@ -786,31 +743,32 @@ function _markAdminLocalLiveBalance(email, liveBal, ts, hadDep){
   }catch(_e3){}
 }
 
-function _isLocalAdminCredentials(rawUser, rawPass, allowBlankUser){
-  var u = String(rawUser || '').trim().toLowerCase();
-  var p = String(rawPass || '');
-  var userOk = (u === 'limonabc123' || u === 'admin' || u === 'limonabc123@gmail.com' || (allowBlankUser === true && u === ''));
-  var passOk = (p === '12345678' || p === 'hasan007*');
-  return userOk && passOk;
-}
 function _isAdminLoginIdentifier(rawUser){
   var u = String(rawUser || '').trim().toLowerCase();
   return u === 'limonabc123' || u === 'admin' || u === 'limonabc123@gmail.com';
+}
+function _getApiUrl(path){
+  var p = String(path || '');
+  var base = String(window.__QX_API_BASE_URL__ || '').trim().replace(/\/+$/, '');
+  if(base && p.charAt(0) === '/') return base + p;
+  return p;
 }
 async function _qxApi(path, method, body, useAdminToken, timeoutMs){
   if(typeof fetch !== 'function') return { ok: false, status: 0, isJson: false, unreachable: true, error: 'NO_FETCH' };
   var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
   var waitMs = (Number(timeoutMs) > 0) ? Number(timeoutMs) : 8000;
   var tid = setTimeout(function(){ if(ctrl) try{ ctrl.abort(); }catch(_e){} }, waitMs);
+  var targetUrl = _getApiUrl(path);
   try{
     var headers = { 'X-Requested-With': 'XMLHttpRequest' };
     if(body !== undefined && body !== null) headers['Content-Type'] = 'application/json';
     var tok = useAdminToken ? _qxAdminToken : _qxUserToken;
     if(tok) headers['Authorization'] = 'Bearer ' + tok;
-    var res = await fetch(path, {
+    var hasExternalBase = Boolean(String(window.__QX_API_BASE_URL__ || '').trim());
+    var res = await fetch(targetUrl, {
       method: method || 'GET',
       headers: headers,
-      credentials: 'same-origin',
+      credentials: hasExternalBase ? 'include' : 'same-origin',
       cache: 'no-store',
       body: (body !== undefined && body !== null) ? JSON.stringify(body) : undefined,
       signal: ctrl ? ctrl.signal : undefined
@@ -823,6 +781,7 @@ async function _qxApi(path, method, body, useAdminToken, timeoutMs){
     return { ok: res.ok && isJson && data.ok !== false, status: res.status, isJson: isJson, unreachable: unreachable, data: data || {} };
   }catch(err){
     clearTimeout(tid);
+    console.error(err?.code || 'api/network-error', err?.message || err, targetUrl);
     return { ok: false, status: 0, isJson: false, unreachable: true, error: (err && err.message) || 'NETWORK_ERROR' };
   }
 }
@@ -890,116 +849,8 @@ function _updateGlobalLocalTxStatus(txId, status, extra){
   }catch(_e){}
 }
 var _qxTxFlushBusy = false;
-async function _flushUnsyncedLocalTransactions(email){
-  var norm=typeof normalizeLoginEmail==='function' ? normalizeLoginEmail(email||STORE.currentUserEmail||STORE.loggedIn||'') : String(email||'').trim().toLowerCase();
-  if(!norm || _qxTxFlushBusy) return 0;
-  _qxTxFlushBusy = true;
-  var syncedCount = 0;
-  try{
-    var candidates = {};
-    var gList = _loadGlobalLocalTx();
-    var sList = Array.isArray(S && S.transactions) ? S.transactions : [];
-    gList.concat(sList).forEach(function(item){
-      if(!item || !item.id) return;
-      var itemEmail = typeof normalizeLoginEmail==='function' ? normalizeLoginEmail(item.user_email||item.userEmail||item.email||'') : String(item.user_email||item.userEmail||'').toLowerCase();
-      if(itemEmail && itemEmail !== norm) return;
-      if(item._srvSynced === true && item._fsSynced === true) return;
-      var tp = String(item.type||'').toLowerCase();
-      if(tp !== 'deposit' && tp !== 'withdrawal') return;
-      candidates[String(item.id)] = Object.assign({}, item, { user_email: norm, userEmail: norm });
-    });
-    var keys = Object.keys(candidates).slice(0, 15);
-    if(!keys.length) return 0;
-    var bridge = typeof _waitForQxFirestoreAuthReady==='function' ? await _waitForQxFirestoreAuthReady(1500) : window.__qxFirestore;
-    var fsUser = (bridge && bridge.getCurrentUser) ? bridge.getCurrentUser() : null;
-    await _ensureUserServerSession(norm, false);
-    for(var i=0; i<keys.length; i++){
-      var tx = candidates[keys[i]];
-      var row = {
-        id: tx.id,
-        historyId: tx.historyId || tx.history_id || _makePaymentHistoryId(tx.id),
-        user_email: norm,
-        userEmail: norm,
-        user_id: tx.user_id || tx.userId || STORE.userId || S.adm.userId || '',
-        userId: tx.userId || tx.user_id || STORE.userId || S.adm.userId || '',
-        type: tx.type,
-        method: tx.method || '',
-        methodId: tx.methodId || '',
-        amount: parseFloat(tx.amount) || 0,
-        txid: String(tx.txid || '').slice(0, 80),
-        account: String(tx.type||'').toLowerCase()==='deposit' ? 'live' : String(tx.account || '').slice(0, 60),
-        accountLabel: String(tx.type||'').toLowerCase()==='deposit' ? 'Live Account' : String(tx.accountLabel || ''),
-        firstName: tx.firstName || '',
-        lastName: tx.lastName || '',
-        currency: tx.currency || 'USD',
-        status: tx.status || 'pending',
-        bonus_amount: parseFloat(tx.bonus_amount ?? tx.bonusAmount) || 0,
-        bonusAmount: parseFloat(tx.bonus_amount ?? tx.bonusAmount) || 0,
-        bonus_code: tx.bonus_code || '',
-        bonus_name: tx.bonus_name || '',
-        bonus_mode: tx.bonus_mode || '',
-        bonus_value: parseFloat(tx.bonus_value) || 0,
-        credited_total: parseFloat(tx.credited_total ?? tx.creditedTotal) || 0,
-        creditedTotal: parseFloat(tx.credited_total ?? tx.creditedTotal) || 0,
-        proofImage: tx.proofImage || '',
-        remark: tx.remark || '',
-        time: tx.time || '',
-        created_at: tx.created_at || new Date(Number(tx.createdAt)||Date.now()).toISOString(),
-        createdAt: Number(tx.createdAt) || Date.now()
-      };
-      var srvDone = tx._srvSynced === true;
-      var fsDone = tx._fsSynced === true;
-      var latestPatch = {};
-      if(!srvDone){
-        try{
-          var res = await _qxApi('/api/tx', 'POST', row, false, 20000);
-          if((res.status === 401 || res.status === 403)){
-            var okRetry = await _ensureUserServerSession(norm, true);
-            if(okRetry) res = await _qxApi('/api/tx', 'POST', row, false, 20000);
-          }
-          if(res.ok && res.data && res.data.ok){
-            srvDone = true;
-            latestPatch = Object.assign(latestPatch, res.data.tx || {});
-          }
-        }catch(_eSrvRetry){}
-      }
-      if(!fsDone && fsUser && bridge && bridge.submitTransaction){
-        try{
-          var fsRes = await bridge.submitTransaction(row);
-          if(fsRes && fsRes.id){
-            fsDone = true;
-            latestPatch = Object.assign(latestPatch, fsRes);
-          }
-        }catch(_eFsRetry){}
-      }
-      if(srvDone !== (tx._srvSynced === true) || fsDone !== (tx._fsSynced === true)){
-        if(srvDone || fsDone) syncedCount++;
-        var syncedRow = Object.assign({}, row, latestPatch, { _srvSynced: srvDone, _fsSynced: fsDone });
-        if(fsDone) delete syncedRow._fsError;
-        _saveGlobalLocalTx(syncedRow);
-        if(Array.isArray(S && S.transactions)){
-          S.transactions.forEach(function(stItem){
-            if(stItem && String(stItem.id) === String(row.id)){
-              stItem._srvSynced = srvDone;
-              stItem._fsSynced = fsDone;
-              if(fsDone) delete stItem._fsError;
-              if(latestPatch.bonus_amount!==undefined || latestPatch.bonusAmount!==undefined){
-                var bAmt=Number(latestPatch.bonus_amount ?? latestPatch.bonusAmount)||0;
-                stItem.bonus_amount=bAmt; stItem.bonusAmount=bAmt;
-              }
-              if(latestPatch.credited_total!==undefined || latestPatch.creditedTotal!==undefined){
-                var cTot=Number(latestPatch.credited_total ?? latestPatch.creditedTotal)||0;
-                stItem.credited_total=cTot; stItem.creditedTotal=cTot;
-              }
-            }
-          });
-          if(typeof _savePaymentHistoryCache === 'function') _savePaymentHistoryCache(norm, S.transactions);
-        }
-      }
-    }
-  }catch(_eFlush){}
-  finally{ _qxTxFlushBusy = false; }
-  return syncedCount;
+async function _flushUnsyncedLocalTransactions(){
+  return 0;
 }
 function _loadLocalBalancesMap(){
   try{
@@ -2232,14 +2083,30 @@ async function deleteMyAccount(){
 }
 
 // ── INIT ──
-window.addEventListener('load', ()=>{
+window.addEventListener('load', async ()=>{
   if(_isDeviceLockedLocally()){
     _showDeviceLockScreen(_getDeviceLockInfo());
     return;
   }
-  if(STORE.loggedIn && STORE.loggedIn.length>0){
-    S.adm.email = STORE.loggedIn;
-    afterLogin(STORE.loggedIn);
+  try{
+    var bridge = await _waitForQxFirestoreAuthReady(8000);
+    if(bridge && bridge.waitForAuthReady){
+      await bridge.waitForAuthReady();
+    }
+    var cur = bridge && bridge.getCurrentUser ? bridge.getCurrentUser() : null;
+    if(cur && cur.email){
+      var email = normalizeLoginEmail(cur.email);
+      if(email && !document.getElementById('main')?.classList.contains('active')){
+        S.adm.email = email;
+        afterLogin(email);
+      }
+    }else{
+      STORE.loggedIn = '';
+      STORE.currentUserEmail = '';
+      if(typeof _redirectToAuthWithToast === 'function') _redirectToAuthWithToast('');
+    }
+  }catch(err){
+    console.error(err?.code || 'auth/startup-error', err?.message || err);
   }
   try{
     var _qs=new URLSearchParams(window.location.search||'');
@@ -8143,9 +8010,10 @@ function _proceedToPaymentCore(id,name){
     <div class="address-card"><label>${id==='binance'?'Binance Pay ID / UID':'Wallet / Payment Address'}</label><div class="address-line"><b id="qx-dep-addr-val">${addr?_admEsc(addr):'Not set'}</b>${addr?`<button onclick="copyAddr(this.parentElement,'${String(addr).replace(/'/g,"\\'")}')">COPY</button>`:''}</div></div>
     <div class="premium-upload"><label>Payment Screenshot</label><input id="dep-proof" type="file" accept="image/*" onchange="var s=this.parentElement&&this.parentElement.querySelector('small');if(s)s.textContent=(this.files&&this.files[0])?('Selected: '+this.files[0].name):'';"><small></small></div>
     <input id="txid-inp" class="premium-input" placeholder="Transaction ID" oninput="this.placeholder='Transaction ID';this.classList.remove('txid-error')">
-    <button class="btn-full btn-green premium-pay-btn" onclick="submitDeposit('${String(id).replace(/'/g,"\\'")}','${String(name).replace(/'/g,"\\'")}')">Submit Payment</button>
+    <button class="btn-full btn-green premium-pay-btn" ${(!window.__qxFirestore || !window.__qxFirestore.isReady || !window.__qxFirestore.isReady())?'disabled':''} onclick="submitDeposit('${String(id).replace(/'/g,"\\'")}','${String(name).replace(/'/g,"\\'")}')">${(!window.__qxFirestore || !window.__qxFirestore.isReady || !window.__qxFirestore.isReady())?'Loading session...':'Submit Payment'}</button>
     <div class="account-badge ${S.acc==='demo'?'demo':'live'}">${S.acc==='demo'?'DEMO ACCOUNT':''}</div>
   </div>`;
+  try{ if(typeof _syncPaymentAuthButtons==='function') _syncPaymentAuthButtons(); }catch(_eSyncDepBtn){}
   if(window._paymentExpiryInterval) clearInterval(window._paymentExpiryInterval);
   // Persist the payment QR session and its absolute expiry timestamp. A browser
   // refresh rebuilds this same payment screen without resetting the 15-minute timer.
@@ -8277,6 +8145,51 @@ function _pendingWithdrawalBanner(){
      Pending withdrawals remain visible in the normal transaction history. */
   return '';
 }
+function _getRememberLogin(){
+  var el=document.getElementById('login-remember');
+  return el ? Boolean(el.checked) : true;
+}
+function _redirectToAuthWithToast(msg){
+  try{ if(typeof closeAllOv==='function') closeAllOv(); }catch(_eOv){}
+  try{
+    STORE.loggedIn='';
+    STORE.currentUserEmail='';
+    localStorage.removeItem('qx_logged_in');
+    localStorage.setItem('qx_auth_state_v1','logged_out');
+  }catch(_eStoreClr){}
+  var m=document.getElementById('main'); if(m) m.classList.remove('active');
+  var a=document.getElementById('auth-page'); if(a) a.classList.add('active');
+  try{ if(typeof switchAuthTab==='function') switchAuthTab('login'); }catch(_eTab){}
+  if(msg && typeof toast==='function') toast(msg, 'down');
+}
+function _syncPaymentAuthButtons(){
+  var ready = Boolean(window.__qxFirestore && window.__qxFirestore.isReady && window.__qxFirestore.isReady());
+  var depBtn = document.querySelector('#dep-form-body .premium-pay-btn');
+  if(depBtn && !window._depSubmitting){
+    if(!ready){
+      depBtn.disabled = true;
+      depBtn.textContent = 'Loading session...';
+    }else{
+      depBtn.disabled = false;
+      depBtn.textContent = depBtn.dataset.originalText || 'Submit Payment';
+    }
+  }
+  var witBtn = document.querySelector('#withdrawal-page .with-confirm-btn');
+  if(witBtn && !window._witSubmitting){
+    var tStatus = (typeof _getBonusTurnoverStatus === 'function') ? _getBonusTurnoverStatus() : { locked: false, remaining: 0 };
+    if(tStatus.locked){
+      witBtn.disabled = true;
+      witBtn.innerHTML = '🔒 Turnover Locked ($'+Number(tStatus.remaining||0).toFixed(2)+' left)';
+    }else if(!ready){
+      witBtn.disabled = true;
+      witBtn.textContent = 'Loading session...';
+    }else{
+      witBtn.disabled = false;
+      witBtn.innerHTML = 'Confirm <span>›</span>';
+    }
+  }
+}
+window.addEventListener('qx-firebase-auth-changed', _syncPaymentAuthButtons);
 async function submitDeposit(methodId,methodName){
   if(String(methodId)!=='binance'){ openUnavailableDepMethod(methodName); return; }
   if(window._depSubmitting) return;
@@ -8298,7 +8211,24 @@ async function submitDeposit(methodId,methodName){
   }
   window._depSubmitting=true;
   const submitBtn=document.querySelector('#dep-form-body .premium-pay-btn');
-  if(submitBtn){ submitBtn.disabled=true; submitBtn.dataset.originalText=submitBtn.textContent; submitBtn.textContent='Submitting...'; }
+  if(submitBtn){ submitBtn.disabled=true; submitBtn.dataset.originalText='Submit Payment'; submitBtn.textContent='Submitting...'; }
+  try{
+    var authBridge = await _waitForQxFirestoreAuthReady(8000);
+    if(authBridge && authBridge.waitForAuthReady) await authBridge.waitForAuthReady();
+    var fsCur = authBridge && authBridge.getCurrentUser ? authBridge.getCurrentUser() : null;
+    if(!fsCur || !fsCur.uid){
+      window._depSubmitting=false;
+      if(submitBtn){ submitBtn.disabled=false; submitBtn.textContent='Submit Payment'; }
+      _redirectToAuthWithToast('Please sign in to your account to submit a deposit.');
+      return;
+    }
+  }catch(authWaitErr){
+    console.error(authWaitErr?.code || 'auth/wait-error', authWaitErr?.message || authWaitErr);
+    window._depSubmitting=false;
+    if(submitBtn){ submitBtn.disabled=false; submitBtn.textContent='Submit Payment'; }
+    toast((authWaitErr?.code ? authWaitErr.code + ': ' : '') + (authWaitErr?.message || 'Authentication check failed.'), 'down');
+    return;
+  }
   const proofEl=document.getElementById('dep-proof'); const file=proofEl&&proofEl.files&&proofEl.files[0];
   const finish=async (proof)=>{
     try{
@@ -8328,11 +8258,15 @@ async function submitDeposit(methodId,methodName){
       }
       const creditedTotal=Math.round((roundedAmt+bonus)*100)/100;
       const depInternalId='DEP_'+Date.now();
-      const fsCurEmail=window.__qxFirestore?.getCurrentUser?.()?.email||'';
-      const userEmail=normalizeLoginEmail(STORE.currentUserEmail||STORE.loggedIn||fsCurEmail||S.adm.email||'')||(STORE.currentUserEmail||STORE.loggedIn||fsCurEmail||S.adm.email||'');
+      const fsUser=window.__qxFirestore?.getCurrentUser?.();
+      if(!fsUser || !fsUser.uid){
+        _redirectToAuthWithToast('Session expired. Please sign in to submit a deposit.');
+        return;
+      }
+      const userEmail=normalizeLoginEmail(fsUser.email||STORE.currentUserEmail||STORE.loggedIn||S.adm.email||'')||(fsUser.email||STORE.currentUserEmail||STORE.loggedIn||'');
       const userId=STORE.userId||S.adm.userId||'';
       const tx={
-        id:depInternalId,type:'deposit',method:methodName,methodId,amount:roundedAmt,txid,
+        id:depInternalId,uid:fsUser.uid,type:'deposit',method:methodName,methodId,amount:roundedAmt,txid,transactionId:txid,
         historyId:_makePaymentHistoryId(depInternalId+Math.random()),status:'pending',remark:'',
         account:'live',accountLabel:'Live Account',
         bonus_amount:bonus,bonusAmount:bonus,
@@ -8341,42 +8275,28 @@ async function submitDeposit(methodId,methodName){
         bonus_name:activeBonusObj?.name||'',
         bonus_mode:activeBonusObj?.mode||'',
         bonus_value:parseFloat(activeBonusObj?.value)||0,
-        user_email:userEmail,userEmail:userEmail,userId:userId,proofImage:proof||'',
+        user_email:userEmail,userEmail:userEmail,userId:userId,proofImage:proof||'',proofUrl:proof||'',
         _srvSynced:false,_fsSynced:false,time:new Date().toLocaleString(),created_at:new Date().toISOString(),createdAt:Date.now()
       };
-      S.transactions.unshift(tx);
-      _savePaymentHistoryCache(userEmail,S.transactions);
-      saveS();
-      var savePromise = sbSaveTxGlobal(tx).then(function(okSrv){
-        _savePaymentHistoryCache(userEmail,S.transactions);
-        return okSrv === true;
-      }).catch(function(err){
-        console.error('[DEPOSIT] Save promise error:', err);
-        return false;
-      });
-      var raceRes = await Promise.race([
-        savePromise,
-        new Promise(function(resolve){ setTimeout(function(){ resolve('timeout'); }, 15000); })
-      ]);
-      if(tx._serverRejectedError || raceRes === false){
-        var fallbackDepMsg = tx._srvUnreachable
-          ? 'Cloud sync required on this preview link. Please continue with Google Sign-In or open the main app link and try again.'
-          : 'Failed to submit deposit request. Please check your connection and try again.';
-        var depErrMsg = String(tx._serverRejectedError || tx._fsError || (tx._srvError==='Authentication required' ? 'Session expired. Please sign in again (or continue with Google) and retry.' : tx._srvError) || fallbackDepMsg)
+      var okSaved = false;
+      try{
+        okSaved = await sbSaveTxGlobal(tx);
+      }catch(saveErr){
+        console.error(saveErr?.code || 'deposit/save-error', saveErr?.message || saveErr);
+        tx._fsError = (saveErr?.code ? saveErr.code + ': ' : '') + (saveErr?.message || 'Failed to save deposit request.');
+        okSaved = false;
+      }
+      if(!okSaved || tx._serverRejectedError || tx._fsSynced !== true){
+        var depErrMsg = String(tx._serverRejectedError || tx._fsError || tx._srvError || 'Failed to submit deposit request to Firestore.')
           .replace(/^(COOLDOWN|LIMIT|VALIDATION|TURNOVER_LOCKED|INSUFFICIENT_BALANCE|AUTH_REQUIRED):/,'');
-        console.error('[DEPOSIT] Request failed:', { rejected: tx._serverRejectedError||'', fsError: tx._fsError||'', srvError: tx._srvError||'', unreachable: !!tx._srvUnreachable, raceRes: raceRes });
-        S.transactions=(S.transactions||[]).filter(function(item){ return item && item.id!==depInternalId; });
-        _savePaymentHistoryCache(userEmail,S.transactions);
-        saveS();
-        try{ if(typeof renderPaymentsPage==='function') renderPaymentsPage(); }catch(_e){}
-        try{ if(typeof renderWithdrawalRecent==='function') renderWithdrawalRecent(); }catch(_e){}
+        console.error('[DEPOSIT] Request failed:', tx._fsError || depErrMsg, { rejected: tx._serverRejectedError||'', fsError: tx._fsError||'', srvError: tx._srvError||'' });
         toast(depErrMsg,'down');
         return;
       }
+      S.transactions=_mergePaymentTransactions(S.transactions, [tx]);
+      _savePaymentHistoryCache(userEmail,S.transactions);
+      saveS();
       window._lastDepSubmitAt=Date.now();
-      if(tx._fsSynced !== true){
-        setTimeout(function(){ _flushUnsyncedLocalTransactions(userEmail).catch(function(e){ console.error('[DEPOSIT] flush retry error:', e); }); }, 1500);
-      }
       sbPush();
       if(window._paymentExpiryInterval){ clearInterval(window._paymentExpiryInterval); window._paymentExpiryInterval=null; }
       try{ sessionStorage.removeItem('qx_payment_qr_resume_v1'); }catch(_e){}
@@ -8387,21 +8307,10 @@ async function submitDeposit(methodId,methodName){
       try{ if(typeof renderTrades==='function' && document.getElementById('trades-page')?.classList.contains('open')) renderTrades('tx'); }catch(_e){}
       closeOv('dep-form-page');
       closeOv('dep-page');
-      var hasCloudUser=Boolean(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser());
-      if(tx._fsSynced===true){
-        toast('✅ Deposit submitted! Pending admin approval.','up');
-      }else if(hasCloudUser && tx._fsError){
-        toast('⚠️ Cloud sync issue: '+tx._fsError+' (Retrying...)','down');
-      }else if(tx._srvSynced===true && !hasCloudUser){
-        toast('✅ Deposit submitted! Pending admin approval.','up');
-      }else if(!hasCloudUser){
-        toast('✅ Saved locally. Sign in with Google so Admin receives requests across devices.','info');
-      }else{
-        toast('✅ Deposit submitted! Syncing to Admin...','up');
-      }
+      toast('✅ Deposit submitted! Pending admin approval.','up');
     }catch(depErr){
-      console.error('[DEPOSIT] Unexpected submit error:', depErr);
-      toast((depErr&&depErr.message)||'Failed to submit deposit request.','down');
+      console.error(depErr?.code || 'deposit/unexpected-error', depErr?.message || depErr);
+      toast((depErr?.code ? depErr.code + ': ' : '') + ((depErr&&depErr.message)||'Failed to submit deposit request.'),'down');
     }finally{
       window._depSubmitting=false;
       if(submitBtn){ submitBtn.disabled=false; submitBtn.textContent=submitBtn.dataset.originalText||'Submit Payment'; }
@@ -8518,9 +8427,12 @@ function renderWithVideoForm(selectedId){
   var isWallet=current.cur==='USDT' || methodLower.indexOf('usdt')>=0;
   var receiveLabel=isBinance?'Binance account ID':(isWallet?'Wallet address':'Account / wallet number');
   var validationText=isBinance?'Enter a Binance account number consisting of 8 to 10 digits.':(isWallet?'Enter a valid wallet address':'Enter a valid account number 11 digits.');
+  var authReady = Boolean(window.__qxFirestore && window.__qxFirestore.isReady && window.__qxFirestore.isReady());
   var confirmBtnHtml=tStatus.locked
     ? '<button class="with-confirm-btn" disabled style="opacity:.55;cursor:not-allowed;background:#334155" onclick="doWithdrawSubmit()">🔒 Turnover Locked ($'+tStatus.remaining.toFixed(2)+' left)</button>'
-    : '<button class="with-confirm-btn" onclick="doWithdrawSubmit()">Confirm <span>›</span></button>';
+    : (!authReady
+      ? '<button class="with-confirm-btn" disabled onclick="doWithdrawSubmit()">Loading session...</button>'
+      : '<button class="with-confirm-btn" onclick="doWithdrawSubmit()">Confirm <span>›</span></button>');
   el.innerHTML='<div class="with-form-title">Withdrawal:</div>'+
     '<div class="with-field-label">Amount</div><div class="with-input-row" id="with-amount-row"><input class="with-input" type="number" id="with-usd" value="'+defaultAmt+'" min="'+limits.minWithdraw+'" max="'+bal+'" step="0.01" oninput="calcWithConvW(this.value);validateWithdrawalAmount(false)"><span>USD</span></div><div class="with-amount-error" id="with-amount-error"></div>'+
     '<div class="with-field-label with-payment-label">Payment method</div><div class="with-select-wrap with-payment-select" role="button" tabindex="0" onclick="openPaymentMethodPicker(event)"><span class="with-method-mini">◆</span><span id="with-method-current">'+String(current.name).replace(/</g,'&lt;')+'</span><span>⌄</span></div><select id="with-method-select" aria-hidden="true" tabindex="-1" style="display:none" onchange="renderWithVideoForm(this.value)">'+opts+'</select>'+
@@ -8531,6 +8443,7 @@ function renderWithVideoForm(selectedId){
     '<div class="with-validation" id="with-validation">'+validationText+'</div>'+
     confirmBtnHtml;
   validateWithdrawalAmount(false);
+  try{ if(typeof _syncPaymentAuthButtons==='function') _syncPaymentAuthButtons(); }catch(_eSyncWitBtn){}
   var acc=document.getElementById('with-account'); if(acc) acc.addEventListener('input',function(){
     var v=this.value.trim(), msg=document.getElementById('with-validation');
     if(!msg)return; var valid=isBinance?( /^\d{8,10}$/.test(v) ): (isWallet ? v.length>0 : /^\d{11}$/.test(v)); msg.textContent=v&&!valid?validationText:(v?'':'');
@@ -8653,64 +8566,50 @@ async function submitWithdrawal(methodId, methodName, cur){
 
   window._witSubmitting=true;
   var confirmBtn=document.querySelector('#withdrawal-page .with-confirm-btn');
-  var origBtnHtml=confirmBtn?confirmBtn.innerHTML:'';
+  var origBtnHtml=confirmBtn?confirmBtn.innerHTML:'Confirm <span>›</span>';
   if(confirmBtn){ confirmBtn.disabled=true; confirmBtn.textContent='Submitting...'; }
 
   try{
+    var authBridge = await _waitForQxFirestoreAuthReady(8000);
+    if(authBridge && authBridge.waitForAuthReady) await authBridge.waitForAuthReady();
+    var fsUser = authBridge && authBridge.getCurrentUser ? authBridge.getCurrentUser() : null;
+    if(!fsUser || !fsUser.uid){
+      _redirectToAuthWithToast('Please sign in to your account to submit a withdrawal.');
+      return;
+    }
     var withdrawalInternalId='WIT_'+Date.now();
-    var fsCurEmail=window.__qxFirestore?.getCurrentUser?.()?.email||'';
-    var _wdEmail=normalizeLoginEmail(STORE.currentUserEmail||STORE.loggedIn||fsCurEmail||S.adm.email||'')||(STORE.currentUserEmail||STORE.loggedIn||fsCurEmail||S.adm.email||'');
-    var tx={ id:withdrawalInternalId,type:'withdrawal',method:methodName,methodId:methodId,amount:amt,account:acct,accountType:'live',accountLabel:'Live Account',firstName:fname,lastName:lname,currency:cur,status:'pending',deductedOnSubmit:false,historyId:_makePaymentHistoryId(withdrawalInternalId+Math.random()),remark:'',user_email:_wdEmail,userEmail:_wdEmail,userId:STORE.userId||S.adm.userId||'',_srvSynced:false,_fsSynced:false,time:new Date().toLocaleString(),createdAt:Date.now(),created_at:new Date().toISOString() };
-    // Live balance stays unchanged on submit; deduction only occurs after Admin / server approval.
-    S.transactions.unshift(tx); _savePaymentHistoryCache(_wdEmail,S.transactions); renderPaymentsPage(); renderWithdrawalRecent(); saveS();
-    var txOutcome = await Promise.race([
-      sbSaveTxGlobal(tx).then(function(okSrv){
-        _savePaymentHistoryCache(_wdEmail, S.transactions);
-        return okSrv === true;
-      }).catch(function(err){
-        console.error('[WITHDRAWAL] Save promise error:', err);
-        return false;
-      }),
-      new Promise(function(resolve){ setTimeout(function(){ resolve('timeout'); }, 15000); })
-    ]);
-    if(tx._serverRejectedError || txOutcome === false){
-      var fallbackWdMsg = tx._srvUnreachable
-        ? 'Cloud sync required on this preview link. Please continue with Google Sign-In or open the main app link and try again.'
-        : 'Failed to submit withdrawal request. Please check your connection and try again.';
-      var wdErrMsg = String(tx._serverRejectedError || tx._fsError || (tx._srvError==='Authentication required' ? 'Session expired. Please sign in again (or continue with Google) and retry.' : tx._srvError) || fallbackWdMsg)
+    var _wdEmail=normalizeLoginEmail(fsUser.email||STORE.currentUserEmail||STORE.loggedIn||S.adm.email||'')||(fsUser.email||STORE.currentUserEmail||STORE.loggedIn||'');
+    var tx={ id:withdrawalInternalId,uid:fsUser.uid,type:'withdrawal',method:methodName,methodId:methodId,amount:amt,account:acct,accountType:'live',accountLabel:'Live Account',firstName:fname,lastName:lname,currency:cur,status:'pending',deductedOnSubmit:false,historyId:_makePaymentHistoryId(withdrawalInternalId+Math.random()),remark:'',user_email:_wdEmail,userEmail:_wdEmail,userId:STORE.userId||S.adm.userId||'',_srvSynced:false,_fsSynced:false,time:new Date().toLocaleString(),createdAt:Date.now(),created_at:new Date().toISOString() };
+    // Live balance stays unchanged on submit; deduction only occurs after Admin approval.
+    var txOutcome = false;
+    try{
+      txOutcome = await sbSaveTxGlobal(tx);
+    }catch(saveErr){
+      console.error(saveErr?.code || 'withdrawal/save-error', saveErr?.message || saveErr);
+      tx._fsError = (saveErr?.code ? saveErr.code + ': ' : '') + (saveErr?.message || 'Failed to save withdrawal request.');
+      txOutcome = false;
+    }
+    if(!txOutcome || tx._serverRejectedError || tx._fsSynced !== true){
+      var wdErrMsg = String(tx._serverRejectedError || tx._fsError || tx._srvError || 'Failed to submit withdrawal request to Firestore.')
         .replace(/^(COOLDOWN|LIMIT|VALIDATION|TURNOVER_LOCKED|INSUFFICIENT_BALANCE|AUTH_REQUIRED):/,'');
-      console.error('[WITHDRAWAL] Request failed:', { rejected: tx._serverRejectedError||'', fsError: tx._fsError||'', srvError: tx._srvError||'', unreachable: !!tx._srvUnreachable, outcome: txOutcome });
-      S.transactions = (S.transactions||[]).filter(function(item){ return item && item.id !== withdrawalInternalId; });
-      _savePaymentHistoryCache(_wdEmail, S.transactions);
-      saveS();
-      renderPaymentsPage();
-      updateWithdrawalSection();
+      console.error('[WITHDRAWAL] Request failed:', tx._fsError || wdErrMsg, { rejected: tx._serverRejectedError||'', fsError: tx._fsError||'', srvError: tx._srvError||'' });
       toast(wdErrMsg, 'down');
       return;
     }
+    S.transactions=_mergePaymentTransactions(S.transactions, [tx]);
+    _savePaymentHistoryCache(_wdEmail,S.transactions);
+    renderPaymentsPage();
+    renderWithdrawalRecent();
+    saveS();
     window._lastWitSubmitAt=Date.now();
-    if(tx._fsSynced !== true){
-      setTimeout(function(){ _flushUnsyncedLocalTransactions(_wdEmail).catch(function(e){ console.error('[WITHDRAWAL] flush retry error:', e); }); }, 1500);
-    }
     sbPush();
     try{ if(typeof renderWithdrawalRecent==='function') renderWithdrawalRecent(); }catch(_eWdRec){}
     try{ if(typeof renderTrades==='function' && document.getElementById('trades-page')?.classList.contains('open')) renderTrades('tx'); }catch(_eWdTr){}
     closeOv('dep-form-page'); closeOv('withdrawal-page'); openPaymentsPage();
-    var hasCloudUserWd=Boolean(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser());
-    if(tx._fsSynced===true){
-      toast('✅ Withdrawal submitted! Pending approval.','info');
-    }else if(hasCloudUserWd && tx._fsError){
-      toast('⚠️ Cloud sync issue: '+tx._fsError+' (Retrying...)','down');
-    }else if(tx._srvSynced===true && !hasCloudUserWd){
-      toast('✅ Withdrawal submitted! Pending approval.','info');
-    }else if(!hasCloudUserWd){
-      toast('✅ Saved locally. Sign in with Google so Admin receives requests across devices.','info');
-    }else{
-      toast('✅ Withdrawal submitted! Syncing to Admin...','info');
-    }
+    toast('✅ Withdrawal submitted! Pending approval.','info');
   }catch(wdErr){
-    console.error('[WITHDRAWAL] Unexpected submit error:', wdErr);
-    toast((wdErr&&wdErr.message)||'Failed to submit withdrawal request.','down');
+    console.error(wdErr?.code || 'withdrawal/unexpected-error', wdErr?.message || wdErr);
+    toast((wdErr?.code ? wdErr.code + ': ' : '') + ((wdErr&&wdErr.message)||'Failed to submit withdrawal request.'),'down');
   }finally{
     window._witSubmitting=false;
     if(confirmBtn){ confirmBtn.disabled=false; confirmBtn.innerHTML=origBtnHtml||'Confirm <span>›</span>'; }
@@ -10603,17 +10502,28 @@ function toggleRegCheck(row,e){
   if(label) label.classList.toggle('checked',input.checked);
   updateRegistrationButtonState();
 }
-function authForgot(){
+async function authForgot(){
   var emailEl=document.getElementById('login-email');
   var email=normalizeLoginEmail(emailEl?emailEl.value:'');
   var errEl=document.getElementById('login-err');
-  if(email && isValidAuthEmail(email)){
-    if(errEl) errEl.textContent='';
-    if(typeof toast==='function') toast('Password reset instructions sent to: '+email,'info');
-    else if(window.__qxAlert) window.__qxAlert('Password reset instructions sent to: '+email);
-  } else {
+  if(!email || !isValidAuthEmail(email)){
     showAuthErrorTemporarily(errEl, email ? 'Enter a valid email address first.' : 'Enter your email first.');
     if(emailEl){ try{ emailEl.focus(); }catch(_e){} }
+    return;
+  }
+  try{
+    var bridge=await _waitForQxFirestoreAuthReady(5000);
+    if(!bridge || !bridge.sendPasswordReset){
+      showAuthErrorTemporarily(errEl, 'Authentication is still initializing. Please try again.');
+      return;
+    }
+    await bridge.sendPasswordReset(email);
+    if(errEl) errEl.textContent='';
+    if(typeof toast==='function') toast('Password reset email sent to: '+email,'info');
+  }catch(e){
+    console.error(e?.code || 'auth/forgot-password', e?.message || e);
+    var msg=(e?.code ? e.code + ': ' : '') + ((e&&e.message)||'Could not send password reset email.');
+    showAuthErrorTemporarily(errEl, msg);
   }
 }
 let _passwordChangeBusy=false;
@@ -10691,56 +10601,28 @@ async function changeAccountPassword(){
   if(newPass!==confirmPass){ toast('New passwords do not match','password-error'); return; }
   if(oldPass===newPass){ toast('New password must be different from the old password','error'); return; }
 
-  var oldHash=hashPass(oldPass), newHash=hashPass(newPass);
   _passwordChangeBusy=true; _setPasswordChangeButtonBusy(true);
   try{
-    var firebaseReady=false;
-    try{ firebaseReady=!!(await _probeFirebaseRtdb(3500)); }catch(_eReady){}
-
-    if(firebaseReady && fbDb){
-      var key=uKey(email);
-      var snap=await _fbWithTimeout(fbDb.ref('qx_users/'+key).get(), 4000);
-      if(!snap.exists()) throw new Error('Account not found.');
-      var account=snap.val()||{};
-      var storedHash=String(account.pass_hash||account.password_hash||account.passHash||'');
-      if(!storedHash || storedHash!==oldHash){
-        toast('Old password is incorrect','error');
-        if(oldEl && oldEl.parentElement) oldEl.parentElement.classList.add('qx-password-invalid');
-        return;
-      }
-      // Change the authoritative password in both account records atomically.
-      // The raw password is never written to Firebase.
-      var updates={};
-      updates['qx_users/'+key+'/pass_hash']=newHash;
-      updates['qx_users/'+key+'/password_hash']=newHash;
-      updates['qx_users_data/'+key+'/pass_hash']=newHash;
-      updates['qx_users_data/'+key+'/password_hash']=newHash;
-      await _fbWithTimeout(fbDb.ref().update(updates), 4000);
-      _updateLocalAccountPassword(email,newHash);
-    }else{
-      // Offline/legacy local accounts: update only the matching local account.
-      var users=getUsers(), localUser=null;
-      for(var i=0;i<users.length;i++){
-        if(String(users[i].email||'').toLowerCase()===String(email).toLowerCase()){ localUser=users[i]; break; }
-      }
-      if(!localUser){ toast('Account not found','error'); return; }
-      if(String(localUser.passHash||'')!==oldHash){
-        toast('Old password is incorrect','error');
-        if(oldEl && oldEl.parentElement) oldEl.parentElement.classList.add('qx-password-invalid');
-        return;
-      }
-      localUser.passHash=newHash;
-      saveUsers(users);
+    var bridge=await _waitForQxFirestoreAuthReady(5000);
+    if(!bridge || !bridge.signInWithEmail || !bridge.updateAuthPassword){
+      toast('Firebase authentication is not ready yet.','error');
+      return;
     }
-
+    await bridge.signInWithEmail(email, oldPass, _getRememberLogin());
+    await bridge.updateAuthPassword(newPass);
     if(oldEl) oldEl.value='';
     if(newEl) newEl.value='';
     if(confirmEl) confirmEl.value='';
     toast('Password changed successfully','success');
     closePasswordChangeBox();
   }catch(e){
-    console.warn('[Password] change failed:',e&&e.message||e);
-    toast((e&&e.message)||'Password change failed. Please try again.','error');
+    console.error(e?.code || 'auth/password-change', e?.message || e);
+    if(e?.code==='auth/wrong-password' || e?.code==='auth/invalid-credential'){
+      toast('Old password is incorrect ('+e.code+')','error');
+      if(oldEl && oldEl.parentElement) oldEl.parentElement.classList.add('qx-password-invalid');
+    }else{
+      toast((e?.code ? e.code + ': ' : '') + ((e&&e.message)||'Password change failed. Please try again.'),'error');
+    }
   }finally{
     _passwordChangeBusy=false; _setPasswordChangeButtonBusy(false);
   }
@@ -11334,27 +11216,25 @@ function isValidAuthEmail(email){
   return /^[a-z0-9.!#$%&'*+\/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i.test(v) && v.indexOf('..')<0;
 }
 
-function tryLocalLogin(){
-  var email=normalizeLoginEmail(document.getElementById('login-email').value||'');
-  var pass=document.getElementById('login-pass').value||'';
-  var errEl=document.getElementById('login-err');
-  var users=getUsers(), user=null;
-  for(var i=0;i<users.length;i++){
-    if(normalizeLoginEmail(users[i].email)===email){ user=users[i]; break; }
+function _formatFirebaseAuthError(err, fallbackMsg){
+  var code = String((err && err.code) || '');
+  var raw = String((err && err.message) || '');
+  if(code==='auth/invalid-credential' || code==='auth/wrong-password'){
+    return 'Incorrect email or password ('+code+').';
   }
-  if(!user){ showAuthErrorTemporarily(errEl,'Account not registered. Please sign up first.'); return false; }
-  if(user.removed===true || user.status==='removed'){
-    _activateDeviceRemovalLock(email, user);
-    return false;
+  if(code==='auth/user-not-found'){
+    return 'Account not registered. Please sign up first ('+code+').';
   }
-  if(user.passHash!==hashPass(pass)){ showAuthErrorTemporarily(errEl,'Incorrect password.'); return false; }
-  if(errEl.__authErrorTimer){ clearTimeout(errEl.__authErrorTimer); errEl.__authErrorTimer=null; }
-  errEl.textContent='';
-  STORE.currentUserEmail=email;
-  if(user.blocked===true || user.banned===true || user.status==='blocked' || user.status==='banned') STORE.blocked=true;
-  else STORE.blocked=false;
-  afterLogin(email);
-  return true;
+  if(code==='auth/email-already-in-use'){
+    return 'Email already registered. Please log in ('+code+').';
+  }
+  if(code==='auth/too-many-requests'){
+    return 'Too many attempts. Please wait and try again ('+code+').';
+  }
+  if(code==='auth/operation-not-allowed'){
+    return 'Email/Password sign-in is disabled in Firebase Console ('+code+').';
+  }
+  return (code ? code + ': ' : '') + (raw || fallbackMsg || 'Authentication failed.');
 }
 
 function showLoginEmailError(message){
@@ -11391,21 +11271,6 @@ async function doLogin(){
   if(loginEmailErr){loginEmailErr.textContent='';loginEmailErr.style.display='none';}
   setAuthStatus(errEl, '');
 
-  // Support Admin login both by recognized identifier or non-email username via server
-  if(_isAdminLoginIdentifier(rawEmailInput) || (_isLocalAdminCredentials(rawEmailInput, pass, false))){
-    var admRes=await _qxApi('/api/admin/login','POST',{username:rawEmailInput,password:pass},false);
-    var admUnreachable=!admRes.isJson || admRes.status===0 || admRes.status===404 || admRes.status===405 || admRes.status>=500;
-    if((admRes.ok && admRes.data && admRes.data.ok) || (admUnreachable && _isLocalAdminCredentials(rawEmailInput, pass, false))){
-      if(admRes.data && admRes.data.token) _setQxAdminToken(admRes.data.token);
-      document.getElementById('login-email').value='';
-      document.getElementById('login-pass').value='';
-      openAdm();
-      return;
-    }
-    showAuthErrorTemporarily(errEl,(admRes.data&&admRes.data.error)||'Incorrect admin password.');
-    return;
-  }
-
   var email=normalizeLoginEmail(rawEmailInput);
   if(!email){ showAuthErrorTemporarily(errEl,'Enter your email.'); return; }
   if(!isValidAuthEmail(email)){
@@ -11418,142 +11283,62 @@ async function doLogin(){
   _loginBusy=true;
   if(loginBtn) loginBtn.disabled=true;
   try{
-    setAuthStatus(errEl, 'Checking account...', '#94a3b8');
-    var srvRes=await _qxApi('/api/auth/login','POST',{
-      email:email,
-      password:pass,
-      passHash:hashPass(pass),
-      deviceId:_getDeviceId()
-    },false);
-    if(srvRes.ok && srvRes.data && srvRes.data.ok){
-      setAuthStatus(errEl, '');
-      _setQxUserToken(srvRes.data.token||'');
-      var loginLive=Number(srvRes.data.liveBal)||0;
-      var loginDemo=Number.isFinite(Number(srvRes.data.demoBal))?Number(srvRes.data.demoBal):10000;
-      var loginLiveTs=Math.max(Number(srvRes.data.liveBalUpdatedAt)||0, Number(srvRes.data.balanceUpdatedAt)||0) || Date.now();
-      var loginAdminTs=Number(srvRes.data.adminCreditedAt)||0;
-      try{
-        var users=getUsers().filter(function(u){ return normalizeLoginEmail(u.email)!==email; });
-        users.push({
-          email:email,
-          passHash:hashPass(pass),
-          userId:srvRes.data.userId||uniqueUserId(),
-          liveBal:loginLive,
-          demoBal:loginDemo,
-          referralCode:srvRes.data.referralCode||'',
-          status:srvRes.data.blocked?'banned':'active',
-          active:!srvRes.data.blocked,
-          banned:!!srvRes.data.blocked,
-          blocked:!!srvRes.data.blocked,
-          createdAt:Date.now()
-        });
-        saveUsers(users);
-        _saveLocalUserBalance(email, loginLive, loginDemo, loginLiveTs);
-        _persistLiveBalance(email, loginLive, loginLiveTs);
-        _persistDemoBalance(email, loginDemo, Number(srvRes.data.demoBalUpdatedAt)||loginLiveTs);
-        if(loginAdminTs>0) _markAdminLocalLiveBalance(email, loginLive, loginAdminTs, loginLive>0);
-      }catch(_eMirrorSrv){}
-      STORE.liveBal=loginLive; STORE.demoBal=loginDemo;
-      STORE.liveBalUpdatedAt=loginLiveTs;
-      if(loginAdminTs>0) STORE.adminBalUpdatedAt=loginAdminTs;
-      STORE.currentUserEmail=email;
-      STORE.blocked=(srvRes.data.blocked===true);
-      afterLogin(email);
+    setAuthStatus(errEl, 'Signing in...', '#94a3b8');
+    var bridge=await _waitForQxFirestore(6000);
+    if(!bridge || !bridge.signInWithEmail){
+      showAuthErrorTemporarily(errEl, 'Firebase Auth is still initializing. Please try again.');
       return;
     }
-    if(srvRes.status===403 && srvRes.data && srvRes.data.removed===true){
-      _activateDeviceRemovalLock(email, srvRes.data);
+    var remember=_getRememberLogin();
+    var authRes=await bridge.signInWithEmail(email, pass, remember, { deviceId: _getDeviceId() });
+    if(!authRes || !authRes.user){
+      showAuthErrorTemporarily(errEl, 'Sign-in failed. Please try again.');
       return;
     }
-    if(srvRes.isJson && srvRes.status===404){
-      // Migrate pre-existing local account seamlessly onto the server DB if password matches
-      var localMatch=(getUsers()||[]).find(function(u){ return normalizeLoginEmail(u.email)===email; });
-      if(localMatch){
-        if(localMatch.removed===true || localMatch.status==='removed'){
-          _activateDeviceRemovalLock(email, localMatch);
-          return;
-        }
-        if(localMatch.passHash===hashPass(pass)){
-          var migRes=await _qxApi('/api/auth/register','POST',{
-            email:email,
-            password:pass,
-            passHash:hashPass(pass),
-            country:localMatch.country||localMatch.countryCode||'BD',
-            deviceId:_getDeviceId(),
-            localSeed:{
-              userId:localMatch.userId||'',
-              liveBal:_getSavedLiveBalance(email, Number(localMatch.liveBal)||0),
-              demoBal:_getSavedDemoBalance(email, Number.isFinite(Number(localMatch.demoBal))?Number(localMatch.demoBal):10000)
-            }
-          },false);
-          if(migRes.ok && migRes.data && migRes.data.ok){
-            _setQxUserToken(migRes.data.token||'');
-            setAuthStatus(errEl, '');
-            STORE.currentUserEmail=email;
-            STORE.blocked=!!(localMatch.blocked||localMatch.banned);
-            afterLogin(email);
-            return;
-          }
-          tryLocalLogin();
-          return;
-        }
-        showAuthErrorTemporarily(errEl,'Incorrect password.');
-        return;
-      }
-      // Otherwise check Firebase if reachable, or report not registered
-      var ready=await _probeFirebaseRtdb(2500);
-      if(ready && fbDb){
-        var res=await fbLoginUser(email, hashPass(pass));
-        if(res.ok){
-          setAuthStatus(errEl, '');
-          STORE.currentUserEmail=email;
-          STORE.blocked=(res.blocked===true);
-          afterLogin(email);
-          return;
-        }
-        if(!res.local){
-          showAuthErrorTemporarily(errEl,res.error||'Account not registered.');
-          return;
-        }
-      }
-      showAuthErrorTemporarily(errEl,'Account not registered. Please sign up first.');
+    var uDoc=authRes.userDoc||{};
+    if(uDoc.removed===true || uDoc.status==='removed'){
+      await bridge.signOut().catch(function(){});
+      _activateDeviceRemovalLock(email, uDoc);
       return;
     }
-    if(srvRes.isJson && srvRes.status>=400 && srvRes.status<500 && srvRes.data && typeof srvRes.data.error==='string' && srvRes.data.error.trim()){
-      var errTxt=String(srvRes.data.error||'');
-      if(errTxt.toLowerCase().indexOf('currently in deleted')>=0){
-        setAuthStatus(errEl, '');
-        showLoginEmailError(errTxt);
-      }else{
-        showAuthErrorTemporarily(errEl,errTxt||'Incorrect password.');
-      }
-      return;
-    }
-
-    var readyFallback=await _probeFirebaseRtdb(2500);
-    if(readyFallback && fbDb){
-      var fbRes=await fbLoginUser(email, hashPass(pass));
-      if(fbRes.ok){
-        setAuthStatus(errEl, '');
-        try{
-          var u2=getUsers().filter(function(u){ return normalizeLoginEmail(u.email)!==email; });
-          u2.push({email:email, passHash:hashPass(pass), liveBal:0, demoBal:10000, status:fbRes.blocked?'blocked':'active', active:!fbRes.blocked, blocked:!!fbRes.blocked, createdAt:Date.now()});
-          saveUsers(u2);
-        }catch(_eMirror2){}
-        STORE.currentUserEmail=email;
-        STORE.blocked=(fbRes.blocked===true);
-        afterLogin(email);
-        return;
-      }
-      if(!fbRes.local){
-        showAuthErrorTemporarily(errEl,fbRes.error||'Login verification failed. Please try again.');
-        return;
-      }
-    }
-    tryLocalLogin();
+    var loginLive=Number.isFinite(Number(uDoc.liveBal)) ? Number(uDoc.liveBal) : 0;
+    var loginDemo=Number.isFinite(Number(uDoc.demoBal)) ? Number(uDoc.demoBal) : 10000;
+    var loginLiveTs=Number(uDoc.updatedAtMs)||Number(uDoc.createdAtMs)||Date.now();
+    var loginBlocked=Boolean(uDoc.blocked || uDoc.banned || uDoc.status==='banned');
+    try{
+      var users=getUsers().filter(function(u){ return normalizeLoginEmail(u.email)!==email; });
+      users.push({
+        email:email,
+        userId:uDoc.userId||uniqueUserId(),
+        liveBal:loginLive,
+        demoBal:loginDemo,
+        referralCode:uDoc.referralCode||'',
+        status:loginBlocked?'banned':'active',
+        active:!loginBlocked,
+        banned:loginBlocked,
+        blocked:loginBlocked,
+        createdAt:Date.now()
+      });
+      saveUsers(users);
+      _saveLocalUserBalance(email, loginLive, loginDemo, loginLiveTs);
+      _persistLiveBalance(email, loginLive, loginLiveTs);
+      _persistDemoBalance(email, loginDemo, loginLiveTs);
+    }catch(_eMirror){}
+    STORE.userId=uDoc.userId||STORE.userId||'';
+    if(STORE.userId) S.adm.userId=STORE.userId;
+    STORE.liveBal=loginLive; STORE.demoBal=loginDemo;
+    STORE.liveBalUpdatedAt=loginLiveTs;
+    STORE.currentUserEmail=email;
+    STORE.loggedIn=email;
+    STORE.blocked=loginBlocked;
+    if(uDoc.referralCode) STORE.referralCode=uDoc.referralCode;
+    setAuthStatus(errEl, '');
+    afterLogin(email);
+    _attachFirestoreUserListeners(email);
   }catch(e){
-    console.warn('[Login] error:',e);
-    tryLocalLogin();
+    console.error(e?.code || 'auth/login-error', e?.message || e);
+    var msg=_formatFirebaseAuthError(e, 'Incorrect email or password.');
+    showAuthErrorTemporarily(errEl, msg);
   }finally{
     _loginBusy=false;
     if(loginBtn) loginBtn.disabled=false;
@@ -11762,9 +11547,10 @@ function _applyReferralStatsToDom(stats){
   if(earnEl) earnEl.textContent='$'+earned.toFixed(2);
   if(pendEl) pendEl.textContent='$'+pending.toFixed(2);
   if(claimBtn && !window._claimBonusBusy){
-    claimBtn.disabled=!(pending>0);
-    claimBtn.style.opacity=pending>0?'1':'.5';
-    claimBtn.textContent='Claim Bonus ($'+pending.toFixed(2)+')';
+    var canClaim = pending >= 10;
+    claimBtn.disabled=!canClaim;
+    claimBtn.style.opacity=canClaim?'1':'.5';
+    claimBtn.textContent=canClaim ? ('Claim Bonus ($'+pending.toFixed(2)+')') : ('Claim Bonus ($'+pending.toFixed(2)+' / $10 min)');
   }
 }
 async function refreshMyReferralStats(){
@@ -11876,25 +11662,40 @@ async function copyMyReferralLink(){
 async function claimMyReferralBonus(){
   if(window._claimBonusBusy) return;
   var btn=document.getElementById('ref-claim-btn');
+  var pendingNow=Math.max(0, Number(STORE.referralBonusPending)||0);
+  if(pendingNow<10){
+    toast('Minimum $10.00 pending referral bonus required to claim (current $'+pendingNow.toFixed(2)+').','down');
+    return;
+  }
   window._claimBonusBusy=true;
   if(btn){ btn.disabled=true; btn.textContent='Claiming...'; }
   try{
-    var res=await _qxApi('/api/referral/claim','POST',{},false,12000);
-    if(!res.ok || !res.data || !res.data.ok){
-      var errMsg=(res.data&&res.data.error)||(res.unreachable?'Referral claim requires the active app server or Cloud Functions.':res.error)||'Could not claim referral bonus. Ensure Cloud Functions or backend session is active.';
-      console.error('[Referral] claim error:', res);
-      toast(errMsg,'down');
+    var bridge=await _waitForQxFirestoreAuthReady(6000);
+    var fsCur=bridge&&bridge.getCurrentUser?bridge.getCurrentUser():null;
+    if(!fsCur || !fsCur.uid){
+      _redirectToAuthWithToast('Please sign in to claim your referral bonus.');
       return;
     }
-    var claimedAmt=Number(res.data.claimedAmount)||0;
-    if(Number.isFinite(Number(res.data.liveBal))){
-      S.bals.live=Number(res.data.liveBal);
+    if(!bridge.claimReferralBonus){
+      toast('Referral bonus claim is unavailable right now.','down');
+      return;
+    }
+    var fsClaim=await bridge.claimReferralBonus();
+    if(!fsClaim || !fsClaim.ok){
+      var errTxt=(fsClaim&&fsClaim.error)||'Could not claim referral bonus.';
+      console.error(fsClaim?.code || 'referral/claim-error', errTxt);
+      toast(errTxt,'down');
+      return;
+    }
+    var claimedAmt=Number(fsClaim.claimedAmount)||0;
+    if(Number.isFinite(Number(fsClaim.liveBal))){
+      S.bals.live=Number(fsClaim.liveBal);
       STORE.liveBal=S.bals.live;
       STORE.liveBalUpdatedAt=Date.now();
     }
     STORE.referralBonusPending=0;
-    STORE.referralBonusEarned=Number(res.data.referralBonusEarned)||((Number(STORE.referralBonusEarned)||0)+claimedAmt);
-    if(res.data.tx) S.transactions=_mergePaymentTransactions(S.transactions, [res.data.tx]);
+    STORE.referralBonusEarned=Number(fsClaim.referralBonusEarned)||((Number(STORE.referralBonusEarned)||0)+claimedAmt);
+    if(fsClaim.tx) S.transactions=_mergePaymentTransactions(S.transactions, [fsClaim.tx]);
     updateBal();
     saveS();
     _applyReferralStatsToDom({
@@ -11906,9 +11707,10 @@ async function claimMyReferralBonus(){
     });
     renderPaymentsPage();
     toast('✅ Claimed $'+claimedAmt.toFixed(2)+' into Live Balance!','up');
+    _qxApi('/api/referral/claim','POST',{},false,8000).catch(function(){});
   }catch(e){
-    console.error('[Referral] claim exception:', e);
-    toast((e&&e.message)||'Claim failed. Please try again.','down');
+    console.error(e?.code || 'referral/claim-exception', e?.message || e);
+    toast((e?.code ? e.code + ': ' : '') + ((e&&e.message)||'Claim failed. Please try again.'),'down');
   }finally{
     window._claimBonusBusy=false;
     await refreshMyReferralStats();
@@ -12008,141 +11810,55 @@ async function doRegister(){
   }
   if(!pass||pass.length<6){ showAuthErrorTemporarily(errEl,'Password must be at least 6 characters.'); return; }
 
-  try{
-    var existingUsers=getUsers()||[];
-    var alreadyRegistered=existingUsers.some(function(u){
-      return normalizeLoginEmail(String(u.email||''))===email;
-    });
-    if(alreadyRegistered){
-      setAuthStatus(errEl, '');
-      showDuplicateRegistrationError(emailErrEl, regEmailGroup, regEmailEl);
-      return;
-    }
-  }catch(_localRegCheckErr){}
-
   var regBtn=document.getElementById('reg-submit-btn');
   var promoCode=_cleanReferralCode((document.getElementById('reg-promo')||{}).value||'')||_getPendingReferralCode();
   _registerBusy=true;
   if(regBtn) regBtn.disabled=true;
   try{
     setAuthStatus(errEl, 'Creating account...', '#94a3b8');
-    var srvReg=await _qxApi('/api/auth/register','POST',{
-      email:email,
-      password:pass,
-      passHash:hashPass(pass),
+    var bridge=await _waitForQxFirestore(6000);
+    if(!bridge || !bridge.registerWithEmail){
+      showAuthErrorTemporarily(errEl, 'Firebase Auth is still initializing. Please try again.');
+      return;
+    }
+    var regRes=await bridge.registerWithEmail(email, pass, true, {
       country:regCountry,
-      referralCode:promoCode,
+      countryCode:regCountry,
+      refCode:promoCode,
       deviceId:_getDeviceId()
-    },false);
-    if(srvReg.ok && srvReg.data && srvReg.data.ok){
-      try{ localStorage.removeItem('qx_pending_ref_code'); }catch(_eClearRef){}
-      _setQxUserToken(srvReg.data.token||'');
-      var srvUid=srvReg.data.userId||uniqueUserId();
-      var srvLive=Number(srvReg.data.liveBal)||0;
-      var srvDemo=Number.isFinite(Number(srvReg.data.demoBal))?Number(srvReg.data.demoBal):10000;
-      var usersSrv=getUsers().filter(function(u){ return normalizeLoginEmail(u.email)!==email; });
-      usersSrv.push({email:email, passHash:hashPass(pass), liveBal:srvLive, demoBal:srvDemo, userId:srvUid, country:regCountry, countryCode:regCountry, status:'active', active:true, banned:false, blocked:false, removed:false, deviceId:_getDeviceId(), nickname:'', profileFname:'', profileLname:'', profileCountry:regCountryName, profileDob:'', profileAddress:'', profileUpdatedAt:0, verified:false, selfieVerified:false, referralCode:srvReg.data.referralCode||'', referredByEmail:srvReg.data.referredByEmail||'', createdAt:Date.now()});
-      saveUsers(usersSrv);
-      _saveLocalUserBalance(email, srvLive, srvDemo, Date.now());
-      STORE.userId=srvUid; S.adm.userId=srvUid;
-      STORE.selfieAvatar=''; STORE.profileAvatar=''; STORE.selfieVerified=false; STORE.verified=false; STORE.blocked=false;
-      S.bals.live=srvLive; S.bals.demo=srvDemo;
-      try{ applyProfileAvatar(); }catch(_eAv){}
-      STORE.liveBal=srvLive; STORE.demoBal=srvDemo;
-      STORE.currentUserEmail=email;
-      if(srvReg.data.referralCode){ STORE.referralCode=srvReg.data.referralCode; _updateReferralLinkDom(srvReg.data.referralCode); }
-      setAuthStatus(errEl, '');
-      afterLogin(email);
+    });
+    if(!regRes || !regRes.user){
+      showAuthErrorTemporarily(errEl, 'Registration failed. Please try again.');
       return;
     }
-    if(srvReg.isJson && srvReg.status===403 && srvReg.data && srvReg.data.removed){
-      _activateDeviceRemovalLock(email, srvReg.data);
-      return;
-    }
-    if(srvReg.isJson && srvReg.status>=400 && srvReg.status<500 && srvReg.data && typeof srvReg.data.error==='string' && srvReg.data.error.trim()){
-      var srvErrTxt=String(srvReg.data.error||'');
-      if(/already registered|cannot be reused|email exists|email.*in use/i.test(srvErrTxt)){
-        setAuthStatus(errEl, '');
-        showDuplicateRegistrationError(emailErrEl, regEmailGroup, regEmailEl);
-      }else{
-        showAuthErrorTemporarily(errEl, srvErrTxt);
-      }
-      return;
-    }
-
-    var firebaseAlive=await _probeFirebaseRtdb(2500);
-    if(firebaseAlive && fbDb){
-      var res=await fbRegisterUser(email, hashPass(pass), regCountry, promoCode);
-      if(res && res.ok){
-        try{ localStorage.removeItem('qx_pending_ref_code'); }catch(_eClearRef2){}
-        var newUid = res.userId || uniqueUserId();
-        var users = getUsers().filter(function(u){ return normalizeLoginEmail(u.email) !== email; });
-        users.push({email:email, passHash:hashPass(pass), liveBal:Number(res.liveBal)||0, demoBal:10000, userId:newUid, country:regCountry, countryCode:regCountry, status:'active', active:true, banned:false, blocked:false, removed:false, deviceId:_getDeviceId(), nickname:'', profileFname:'', profileLname:'', profileCountry:regCountryName, profileDob:'', profileAddress:'', profileUpdatedAt:0, verified:false, selfieVerified:false, referralCode:res.referralCode||'', referredByEmail:res.referredByEmail||'', createdAt:Date.now()});
-        saveUsers(users);
-        STORE.userId = newUid;
-        S.adm.userId = newUid;
-        STORE.selfieAvatar = ''; STORE.profileAvatar = ''; STORE.selfieVerified = false; STORE.verified = false; STORE.blocked = false;
-        S.bals.live = Number(res.liveBal)||0; S.bals.demo = 10000;
-        applyProfileAvatar();
-        STORE.liveBal = Number(res.liveBal)||0; STORE.demoBal = 10000;
-        STORE.currentUserEmail = email;
-        if(res.referralCode){ STORE.referralCode=res.referralCode; _updateReferralLinkDom(res.referralCode); }
-        setAuthStatus(errEl, '');
-        afterLogin(email);
-        return;
-      }
-      if(res && !res.local){
-        var _regErrText = String(res.error || '');
-        var _isDuplicateReg = /already registered|cannot be reused|email exists|email.*in use/i.test(_regErrText);
-        var _isDeletedReg = /currently in deleted|deleted.*before it can be registered again/i.test(_regErrText);
-        if(_isDeletedReg){
-          setAuthStatus(errEl, '');
-          showDuplicateRegistrationError(emailErrEl, regEmailGroup, regEmailEl, _regErrText);
-        }else if(_isDuplicateReg){
-          setAuthStatus(errEl, '');
-          showDuplicateRegistrationError(emailErrEl, regEmailGroup, regEmailEl);
-        }else{
-          showAuthErrorTemporarily(errEl, _regErrText || 'Registration failed. Please try again.');
-        }
-        return;
-      }
-    }
-
-    // Local persistent registration fallback when server & Firebase are unreachable
-    var localUsers=getUsers();
-    for(var i=0;i<localUsers.length;i++){
-      if(normalizeLoginEmail(localUsers[i].email)===email){
-        setAuthStatus(errEl, '');
-        showDuplicateRegistrationError(emailErrEl, regEmailGroup, regEmailEl);
-        return;
-      }
-    }
-    var localRefBonus=0, localReferrerEmail='';
-    if(promoCode){
-      var localOwner=localUsers.find(function(u){ return _cleanReferralCode(u.referralCode||'')===promoCode; });
-      if(localOwner && normalizeLoginEmail(localOwner.email)!==email){
-        localReferrerEmail=normalizeLoginEmail(localOwner.email);
-      }
-    }
-    var localUid=uniqueUserId();
-    var ownLocalRefCode=_randomReferralCode();
-    localUsers.push({email:email, passHash:hashPass(pass), liveBal:localRefBonus, demoBal:10000, userId:localUid, country:regCountry, countryCode:regCountry, profileCountry:regCountryName, status:'active', active:true, banned:false, blocked:false, removed:false, deviceId:_getDeviceId(), nickname:'', profileFname:'', profileLname:'', profileDob:'', profileAddress:'', profileUpdatedAt:0, verified:false, selfieVerified:false, referralCode:ownLocalRefCode, referredByEmail:localReferrerEmail, createdAt:Date.now()});
-    saveUsers(localUsers);
-    _saveLocalUserBalance(email, localRefBonus, 10000, Date.now());
-    STORE.userId=localUid; S.adm.userId=localUid;
+    var uDoc=regRes.userDoc||{};
+    try{ localStorage.removeItem('qx_pending_ref_code'); }catch(_eClearRef){}
+    var newUid=uDoc.userId||uniqueUserId();
+    var newLive=Number(uDoc.liveBal)||0;
+    var newDemo=Number.isFinite(Number(uDoc.demoBal))?Number(uDoc.demoBal):10000;
+    var users=getUsers().filter(function(u){ return normalizeLoginEmail(u.email)!==email; });
+    users.push({email:email, liveBal:newLive, demoBal:newDemo, userId:newUid, country:regCountry, countryCode:regCountry, status:'active', active:true, banned:false, blocked:false, removed:false, deviceId:_getDeviceId(), nickname:'', profileFname:'', profileLname:'', profileCountry:regCountryName, profileDob:'', profileAddress:'', profileUpdatedAt:0, verified:false, selfieVerified:false, referralCode:uDoc.referralCode||'', referredByEmail:uDoc.referredByEmail||'', createdAt:Date.now()});
+    saveUsers(users);
+    _saveLocalUserBalance(email, newLive, newDemo, Date.now());
+    STORE.userId=newUid; S.adm.userId=newUid;
     STORE.selfieAvatar=''; STORE.profileAvatar=''; STORE.selfieVerified=false; STORE.verified=false; STORE.blocked=false;
-    S.bals.live=localRefBonus; S.bals.demo=10000;
+    S.bals.live=newLive; S.bals.demo=newDemo;
     applyProfileAvatar();
-    STORE.liveBal=localRefBonus; STORE.demoBal=10000;
+    STORE.liveBal=newLive; STORE.demoBal=newDemo;
     STORE.currentUserEmail=email;
-    STORE.referralCode=ownLocalRefCode;
-    _updateReferralLinkDom(ownLocalRefCode);
-    try{ localStorage.removeItem('qx_pending_ref_code'); }catch(_eClearRef3){}
+    STORE.loggedIn=email;
+    if(uDoc.referralCode){ STORE.referralCode=uDoc.referralCode; _updateReferralLinkDom(uDoc.referralCode); }
     setAuthStatus(errEl, '');
     afterLogin(email);
+    _attachFirestoreUserListeners(email);
   }catch(e){
-    console.warn('[Register] error:', e);
-    showAuthErrorTemporarily(errEl, (e && e.message) ? e.message : 'Registration failed. Please try again.');
+    console.error(e?.code || 'auth/register-error', e?.message || e);
+    if(e?.code==='auth/email-already-in-use'){
+      setAuthStatus(errEl, '');
+      showDuplicateRegistrationError(emailErrEl, regEmailGroup, regEmailEl);
+    }else{
+      showAuthErrorTemporarily(errEl, _formatFirebaseAuthError(e, 'Registration failed. Please try again.'));
+    }
   }finally{
     _registerBusy=false;
     if(regBtn) regBtn.disabled=false;
@@ -12202,16 +11918,21 @@ async function tryAdmLogin(){
     if(pInp){ pInp.style.borderColor='#f6465d'; setTimeout(function(){ pInp.style.borderColor=''; },1500); }
     return;
   }
-  var admRes=await _qxApi('/api/admin/login','POST',{username:u,password:p},false);
-  var admUnreachable=!admRes.isJson || admRes.status===0 || admRes.status===404 || admRes.status===405 || admRes.status>=500;
-  if((admRes.ok && admRes.data && admRes.data.ok) || (admUnreachable && _isLocalAdminCredentials(u, p, true))){
-    if(admRes.data && admRes.data.token) _setQxAdminToken(admRes.data.token);
-    closeAdmPass();
-    openAdm();
-  }else{
-    if(err) err.textContent=(admRes.data&&admRes.data.error)||'Incorrect username or password!';
+  try{
+    var admRes=await _qxApi('/api/admin/login','POST',{username:u,password:p},false);
+    if(admRes.ok && admRes.data && admRes.data.ok){
+      if(admRes.data.token) _setQxAdminToken(admRes.data.token);
+      closeAdmPass();
+      openAdm();
+      return;
+    }
+    var errMsg=(admRes.data&&admRes.data.error)||(admRes.unreachable?'Admin server unavailable. Use Google Sign-In with your admin account.':'Incorrect username or password!');
+    if(err) err.textContent=errMsg;
     if(uInp && !_isAdminLoginIdentifier(u) && u!==''){ uInp.style.borderColor='#f6465d'; setTimeout(function(){ uInp.style.borderColor=''; },1500); }
     if(pInp){ pInp.value=''; pInp.style.borderColor='#f6465d'; setTimeout(function(){ pInp.style.borderColor=''; },1500); }
+  }catch(e){
+    console.error(e?.code || 'admin/login-error', e?.message || e);
+    if(err) err.textContent=(e&&e.message)||'Admin login failed.';
   }
 }
 const _admUserInp=document.getElementById('adm-user-inp');
@@ -12251,32 +11972,22 @@ async function connectAdminFirebase(autoOpenAdm){
   try{
     var bridge=typeof _waitForQxFirestore==='function' ? await _waitForQxFirestore(4500) : window.__qxFirestore;
     if(!bridge || !bridge.signInWithGoogle){
-      var noMsg='Cloud authentication is still loading. Please try again.';
+      var noMsg='Firebase authentication is still loading. Please try again.';
       if(errEl) errEl.textContent=noMsg;
       toast(noMsg,'down');
       return false;
     }
-    var gRes=await bridge.signInWithGoogle();
+    var gRes=await bridge.signInWithGoogle({}, true);
     if(!gRes || !gRes.user){
       toast('Google sign-in cancelled','info');
       return false;
     }
-    var idTok=await bridge.getIdToken(true);
-    var srv=await _qxApi('/api/auth/firebase','POST',{
-      idToken:idTok,
-      country:'BD',
-      deviceId:(typeof _getDeviceId==='function'?_getDeviceId():'')
-    },false,12000);
-    var isAdmin = Boolean((srv && srv.ok && srv.data && srv.data.isAdmin) || (gRes && gRes.isAdmin) || bridge.isAdminUser());
+    var isAdmin = Boolean((gRes && gRes.isAdmin) || bridge.isAdminUser() || (bridge.refreshAdminStatus ? await bridge.refreshAdminStatus() : false));
     if(!isAdmin){
       var denyMsg='Please sign in with admin Google account (emarny62@gmail.com).';
       if(errEl) errEl.textContent=denyMsg;
       toast(denyMsg,'down');
       return false;
-    }
-    if(srv && srv.ok && srv.data){
-      if(srv.data.token && typeof _setQxUserToken==='function') _setQxUserToken(srv.data.token);
-      if(srv.data.adminToken && typeof _setQxAdminToken==='function') _setQxAdminToken(srv.data.adminToken);
     }
     _updateAdmFbButton();
     if(autoOpenAdm){
@@ -12286,10 +11997,11 @@ async function connectAdminFirebase(autoOpenAdm){
       _startAdminRealtimeListeners();
       await admRefreshAllData(true);
     }
-    toast('✓ Cloud Admin connected!','up');
+    toast('✓ Firebase Admin connected!','up');
     return true;
   }catch(e){
-    var msg=(e&&e.code==='auth/popup-closed-by-user')?'Google sign-in cancelled.':((e&&e.message)||'Cloud login failed');
+    console.error(e?.code || 'admin/google-login', e?.message || e);
+    var msg=(e&&e.code==='auth/popup-closed-by-user')?'Google sign-in cancelled.':((e&&e.message)||'Google Admin login failed');
     if(errEl) errEl.textContent=msg;
     toast(msg,'down');
     return false;
@@ -12380,6 +12092,7 @@ function _admGetMergedUsers(){
   });
 }
 function _admGetMergedTransactions(){
+  var hasFsAdmin=Boolean(window.__qxFirestore && window.__qxFirestore.isAdminUser && window.__qxFirestore.isAdminUser());
   var map={};
   var decided={ approved:1, confirmed:1, success:1, rejected:1, failed:1 };
   function ingest(list){
@@ -12398,10 +12111,11 @@ function _admGetMergedTransactions(){
       map[id]=merged;
     });
   }
-  ingest(S.transactions);
-  ingest(_loadGlobalLocalTx());
-  ingest(_admAllTransactions);
-  ingest(_admFsTransactions);
+  if(hasFsAdmin || (Array.isArray(_admFsTransactions) && _admFsTransactions.length>0)){
+    ingest(_admFsTransactions);
+  }else{
+    ingest(_admAllTransactions);
+  }
   return Object.keys(map).map(function(k){ return map[k]; }).sort(function(a,b){
     return (Number(b.createdAt)||0)-(Number(a.createdAt)||0);
   });
@@ -12418,11 +12132,6 @@ function _updateAdminTabBadges(){
 function _startAdminRealtimeListeners(){
   _stopAdminRealtimeListeners();
   _updateAdmFbButton();
-  _admPollTimer=setInterval(function(){
-    if(document.getElementById('adm')?.classList.contains('open')){
-      admRefreshAllData(false);
-    }
-  }, 3000);
   if(window.__qxFirestore && window.__qxFirestore.isAdminUser && window.__qxFirestore.isAdminUser()){
     try{
       _admFsUnsub=window.__qxFirestore.subscribeAdminDashboard({
@@ -12445,7 +12154,9 @@ function _startAdminRealtimeListeners(){
           if(settings && typeof sbApplyAdminSettings==='function') sbApplyAdminSettings(settings);
         }
       });
-    }catch(_eFsDash){}
+    }catch(_eFsDash){
+      console.error(_eFsDash?.code || 'admin/listener-error', _eFsDash?.message || _eFsDash);
+    }
   }
   if(!fbDb || _fbRtdbAlive !== true) return;
   var uRef=fbDb.ref('qx_users');
@@ -12500,101 +12211,36 @@ function _stopAdminRealtimeListeners(){
   _admUsersListener=null; _admBalancesListener=null; _admUsersDataListener=null; _admTxGlobalListener=null;
 }
 async function admRefreshAllData(showToast){
-  var syncedServer=false;
-  var authExpired=false;
   var hasFsAdmin=Boolean(window.__qxFirestore && window.__qxFirestore.isAdminUser && window.__qxFirestore.isAdminUser());
+  if(!hasFsAdmin && window.__qxFirestore && window.__qxFirestore.refreshAdminStatus){
+    hasFsAdmin=await window.__qxFirestore.refreshAdminStatus();
+  }
   if(hasFsAdmin && !_admFsUnsub){
     _startAdminRealtimeListeners();
-  }
-  if(hasFsAdmin && !_qxAdminToken && window.__qxFirestore && window.__qxFirestore.getIdToken){
-    try{
-      var admIdTok=await window.__qxFirestore.getIdToken(false);
-      if(admIdTok){
-        var tokRes=await _qxApi('/api/auth/firebase','POST',{idToken:admIdTok,country:'BD',deviceId:(typeof _getDeviceId==='function'?_getDeviceId():'')},false,8000);
-        if(tokRes && tokRes.ok && tokRes.data && tokRes.data.adminToken && typeof _setQxAdminToken==='function'){
-          _setQxAdminToken(tokRes.data.adminToken);
-        }
-      }
-    }catch(_eAdmTok){}
-  }
-  if(_qxAdminToken){
-    try{
-      var snapRes=await _qxApi('/api/admin/snapshot','GET',null,true,10000);
-      if(snapRes.status===401){
-        authExpired=!hasFsAdmin;
-        _setQxAdminToken('');
-      }else if(snapRes.ok && snapRes.data && snapRes.data.ok){
-        syncedServer=true;
-        _admUsersMap=snapRes.data.users||{};
-        _admBalancesMap=snapRes.data.balances||{};
-        _admUsersDataMap=snapRes.data.usersData||{};
-        _admAllTransactions=Array.isArray(snapRes.data.transactions)?snapRes.data.transactions:[];
-        Object.keys(_admBalancesMap).forEach(function(k){
-          var b=_admBalancesMap[k], u=_admUsersMap[k];
-          if(b && u && u.email){
-            var effTs=Math.max(Number(b.liveBalUpdatedAt)||0, Number(b.adminCreditedAt)||0, Number(b.balanceUpdatedAt)||0);
-            _saveLocalUserBalance(u.email, b.liveBal, b.demoBal, effTs);
-            if(Number(b.adminCreditedAt||0)>0){
-              _markAdminLocalLiveBalance(u.email, b.liveBal, Number(b.adminCreditedAt), Number(b.liveBal)>0);
-            }
-          }
-        });
-      }
-    }catch(_eSrvSnap){}
   }
 
   var syncedCloud=false;
   var cloudErr='';
-  if(hasFsAdmin){
+  if(hasFsAdmin && window.__qxFirestore && window.__qxFirestore.fetchAdminSnapshot){
     try{
       var fsSnap=await window.__qxFirestore.fetchAdminSnapshot();
       if(fsSnap && fsSnap.ok){
-        syncedServer=true;
         syncedCloud=true;
         _admFsUsersMap=fsSnap.users||{};
         _admFsTransactions=Array.isArray(fsSnap.transactions)?fsSnap.transactions:[];
         if(fsSnap.settings && typeof sbApplyAdminSettings==='function') sbApplyAdminSettings(fsSnap.settings);
       }
     }catch(_eFsSnap){
-      var rawFsErr=String((_eFsSnap&&_eFsSnap.message)||_eFsSnap||'');
+      var rawFsErr=String((_eFsSnap&&(_eFsSnap.rawMessage||_eFsSnap.message))||_eFsSnap||'');
       try{ var parsedFsErr=JSON.parse(rawFsErr); if(parsedFsErr&&parsedFsErr.error) rawFsErr=String(parsedFsErr.error); }catch(_eJP){}
-      cloudErr=rawFsErr.slice(0,140);
-      console.warn('[ADM] firestore snapshot error:', rawFsErr);
-    }
-  }
-
-  if(fbDb && _fbRtdbAlive === true){
-    try{
-      var res=await _fbWithTimeout(Promise.all([
-        fbDb.ref('qx_users').get(),
-        fbDb.ref('qx_user_balances').get(),
-        fbDb.ref('qx_users_data').get(),
-        fbDb.ref('qx_all_transactions').get()
-      ]), 3000);
-      var fbU=(res[0]&&res[0].exists())?(res[0].val()||{}):{};
-      var fbB=(res[1]&&res[1].exists())?(res[1].val()||{}):{};
-      var fbD=(res[2]&&res[2].exists())?(res[2].val()||{}):{};
-      var tArr=[];
-      if(res[3]&&res[3].exists()) res[3].forEach(function(ch){ var v=ch.val(); if(v&&v.id) tArr.push(v); });
-      _admUsersMap=Object.assign({}, fbU, _admUsersMap);
-      _admBalancesMap=Object.assign({}, fbB, _admBalancesMap);
-      _admUsersDataMap=Object.assign({}, fbD, _admUsersDataMap);
-      if(tArr.length) _admAllTransactions=_admAllTransactions.concat(tArr);
-    }catch(e){
-      if(_fbIsTransportError(e)){ _fbRtdbAlive=false; fbEnabled=false; }
-      console.warn('[ADM] firebase sync error:',e&&e.message||e);
+      cloudErr=(_eFsSnap&&_eFsSnap.code ? _eFsSnap.code+': ' : '') + rawFsErr.slice(0,140);
+      console.error(_eFsSnap?.code || 'admin/snapshot-error', rawFsErr);
     }
   }
 
   _updateAdmFbButton();
   _updateAdminTabBadges();
   var admOpen=document.getElementById('adm')?.classList.contains('open');
-  if(authExpired && admOpen){
-    _stopAdminRealtimeListeners();
-    openAdmPass();
-    toast('Admin session expired — please log in again','down');
-    return;
-  }
   if(admOpen){
     if(showToast || _admActiveTab==='dashboard' || _admActiveTab==='transactions'){
       renderAdm(_admActiveTab);
@@ -12603,11 +12249,9 @@ async function admRefreshAllData(showToast){
     }
   }
   if(showToast){
-    if(cloudErr) toast('Cloud sync error: '+cloudErr, 'down');
-    else if(syncedCloud) toast('✓ Synced cloud & live data', 'up');
-    else if(syncedServer && !hasFsAdmin) toast('✓ Synced local server (Connect Google Admin for cross-device)', 'info');
-    else if(syncedServer) toast('✓ Synced live data', 'up');
-    else toast('Refreshed local data', 'info');
+    if(cloudErr) toast('Firestore sync error: '+cloudErr, 'down');
+    else if(syncedCloud) toast('✓ Synced live Firestore data', 'up');
+    else toast('Connect Google Admin (emarny62@gmail.com) to view live requests', 'info');
   }
 }
 
@@ -12651,6 +12295,9 @@ function admTab(tab, el){
   else{
     var target=document.querySelector('.adm-tab[data-adm-tab="'+tab+'"]');
     if(target) target.classList.add('on');
+  }
+  if(window.__qxFirestore && window.__qxFirestore.isAdminUser && window.__qxFirestore.isAdminUser() && !_admFsUnsub){
+    _startAdminRealtimeListeners();
   }
   renderAdm(tab);
 }
@@ -12910,7 +12557,7 @@ function renderAdm(tab){
   const isCloudAdmin=Boolean(window.__qxFirestore && window.__qxFirestore.isAdminUser && window.__qxFirestore.isAdminUser());
   const cloudBanner=isCloudAdmin?'':`
     <div style="background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.4);border-radius:10px;padding:10px 12px;margin-bottom:10px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
-      <div style="font-size:11px;color:#fcd34d;line-height:1.4"><b>☁️ Cloud Sync Disconnected</b><br><span style="color:#cbd5e1">Connect Admin Google (<b>emarny62@gmail.com</b>) to receive deposit requests from other devices.</span></div>
+      <div style="font-size:11px;color:#fcd34d;line-height:1.4"><b>☁️ Google Admin Sign-In Required</b><br><span style="color:#cbd5e1">Sign in with Admin Google (<b>emarny62@gmail.com</b>) to view &amp; approve live deposit requests.</span></div>
       <button class="a-btn blue" style="padding:6px 11px;font-size:11px;white-space:nowrap" onclick="connectAdminFirebase(false)">☁️ Connect Google Admin</button>
     </div>`;
   if(tab==='dashboard'){
@@ -13616,97 +13263,52 @@ async function txActionById(txId, status){
   creditAmt=Math.round(creditAmt*100)/100;
   var now=Date.now();
   var srvUpdatedBal=null;
-  var srvTurnover=null;
   var fsTurnover=null;
-  var srvDone=false;
   var fsDone=false;
   var fsLiveBal=NaN;
   var fsErrMsg='';
   var hasFsAdmin=Boolean(window.__qxFirestore && window.__qxFirestore.isAdminUser && window.__qxFirestore.isAdminUser());
   try{
-    if(!_qxAdminToken && !hasFsAdmin){
-      openAdmPass();
-      toast('Please log in to Admin Panel first','down');
+    if(!hasFsAdmin && window.__qxFirestore && window.__qxFirestore.refreshAdminStatus){
+      hasFsAdmin=await window.__qxFirestore.refreshAdminStatus();
+    }
+    if(!hasFsAdmin){
+      toast('Please connect Google Admin (emarny62@gmail.com) first to approve/reject requests.','down');
+      connectAdminFirebase(false);
       return;
     }
 
-    if(hasFsAdmin){
-      try{
-        var fsRes=await window.__qxFirestore.adminProcessTransaction(txId, status, '', tx.sourceCollection || undefined);
-        if(fsRes && fsRes.ok){
-          fsDone=true;
-          if(Number.isFinite(Number(fsRes.liveBal))) fsLiveBal=Number(fsRes.liveBal);
-          if(fsRes.tx && tp==='deposit'){
-            bonusAmt=Math.max(0, Number(fsRes.tx.bonusAmount ?? fsRes.tx.bonus_amount)||0);
-            creditAmt=Math.round((Number(fsRes.tx.creditedTotal ?? fsRes.tx.credited_total)||(amt+bonusAmt))*100)/100;
-          }
-          if(Number(fsRes.bonusTurnoverRequired)>0){
-            fsTurnover={
-              required:Number(fsRes.bonusTurnoverRequired)||0,
-              done:Number(fsRes.bonusTurnoverDone)||0,
-              startedAt:Number(fsRes.bonusTurnoverStartedAt)||now
-            };
-          }
-        }else if(fsRes && /already processed/i.test(String(fsRes.error||''))){
-          toast(fsRes.error,'info');
-          await admRefreshAllData(false);
-          return;
-        }else if(fsRes && fsRes.error){
-          fsErrMsg=String(fsRes.error);
-          console.warn('[ADM] Firestore adminProcessTransaction warning:', fsErrMsg);
-        }
-      }catch(_eFsProc){
-        fsErrMsg=String((_eFsProc && _eFsProc.message) || _eFsProc || 'Firestore admin update failed');
-        console.error('[ADM] Firestore adminProcessTransaction exception:', fsErrMsg);
+    var fsRes=await window.__qxFirestore.adminProcessTransaction(txId, status, '', tx.sourceCollection || undefined);
+    if(fsRes && fsRes.ok){
+      fsDone=true;
+      if(Number.isFinite(Number(fsRes.liveBal))) fsLiveBal=Number(fsRes.liveBal);
+      if(fsRes.tx && tp==='deposit'){
+        bonusAmt=Math.max(0, Number(fsRes.tx.bonusAmount ?? fsRes.tx.bonus_amount)||0);
+        creditAmt=Math.round((Number(fsRes.tx.creditedTotal ?? fsRes.tx.credited_total)||(amt+bonusAmt))*100)/100;
       }
+      if(Number(fsRes.bonusTurnoverRequired)>0){
+        fsTurnover={
+          required:Number(fsRes.bonusTurnoverRequired)||0,
+          done:Number(fsRes.bonusTurnoverDone)||0,
+          startedAt:Number(fsRes.bonusTurnoverStartedAt)||now
+        };
+      }
+    }else if(fsRes && /already processed/i.test(String(fsRes.error||''))){
+      toast(fsRes.error,'info');
+      await admRefreshAllData(false);
+      return;
+    }else if(fsRes && fsRes.error){
+      fsErrMsg=String(fsRes.error);
+      console.error('firestore/admin-process', fsErrMsg);
     }
 
-    if(_qxAdminToken){
-      var srvAct=await _qxApi('/api/admin/tx-action','POST',{txId:txId,status:status},true,12000);
-      if(srvAct.isJson && srvAct.status===404){
-        await _qxApi('/api/tx','POST',Object.assign({},tx,{
-          user_email:email||tx.user_email||tx.userEmail||'',
-          userEmail:email||tx.userEmail||tx.user_email||'',
-          bonus_amount:bonusAmt,
-          bonusAmount:bonusAmt,
-          credited_total:creditAmt,
-          creditedTotal:creditAmt
-        }),true,20000);
-        srvAct=await _qxApi('/api/admin/tx-action','POST',{txId:txId,status:status},true,12000);
-      }
-      if(srvAct.status===401){
-        _setQxAdminToken('');
-        if(!fsDone){
-          _stopAdminRealtimeListeners();
-          openAdmPass();
-          toast('Admin session expired — please log in again','down');
-          return;
-        }
-      }else if(srvAct.ok && srvAct.data && srvAct.data.ok){
-        srvDone=true;
-        srvUpdatedBal=srvAct.data.balance||null;
-        srvTurnover=srvAct.data.turnover||null;
-        if(srvAct.data.tx && tp==='deposit'){
-          bonusAmt=Math.max(0, Number(srvAct.data.tx.bonus_amount ?? srvAct.data.tx.bonusAmount)||0);
-          creditAmt=Math.round((Number(srvAct.data.tx.credited_total ?? srvAct.data.tx.creditedTotal)||(amt+bonusAmt))*100)/100;
-        }
-      }else if(srvAct.isJson && srvAct.status===409 && !fsDone){
-        toast((srvAct.data&&srvAct.data.error)||'Request already processed','info');
-        await admRefreshAllData(false);
-        return;
-      }else if(!fsDone && srvAct.status!==0 && !srvAct.unreachable && !(srvAct.status>=502 && !srvAct.isJson)){
-        toast((srvAct.data&&srvAct.data.error)||'Could not update request on server','down');
-        return;
-      }
-    }
-
-    if(!fsDone && !srvDone){
-      console.error('[ADM] txActionById failed:', fsErrMsg || 'No database confirmation');
-      toast(fsErrMsg || 'Could not verify request update. Please retry.','down');
+    if(!fsDone){
+      console.error('[ADM] txActionById failed:', fsErrMsg || 'Firestore update did not complete');
+      toast(fsErrMsg || 'Could not update request in Firestore. Please retry.','down');
       return;
     }
 
-    var effectiveTurnover=fsTurnover||srvTurnover||((status==='approved'&&tp==='deposit'&&!alreadyHadDepForUser&&bonusAmt>0)?{required:500,done:0,startedAt:now}:null);
+    var effectiveTurnover=fsTurnover||((status==='approved'&&tp==='deposit'&&!alreadyHadDepForUser&&bonusAmt>0)?{required:500,done:0,startedAt:now}:null);
 
     if(fbDb && _fbRtdbAlive === true){
       try{
@@ -13924,15 +13526,18 @@ async function txActionById(txId, status){
         }
       }
     });
-    if(status==='approved' && tp==='deposit') toast('✓ Deposit accepted: +$'+creditAmt.toFixed(2),'up');
+    if(status==='approved' && tp==='deposit'){
+      var balNote = Number.isFinite(fsLiveBal) ? ' (Balance: $'+fsLiveBal.toFixed(2)+')' : '';
+      toast('✓ Deposit accepted: +$'+creditAmt.toFixed(2)+balNote,'up');
+    }
     else if(status==='rejected' && tp==='withdrawal') toast('✗ Withdrawal rejected','info');
     else if(status==='approved') toast('✓ Withdrawal accepted ($'+amt.toFixed(2)+')','up');
     else toast('✗ Request rejected','info');
     await admRefreshAllData(false);
     if(document.getElementById('adm')?.classList.contains('open')) renderAdm(_admActiveTab);
   }catch(e){
-    console.error('[ADM] txActionById error:', e);
-    toast('Action failed: '+(e&&e.message||'Error'),'down');
+    console.error(e?.code || 'admin/tx-action', e?.rawMessage || e?.message || e);
+    toast('Action failed: '+(e?.code ? e.code+': ' : '')+(e?.rawMessage||e?.message||'Error'),'down');
   }finally{
     delete _admTxBusy[txId];
     try{ if(document.getElementById('adm')?.classList.contains('open') && _admActiveTab==='transactions') renderAdm('transactions'); }catch(_eUnlockUi){}
@@ -14654,9 +14259,8 @@ function _attachFirestoreUserListeners(email){
         if(!isBlk && typeof closeBlockedAccountModal==='function') closeBlockedAccountModal();
       }
       var docTs=Number(uDoc.updatedAtMs)||Number(uDoc.createdAtMs)||0;
-      var localTs=Math.max(Number(STORE.liveBalUpdatedAt)||0, Number(STORE.balanceUpdatedAt)||0);
       var srvLive=Number(uDoc.liveBal);
-      if(Number.isFinite(srvLive) && (uDoc.hadDeposit || docTs>localTs) && Math.abs(srvLive-Number(S.bals.live||0))>0.001){
+      if(Number.isFinite(srvLive) && Math.abs(srvLive-Number(S.bals.live||0))>0.001){
         S.bals.live=srvLive;
         STORE.liveBal=srvLive;
         if(docTs) STORE.liveBalUpdatedAt=docTs;
@@ -14767,64 +14371,39 @@ async function loginWithGoogle(){
       return;
     }
     var gRefCode=_cleanReferralCode((document.getElementById('reg-promo')||{}).value||'')||(typeof _getPendingReferralCode==='function'?_getPendingReferralCode():'');
-    var gRes=await bridge.signInWithGoogle({ refCode: gRefCode });
+    var gRes=await bridge.signInWithGoogle({ refCode: gRefCode }, _getRememberLogin());
     if(!gRes || !gRes.user){
       if(typeof setAuthStatus==='function') setAuthStatus(errEl, '');
       return;
     }
     var regCountry=(document.getElementById('reg-country')||{}).value||'BD';
-    var idTok=await bridge.getIdToken(true);
-    var srvRes=await _qxApi('/api/auth/firebase','POST',{
-      idToken:idTok,
-      country:regCountry,
-      referralCode:gRefCode,
-      deviceId:(typeof _getDeviceId==='function'?_getDeviceId():'')
-    },false,12000);
-    if(srvRes && srvRes.status===403 && srvRes.data && srvRes.data.removed){
-      _activateDeviceRemovalLock(gRes.user.email||'', srvRes.data);
-      return;
-    }
-    if(srvRes && srvRes.isJson && srvRes.status>=400 && srvRes.status<500 && srvRes.data && srvRes.data.error){
-      showAuthErrorTemporarily(errEl, srvRes.data.error);
-      return;
-    }
     try{ localStorage.removeItem('qx_pending_ref_code'); }catch(_eClrG){}
-    var email=normalizeLoginEmail((srvRes&&srvRes.data&&srvRes.data.email)||gRes.user.email||'');
+    var email=normalizeLoginEmail(gRes.user.email||'');
     if(!email){
       showAuthErrorTemporarily(errEl, 'Could not read email from Google account.');
       return;
     }
-    if(srvRes && srvRes.ok && srvRes.data){
-      if(srvRes.data.token && typeof _setQxUserToken==='function') _setQxUserToken(srvRes.data.token);
-      if(srvRes.data.isAdmin && srvRes.data.adminToken && typeof _setQxAdminToken==='function'){
-        _setQxAdminToken(srvRes.data.adminToken);
-      }
-    }
     var uDoc=gRes.userDoc||{};
     if(uDoc.removed===true || uDoc.status==='removed'){
+      await bridge.signOut().catch(function(){});
       _activateDeviceRemovalLock(email, uDoc);
       return;
     }
     var fsTs=Number(uDoc.updatedAtMs)||Number(uDoc.createdAtMs)||0;
-    var srvTs=Math.max(Number(srvRes&&srvRes.data&&srvRes.data.liveBalUpdatedAt)||0, Number(srvRes&&srvRes.data&&srvRes.data.balanceUpdatedAt)||0);
-    var gLive=(Number.isFinite(Number(uDoc.liveBal)) && (fsTs>=srvTs || Number(uDoc.liveBal)>0 && Number(srvRes?.data?.liveBal||0)===0))
-      ? Number(uDoc.liveBal)
-      : (Number(srvRes&&srvRes.data&&srvRes.data.liveBal)||0);
-    var gDemo=Number.isFinite(Number(uDoc.demoBal))
-      ? Number(uDoc.demoBal)
-      : (Number.isFinite(Number(srvRes&&srvRes.data&&srvRes.data.demoBal))?Number(srvRes.data.demoBal):10000);
-    var gUid=uDoc.userId||(srvRes&&srvRes.data&&srvRes.data.userId)||uniqueUserId();
-    var gRef=uDoc.referralCode||(srvRes&&srvRes.data&&srvRes.data.referralCode)||'';
-    var gBlocked=Boolean(uDoc.blocked || uDoc.banned || uDoc.status==='banned' || (srvRes&&srvRes.data&&srvRes.data.blocked));
+    var srvTs=0;
+    var gLive=Number.isFinite(Number(uDoc.liveBal)) ? Number(uDoc.liveBal) : 0;
+    var gDemo=Number.isFinite(Number(uDoc.demoBal)) ? Number(uDoc.demoBal) : 10000;
+    var gUid=uDoc.userId||uniqueUserId();
+    var gRef=uDoc.referralCode||'';
+    var gBlocked=Boolean(uDoc.blocked || uDoc.banned || uDoc.status==='banned');
 
-    var gHadDep=Boolean(uDoc.hadDeposit || (srvRes&&srvRes.data&&srvRes.data.hadDeposit));
-    var gTurnReq=Math.max(Number(uDoc.bonusTurnoverRequired)||0, Number(srvRes&&srvRes.data&&srvRes.data.bonusTurnoverRequired)||0);
-    var gTurnDone=Math.max(Number(uDoc.bonusTurnoverDone)||0, Number(srvRes&&srvRes.data&&srvRes.data.bonusTurnoverDone)||0);
-    var gTurnStart=Math.max(Number(uDoc.bonusTurnoverStartedAt)||0, Number(srvRes&&srvRes.data&&srvRes.data.bonusTurnoverStartedAt)||0);
+    var gHadDep=Boolean(uDoc.hadDeposit);
+    var gTurnReq=Number(uDoc.bonusTurnoverRequired)||0;
+    var gTurnDone=Number(uDoc.bonusTurnoverDone)||0;
+    var gTurnStart=Number(uDoc.bonusTurnoverStartedAt)||0;
     var users=getUsers().filter(function(u){ return normalizeLoginEmail(u.email)!==email; });
     users.push({
       email:email,
-      passHash:'',
       userId:gUid,
       liveBal:gLive,
       demoBal:gDemo,
@@ -14855,19 +14434,21 @@ async function loginWithGoogle(){
     STORE.liveBal=gLive; STORE.demoBal=gDemo;
     STORE.liveBalUpdatedAt=effTs;
     STORE.currentUserEmail=email;
+    STORE.loggedIn=email;
     STORE.blocked=gBlocked;
     if(typeof setAuthStatus==='function') setAuthStatus(errEl, '');
     afterLogin(email);
     _attachFirestoreUserListeners(email);
     _updateAdmFbButton();
   }catch(e){
+    console.error(e?.code || 'auth/google-error', e?.message || e);
     var code=String((e&&e.code)||'');
     if(code==='auth/popup-closed-by-user' || code==='auth/cancelled-popup-request'){
       if(typeof setAuthStatus==='function') setAuthStatus(errEl, '');
     }else if(code==='auth/popup-blocked'){
       showAuthErrorTemporarily(errEl, 'Popup was blocked. Allow popups to continue with Google.');
     }else{
-      showAuthErrorTemporarily(errEl, (e&&e.message)||'Google Sign-In failed. Please try again.');
+      showAuthErrorTemporarily(errEl, _formatFirebaseAuthError(e, 'Google Sign-In failed. Please try again.'));
     }
   }finally{
     _googleAuthBusy=false;
@@ -14877,33 +14458,40 @@ async function loginWithGoogle(){
 (function _initFirestoreAuthBridge(){
   function bind(bridge){
     if(!bridge || !bridge.onAuthChange) return;
-    bridge.onAuthChange(function(user, isAdmin){
+    bridge.onAuthChange(async function(user, isAdmin){
       _updateAdmFbButton();
+      if(typeof _syncPaymentAuthButtons==='function') _syncPaymentAuthButtons();
       if(user){
-        var curEmail=normalizeLoginEmail(STORE.currentUserEmail||STORE.loggedIn||'');
+        if(_loginBusy || _registerBusy || _googleAuthBusy) return;
         var fsUserEmail=normalizeLoginEmail(user.email||'');
-        if(fsUserEmail && (!_qxUserToken || (curEmail && curEmail===fsUserEmail))){
-          _ensureUserServerSession(curEmail||fsUserEmail, false).then(function(){
-            if(curEmail && fsUserEmail===curEmail){
-              setTimeout(function(){ _flushUnsyncedLocalTransactions(curEmail).catch(function(){}); }, 250);
+        if(fsUserEmail){
+          var curEmail=normalizeLoginEmail(STORE.currentUserEmail||STORE.loggedIn||'');
+          if(!document.getElementById('main')?.classList.contains('active') || curEmail!==fsUserEmail){
+            try{
+              var uDoc = bridge.ensureUserDoc ? await bridge.ensureUserDoc(user) : null;
+              if(uDoc && (uDoc.removed===true || uDoc.status==='removed')){
+                await bridge.signOut().catch(function(){});
+                _activateDeviceRemovalLock(fsUserEmail, uDoc);
+                return;
+              }
+              if(uDoc){
+                STORE.userId=uDoc.userId||STORE.userId||'';
+                if(STORE.userId) S.adm.userId=STORE.userId;
+                STORE.liveBal=Number(uDoc.liveBal)||0;
+                STORE.demoBal=Number.isFinite(Number(uDoc.demoBal))?Number(uDoc.demoBal):10000;
+                if(uDoc.referralCode) STORE.referralCode=uDoc.referralCode;
+              }
+              STORE.currentUserEmail=fsUserEmail;
+              STORE.loggedIn=fsUserEmail;
+              S.adm.email=fsUserEmail;
+              afterLogin(fsUserEmail);
+            }catch(syncErr){
+              console.error(syncErr?.code || 'auth/bootstrap-error', syncErr?.message || syncErr);
             }
-          }).catch(function(){});
-        }
-        if(curEmail && fsUserEmail===curEmail){
-          _attachFirestoreUserListeners(curEmail);
-          setTimeout(function(){ _flushUnsyncedLocalTransactions(curEmail).catch(function(){}); }, 250);
+          }
+          _attachFirestoreUserListeners(fsUserEmail);
         }
         if(isAdmin){
-          if(!_qxAdminToken && bridge.getIdToken){
-            bridge.getIdToken(false).then(function(tok){
-              if(!tok) return;
-              return _qxApi('/api/auth/firebase','POST',{idToken:tok,country:'BD',deviceId:(typeof _getDeviceId==='function'?_getDeviceId():'')},false,8000);
-            }).then(function(res){
-              if(res && res.ok && res.data && res.data.adminToken && typeof _setQxAdminToken==='function'){
-                _setQxAdminToken(res.data.adminToken);
-              }
-            }).catch(function(){});
-          }
           if(document.getElementById('adm')?.classList.contains('open')){
             _startAdminRealtimeListeners();
             admRefreshAllData(false);
@@ -14911,6 +14499,11 @@ async function loginWithGoogle(){
         }
       }else{
         _stopFirestoreUserListeners();
+        STORE.loggedIn='';
+        STORE.currentUserEmail='';
+        if(document.getElementById('main')?.classList.contains('active')){
+          _redirectToAuthWithToast('');
+        }
       }
     });
   }
@@ -15656,10 +15249,14 @@ async function _syncUserFromServer(email){
 function _startUserSyncPolling(email){
   if(_userSyncPollTimer){ clearInterval(_userSyncPollTimer); _userSyncPollTimer=null; }
   if(!email) return;
+  if(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser()){
+    return;
+  }
   _userSyncPollTimer=setInterval(function(){
     var activeMe=normalizeLoginEmail(STORE.currentUserEmail||STORE.loggedIn||'');
     if(!activeMe) return;
     if(document.getElementById('adm')?.classList.contains('open')) return;
+    if(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser()) return;
     _syncUserFromServer(activeMe).catch(function(){});
   }, 3000);
 }
@@ -16508,116 +16105,79 @@ function sbPush(){
 // ── GLOBAL TRANSACTIONS ──
 async function sbSaveTxGlobal(tx){
   if(!tx || !tx.id) return false;
-  var email = normalizeLoginEmail(tx.userEmail || tx.user_email || tx.email || STORE.currentUserEmail || STORE.loggedIn || S.adm.email || '');
+  var bridge = typeof _waitForQxFirestoreAuthReady==='function' ? await _waitForQxFirestoreAuthReady(8000) : window.__qxFirestore;
+  if(bridge && bridge.waitForAuthReady) await bridge.waitForAuthReady();
+  var fsUser = (bridge && bridge.getCurrentUser) ? bridge.getCurrentUser() : null;
+  if(!fsUser || !fsUser.uid){
+    tx._serverRejectedError = 'AUTH_REQUIRED:Please sign in to submit payment requests.';
+    return false;
+  }
+  var email = normalizeLoginEmail(fsUser.email || tx.userEmail || tx.user_email || tx.email || STORE.currentUserEmail || STORE.loggedIn || S.adm.email || '');
   var createdAt=Number(tx.createdAt)||Date.now();
   var createdIso=tx.created_at || new Date(createdAt).toISOString();
+  var txidClean = String(tx.transactionId || tx.txid || '').slice(0,100);
+  var proofClean = String(tx.proofUrl || tx.proofImage || '');
   var row = {
-    id: tx.id, historyId: tx.historyId||tx.history_id||_makePaymentHistoryId(tx.id||Date.now()), user_email: email, userEmail: email, user_id: tx.userId || tx.user_id || STORE.userId || S.adm.userId || '', userId: tx.userId || tx.user_id || STORE.userId || S.adm.userId || '',
+    id: tx.id, uid: fsUser.uid, historyId: tx.historyId||tx.history_id||_makePaymentHistoryId(tx.id||Date.now()), user_email: email, userEmail: email, user_id: tx.userId || tx.user_id || STORE.userId || S.adm.userId || '', userId: tx.userId || tx.user_id || STORE.userId || S.adm.userId || '',
     type: tx.type, method: tx.method||'', methodId:tx.methodId||'', amount: parseFloat(tx.amount)||0,
-    txid: (tx.txid||'').slice(0,80), account: tx.type==='deposit'?'live':(tx.account||'').slice(0,60),
+    txid: txidClean, transactionId: txidClean, account: tx.type==='deposit'?'live':(tx.account||'').slice(0,120),
     accountLabel: tx.type==='deposit'?'Live Account':(tx.accountLabel||''),
     firstName: tx.firstName||'', lastName: tx.lastName||'',
-    currency: tx.currency||'USD', status: tx.status||'pending',
+    currency: tx.currency||'USD', status: 'pending',
     bonus_amount: parseFloat(tx.bonus_amount??tx.bonusAmount)||0, bonusAmount: parseFloat(tx.bonus_amount??tx.bonusAmount)||0,
     bonus_code: tx.bonus_code||'', bonus_name: tx.bonus_name||'',
     bonus_mode: tx.bonus_mode||'', bonus_value: parseFloat(tx.bonus_value)||0,
     credited_total: parseFloat(tx.credited_total??tx.creditedTotal)||0, creditedTotal: parseFloat(tx.credited_total??tx.creditedTotal)||0,
-    proofImage: tx.proofImage||'',
+    proofImage: proofClean, proofUrl: proofClean,
     remark: tx.remark||'', _srvSynced: false, _fsSynced: false, time:tx.time||'', created_at: createdIso, createdAt:createdAt
   };
   delete tx._serverRejectedError;
   delete tx._srvError;
   delete tx._fsError;
   delete tx._srvUnreachable;
-  _saveGlobalLocalTx(row);
-  var srvSaved = false;
   var fsSaved = false;
-  var rtdbSaved = false;
   var latestRowPatch = {};
 
-  var srvTask = (async function(){
-    try{
-      if(email) await _ensureUserServerSession(email, false);
-      var postRes=await _qxApi('/api/tx','POST',row,false,20000);
-      if((postRes.status===401 || postRes.status===403) && email){
-        var okSessTx=await _ensureUserServerSession(email, true);
-        if(okSessTx) postRes=await _qxApi('/api/tx','POST',row,false,20000);
-      }
-      if((postRes.status===401 || postRes.status===403) && _qxAdminToken){
-        postRes=await _qxApi('/api/tx','POST',row,true,20000);
-      }
-      if(postRes.ok && postRes.data && postRes.data.ok){
-        srvSaved = true;
-        delete tx._srvError;
-        delete tx._srvUnreachable;
-        if(postRes.data.tx) latestRowPatch = Object.assign(latestRowPatch, postRes.data.tx);
-        if(postRes.data.balance && email){
-          _saveLocalUserBalance(email, postRes.data.balance.liveBal, postRes.data.balance.demoBal, postRes.data.balance.balanceUpdatedAt);
-        }
-      }else if((postRes.status === 400 || postRes.status === 429) && postRes.isJson && postRes.data && postRes.data.error){
-        tx._serverRejectedError = String(postRes.data.error);
-        if(postRes.data.turnover && typeof S!=='undefined' && S){
-          S.bonusTurnoverRequired = Number(postRes.data.turnover.required)||S.bonusTurnoverRequired||0;
-          S.bonusTurnoverDone = Number(postRes.data.turnover.done)||S.bonusTurnoverDone||0;
-          S.bonusTurnoverStartedAt = Number(postRes.data.turnover.startedAt)||S.bonusTurnoverStartedAt||0;
-        }
-      }else if(postRes.unreachable || (!postRes.isJson && (postRes.status === 0 || postRes.status === 404 || postRes.status === 405 || postRes.status >= 500))){
-        tx._srvUnreachable = true;
-        console.warn('[TX] backend API unavailable on this origin:', { path: '/api/tx', status: postRes.status, error: postRes.error || '' });
-      }else{
-        tx._srvError = String((postRes.isJson && postRes.data && postRes.data.error) || postRes.error || ('Server error (' + (postRes.status || 0) + ')')).slice(0, 140);
-      }
-    }catch(_eSrvTx){
-      tx._srvUnreachable = true;
-      console.error('[TX] server save error:', _eSrvTx);
+  try{
+    var fsTx = (String(row.type||'').toLowerCase()==='withdrawal' && bridge.submitWithdrawal)
+      ? await bridge.submitWithdrawal(row)
+      : (bridge.submitDeposit ? await bridge.submitDeposit(row) : await bridge.submitTransaction(row));
+    if(fsTx && fsTx.id){
+      fsSaved = true;
+      delete tx._fsError;
+      latestRowPatch = Object.assign(latestRowPatch, fsTx);
     }
-  })();
-
-  var fsTask = (async function(){
-    try{
-      var bridge = typeof _waitForQxFirestoreAuthReady==='function' ? await _waitForQxFirestoreAuthReady(8000) : window.__qxFirestore;
-      if(bridge && bridge.getCurrentUser && bridge.getCurrentUser()){
-        var fsTx = (String(row.type||'').toLowerCase()==='withdrawal' && bridge.submitWithdrawal)
-          ? await bridge.submitWithdrawal(row)
-          : (bridge.submitDeposit ? await bridge.submitDeposit(row) : await bridge.submitTransaction(row));
-        if(fsTx && fsTx.id){
-          fsSaved = true;
-          delete tx._fsError;
-          latestRowPatch = Object.assign(latestRowPatch, fsTx);
-        }
+  }catch(_eFsTx){
+    var errCode = String((_eFsTx && _eFsTx.code) || '');
+    var fsMsg = String((_eFsTx && (_eFsTx.rawMessage || _eFsTx.message)) || _eFsTx || '');
+    console.error(errCode || 'firestore/tx-submit-error', fsMsg, _eFsTx);
+    if(/^(TURNOVER_LOCKED|COOLDOWN|LIMIT|VALIDATION|INSUFFICIENT_BALANCE|AUTH_REQUIRED):/.test(fsMsg)){
+      tx._serverRejectedError = fsMsg.replace(/^(TURNOVER_LOCKED|COOLDOWN|LIMIT|VALIDATION|INSUFFICIENT_BALANCE|AUTH_REQUIRED):/,'');
+    }else{
+      var readableFsErr = fsMsg;
+      try{
+        var parsedErr = JSON.parse(String((_eFsTx && _eFsTx.message) || ''));
+        if(parsedErr && parsedErr.error) readableFsErr = String(parsedErr.error);
+      }catch(_eParseFsErr){}
+      if(errCode && readableFsErr.indexOf(errCode)<0){
+        readableFsErr = errCode + ': ' + readableFsErr;
       }
-    }catch(_eFsTx){
-      var fsMsg = String((_eFsTx&&_eFsTx.message)||_eFsTx||'');
-      if(/^(TURNOVER_LOCKED|COOLDOWN|LIMIT|VALIDATION|INSUFFICIENT_BALANCE|AUTH_REQUIRED):/.test(fsMsg)){
-        tx._serverRejectedError = fsMsg.replace(/^(TURNOVER_LOCKED|COOLDOWN|LIMIT|VALIDATION|INSUFFICIENT_BALANCE|AUTH_REQUIRED):/,'');
-      }else{
-        var readableFsErr = fsMsg;
-        try{
-          var parsedErr = JSON.parse(fsMsg);
-          if(parsedErr && parsedErr.error) readableFsErr = String(parsedErr.error);
-        }catch(_eParseFsErr){}
-        tx._fsError = readableFsErr.slice(0, 140);
-        console.error('[TX] firestore save error:', _eFsTx);
-      }
+      tx._fsError = readableFsErr.slice(0, 180);
     }
-  })();
+  }
 
-  await Promise.all([srvTask, fsTask]);
-
-  if(tx._serverRejectedError && !srvSaved && !fsSaved){
+  if(!fsSaved){
+    if(!tx._serverRejectedError && !tx._fsError){
+      tx._fsError = 'Could not save request to Firestore.';
+    }
     return false;
   }
-  if(fsSaved && tx._serverRejectedError){
-    console.warn('[TX] Ignoring stale server rejection because Firestore saved transaction:', tx._serverRejectedError);
-    delete tx._serverRejectedError;
-  }
-  if(fsSaved){
-    delete tx._srvError;
-    delete tx._srvUnreachable;
-  }
 
-  tx._srvSynced = srvSaved;
-  tx._fsSynced = fsSaved;
+  delete tx._serverRejectedError;
+  delete tx._srvError;
+  delete tx._srvUnreachable;
+  tx._srvSynced = true;
+  tx._fsSynced = true;
   if(latestRowPatch.bonus_amount!==undefined || latestRowPatch.bonusAmount!==undefined){
     var normBonus=Number(latestRowPatch.bonus_amount ?? latestRowPatch.bonusAmount)||0;
     tx.bonus_amount=normBonus; tx.bonusAmount=normBonus;
@@ -16626,32 +16186,10 @@ async function sbSaveTxGlobal(tx){
     var normCred=Number(latestRowPatch.credited_total ?? latestRowPatch.creditedTotal)||0;
     tx.credited_total=normCred; tx.creditedTotal=normCred;
   }
-  if(srvSaved || fsSaved){
-    var localMerged = Object.assign({}, row, latestRowPatch, { _srvSynced: srvSaved, _fsSynced: fsSaved });
-    if(fsSaved) delete localMerged._fsError;
-    _saveGlobalLocalTx(localMerged);
-  }
-
-  if(fbDb && _fbRtdbAlive === true){
-    try{
-      await _fbWithTimeout(Promise.all([
-        fbDb.ref('qx_all_transactions/'+tx.id).set(row),
-        email ? fbDb.ref('qx_user_transactions/'+uKey(email)+'/'+tx.id).set(row) : Promise.resolve()
-      ]), 3500);
-      rtdbSaved = true;
-      console.log('[TX] ✅ Saved:', tx.id);
-    }catch(e){
-      if(_fbIsTransportError(e)){ _fbRtdbAlive=false; fbEnabled=false; }
-      console.warn('[TX] save error:', e && e.message || e);
-    }
-  }
-  if(!srvSaved && !fsSaved && !rtdbSaved && tx._srvUnreachable && !tx._srvError && !tx._fsError){
-    var hasCurFsUser = Boolean(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser());
-    tx._srvError = hasCurFsUser
-      ? 'Cloud connection interrupted. Please check your internet and try again.'
-      : 'Please sign in with Google (or use the main app link) so your request syncs to Admin.';
-  }
-  return srvSaved || fsSaved || rtdbSaved;
+  var localMerged = Object.assign({}, row, latestRowPatch, { _srvSynced: true, _fsSynced: true });
+  delete localMerged._fsError;
+  _saveGlobalLocalTx(localMerged);
+  return true;
 }
 
 // ── AUTH FIREBASE INTEGRATION ──

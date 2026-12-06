@@ -96,6 +96,14 @@
         "bonusTurnoverStartedAt": {
           "type": "number"
         },
+        "lastDepositRequestAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "lastWithdrawalRequestAt": {
+          "type": "string",
+          "format": "date-time"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -151,9 +159,11 @@
         "bonusMode": { "type": "string", "maxLength": 16 },
         "bonusValue": { "type": "number" },
         "txid": { "type": "string", "maxLength": 100 },
+        "transactionId": { "type": "string", "maxLength": 100 },
         "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
         "remark": { "type": "string", "maxLength": 250 },
         "proofImage": { "type": "string", "maxLength": 600000 },
+        "proofUrl": { "type": "string", "maxLength": 600000 },
         "reviewedBy": { "type": "string", "maxLength": 120 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -161,7 +171,7 @@
       "required": [
         "id", "historyId", "uid", "userEmail", "userId", "type", "method", "methodId",
         "amount", "bonusAmount", "creditedTotal", "bonusCode", "bonusName", "bonusMode",
-        "bonusValue", "txid", "status", "remark", "proofImage", "reviewedBy", "createdAt", "updatedAt"
+        "bonusValue", "txid", "transactionId", "status", "remark", "proofImage", "proofUrl", "reviewedBy", "createdAt", "updatedAt"
       ]
     },
     "WithdrawalRequest": {

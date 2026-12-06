@@ -99,4 +99,20 @@ export const dirtyDozenPayloads = [
     payload: { status: 'win', pnl: 95 },
     expected: 'PERMISSION_DENIED',
   },
+  {
+    name: '13. Deposit create without atomic 30s cooldown stamp on user doc',
+    auth: { uid: 'user_a', token: { email: 'a@example.com', email_verified: false } },
+    op: 'create',
+    path: 'deposits/dep_cooldown_bypass',
+    payload: { id: 'dep_cooldown_bypass', uid: 'user_a', status: 'pending', amount: 25, transactionId: 'TX999' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '14. Claim referral bonus below $10 minimum threshold',
+    auth: { uid: 'user_a', token: { email: 'a@example.com', email_verified: false } },
+    op: 'update',
+    path: 'users/user_a',
+    payload: { liveBal: 6, referralBonusPending: 0, referralBonusEarned: 6 },
+    expected: 'PERMISSION_DENIED',
+  },
 ];

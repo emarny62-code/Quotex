@@ -38,10 +38,10 @@ service cloud.firestore {
     }
 
     function isAdmin() {
-      return isVerifiedSignedIn() && (
-        request.auth.token.email == 'emarny62@gmail.com' ||
+      return isSignedIn() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
         request.auth.token.admin == true ||
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        (isVerifiedSignedIn() && request.auth.token.email == 'emarny62@gmail.com')
       );
     }
 
@@ -95,6 +95,7 @@ service cloud.firestore {
         'referralCode', 'referredBy', 'referredByEmail',
         'referralCount', 'qualifyingReferralCount', 'referralBonusPending', 'referralBonusEarned',
         'bonusTurnoverRequired', 'bonusTurnoverDone', 'bonusTurnoverStartedAt',
+        'lastDepositRequestAt', 'lastWithdrawalRequestAt',
         'createdAt', 'updatedAt'
       ])
       && isValidId(data.uid)
@@ -123,6 +124,8 @@ service cloud.firestore {
       && (!('bonusTurnoverRequired' in data) || (data.bonusTurnoverRequired is number && data.bonusTurnoverRequired >= 0 && data.bonusTurnoverRequired <= 1000000))
       && (!('bonusTurnoverDone' in data) || (data.bonusTurnoverDone is number && data.bonusTurnoverDone >= 0 && data.bonusTurnoverDone <= 100000000))
       && (!('bonusTurnoverStartedAt' in data) || (data.bonusTurnoverStartedAt is number && data.bonusTurnoverStartedAt >= 0))
+      && (!('lastDepositRequestAt' in data) || data.lastDepositRequestAt is timestamp)
+      && (!('lastWithdrawalRequestAt' in data) || data.lastWithdrawalRequestAt is timestamp)
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
     }
@@ -136,7 +139,7 @@ service cloud.firestore {
       ]) && data.keys().hasOnly([
         'id', 'historyId', 'uid', 'userEmail', 'userId', 'type', 'method', 'methodId',
         'amount', 'bonusAmount', 'creditedTotal', 'bonusCode', 'bonusName', 'bonusMode', 'bonusValue',
-        'txid', 'account', 'accountLabel', 'status', 'remark', 'proofImage', 'reviewedBy',
+        'txid', 'transactionId', 'account', 'accountLabel', 'status', 'remark', 'proofImage', 'proofUrl', 'reviewedBy',
         'createdAt', 'updatedAt'
       ])
       && isValidId(data.id)
@@ -155,11 +158,13 @@ service cloud.firestore {
       && data.bonusMode is string && data.bonusMode.size() <= 16
       && data.bonusValue is number && data.bonusValue >= 0 && data.bonusValue <= 1000
       && data.txid is string && data.txid.size() >= 1 && data.txid.size() <= 100
+      && (!('transactionId' in data) || (data.transactionId is string && data.transactionId.size() >= 1 && data.transactionId.size() <= 100))
       && (!('account' in data) || (data.account is string && data.account.size() <= 64))
       && (!('accountLabel' in data) || (data.accountLabel is string && data.accountLabel.size() <= 80))
       && data.status is string && data.status.size() <= 16 && data.status in ['pending', 'approved', 'rejected']
       && data.remark is string && data.remark.size() <= 250
       && data.proofImage is string && data.proofImage.size() <= 600000
+      && (!('proofUrl' in data) || (data.proofUrl is string && data.proofUrl.size() <= 600000))
       && data.reviewedBy is string && data.reviewedBy.size() <= 120
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
@@ -365,6 +370,8 @@ service cloud.firestore {
         && userRefBonusPending(incoming()) == 0
         && userRefBonusEarned(incoming()) == 0
         && userReferredBy(incoming()) != request.auth.uid
+        && !('lastDepositRequestAt' in incoming())
+        && !('lastWithdrawalRequestAt' in incoming())
         && incoming().verified == false
         && incoming().selfieVerified == false
         && incoming().status == 'active'
@@ -375,37 +382,88 @@ service cloud.firestore {
         && incoming().updatedAt == request.time;
       allow update: if isSignedIn()
         && isValidId(userId)
-        && isValidUserDoc(incoming())
         && incoming().uid == existing().uid
-        && incoming().email == existing().email
-        && incoming().createdAt == existing().createdAt
+        && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
         && incoming().updatedAt == request.time
+        && incoming().email is string && incoming().email.size() >= 3 && incoming().email.size() <= 160
+        && incoming().liveBal is number && incoming().liveBal >= 0 && incoming().liveBal <= 100000000
+        && incoming().demoBal is number && incoming().demoBal >= 0 && incoming().demoBal <= 100000000
         && (
-          isAdmin() || (
+          (
+            isAdmin()
+            && (!('nickname' in incoming()) || (incoming().nickname is string && incoming().nickname.size() <= 40))
+            && (!('country' in incoming()) || (incoming().country is string && incoming().country.size() <= 12))
+            && (!('countryCode' in incoming()) || (incoming().countryCode is string && incoming().countryCode.size() <= 12))
+            && (!('hadDeposit' in incoming()) || incoming().hadDeposit is bool)
+            && (!('verified' in incoming()) || incoming().verified is bool)
+            && (!('selfieVerified' in incoming()) || incoming().selfieVerified is bool)
+            && (!('status' in incoming()) || (incoming().status is string && incoming().status.size() <= 16 && incoming().status in ['active', 'banned', 'removed']))
+            && (!('blocked' in incoming()) || incoming().blocked is bool)
+            && (!('banned' in incoming()) || incoming().banned is bool)
+            && (!('removed' in incoming()) || incoming().removed is bool)
+            && (!('referralBonusPending' in incoming()) || (incoming().referralBonusPending is number && incoming().referralBonusPending >= 0 && incoming().referralBonusPending <= 1000000))
+            && (!('referralBonusEarned' in incoming()) || (incoming().referralBonusEarned is number && incoming().referralBonusEarned >= 0 && incoming().referralBonusEarned <= 1000000))
+            && (!('referralCount' in incoming()) || (incoming().referralCount is number && incoming().referralCount >= 0 && incoming().referralCount <= 1000000))
+            && (!('qualifyingReferralCount' in incoming()) || (incoming().qualifyingReferralCount is number && incoming().qualifyingReferralCount >= 0 && incoming().qualifyingReferralCount <= 1000000))
+            && (!('bonusTurnoverRequired' in incoming()) || (incoming().bonusTurnoverRequired is number && incoming().bonusTurnoverRequired >= 0 && incoming().bonusTurnoverRequired <= 1000000))
+            && (!('bonusTurnoverDone' in incoming()) || (incoming().bonusTurnoverDone is number && incoming().bonusTurnoverDone >= 0 && incoming().bonusTurnoverDone <= 100000000))
+            && (!('bonusTurnoverStartedAt' in incoming()) || (incoming().bonusTurnoverStartedAt is number && incoming().bonusTurnoverStartedAt >= 0))
+          ) || (
             isOwner(userId)
-            && existing().removed == false
+            && (!('removed' in existing()) || existing().removed == false)
+            && incoming().email == existing().email
             && userRole(incoming()) == userRole(existing())
-            && incoming().status == existing().status
-            && incoming().blocked == existing().blocked
-            && incoming().banned == existing().banned
-            && incoming().removed == existing().removed
-            && incoming().hadDeposit == existing().hadDeposit
-            && incoming().liveBal == existing().liveBal
+            && (!('status' in existing()) || incoming().status == existing().status)
+            && (!('blocked' in existing()) || incoming().blocked == existing().blocked)
+            && (!('banned' in existing()) || incoming().banned == existing().banned)
+            && (!('removed' in existing()) || incoming().removed == existing().removed)
+            && (!('hadDeposit' in existing()) || incoming().hadDeposit == existing().hadDeposit)
             && userTurnoverReq(incoming()) == userTurnoverReq(existing())
             && userTurnoverStart(incoming()) == userTurnoverStart(existing())
             && userTurnoverDone(incoming()) == userTurnoverDone(existing())
-            && incoming().verified == existing().verified
-            && incoming().selfieVerified == existing().selfieVerified
-            && incoming().userId == existing().userId
-            && incoming().referralCode == existing().referralCode
+            && (!('verified' in existing()) || incoming().verified == existing().verified)
+            && (!('selfieVerified' in existing()) || incoming().selfieVerified == existing().selfieVerified)
+            && (!('userId' in existing()) || incoming().userId == existing().userId)
+            && (!('referralCode' in existing()) || incoming().referralCode == existing().referralCode)
             && userReferredBy(incoming()) == userReferredBy(existing())
-            && incoming().referredByEmail == existing().referredByEmail
+            && (!('referredByEmail' in existing()) || incoming().referredByEmail == existing().referredByEmail)
             && userReferralCount(incoming()) == userReferralCount(existing())
             && userQualReferralCount(incoming()) == userQualReferralCount(existing())
-            && userRefBonusPending(incoming()) == userRefBonusPending(existing())
-            && userRefBonusEarned(incoming()) == userRefBonusEarned(existing())
-            && incoming().demoBal >= 0 && incoming().demoBal <= 1000000
-            && incoming().diff(existing()).affectedKeys().hasOnly(['nickname', 'country', 'countryCode', 'demoBal', 'updatedAt'])
+            && (
+              (
+                incoming().liveBal == existing().liveBal
+                && userRefBonusPending(incoming()) == userRefBonusPending(existing())
+                && userRefBonusEarned(incoming()) == userRefBonusEarned(existing())
+                && incoming().demoBal >= 0 && incoming().demoBal <= 1000000
+                && (!('nickname' in incoming()) || (incoming().nickname is string && incoming().nickname.size() <= 40))
+                && (!('country' in incoming()) || (incoming().country is string && incoming().country.size() <= 12))
+                && (!('countryCode' in incoming()) || (incoming().countryCode is string && incoming().countryCode.size() <= 12))
+                && incoming().diff(existing()).affectedKeys().hasOnly(['nickname', 'country', 'countryCode', 'demoBal', 'updatedAt'])
+              ) || (
+                incoming().liveBal == existing().liveBal
+                && incoming().demoBal == existing().demoBal
+                && userRefBonusPending(incoming()) == userRefBonusPending(existing())
+                && userRefBonusEarned(incoming()) == userRefBonusEarned(existing())
+                && (
+                  (
+                    incoming().diff(existing()).affectedKeys().hasOnly(['lastDepositRequestAt', 'updatedAt'])
+                    && incoming().lastDepositRequestAt == request.time
+                  ) || (
+                    incoming().diff(existing()).affectedKeys().hasOnly(['lastWithdrawalRequestAt', 'updatedAt'])
+                    && incoming().lastWithdrawalRequestAt == request.time
+                  )
+                )
+              ) || (
+                incoming().demoBal == existing().demoBal
+                && userRefBonusPending(existing()) >= 10
+                && userRefBonusPending(incoming()) == 0
+                && incoming().liveBal >= existing().liveBal + userRefBonusPending(existing()) - 0.001
+                && incoming().liveBal <= existing().liveBal + userRefBonusPending(existing()) + 0.001
+                && userRefBonusEarned(incoming()) >= userRefBonusEarned(existing()) + userRefBonusPending(existing()) - 0.001
+                && userRefBonusEarned(incoming()) <= userRefBonusEarned(existing()) + userRefBonusPending(existing()) + 0.001
+                && incoming().diff(existing()).affectedKeys().hasOnly(['liveBal', 'referralBonusPending', 'referralBonusEarned', 'updatedAt'])
+              )
+            )
           )
         );
       allow delete: if isAdmin() && isValidId(userId);
@@ -420,24 +478,40 @@ service cloud.firestore {
         && isValidDepositDoc(incoming())
         && incoming().uid == request.auth.uid
         && incoming().id == depositId
+        && 'transactionId' in incoming()
+        && incoming().transactionId == incoming().txid
         && incoming().status == 'pending'
         && incoming().reviewedBy == ''
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && exists(/databases/$(database)/documents/users/$(request.auth.uid))
         && (
-          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.hadDeposit == false ||
+          !('lastDepositRequestAt' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data) ||
+          !(get(/databases/$(database)/documents/users/$(request.auth.uid)).data.lastDepositRequestAt is timestamp) ||
+          request.time >= get(/databases/$(database)/documents/users/$(request.auth.uid)).data.lastDepositRequestAt + duration.value(30, 's')
+        )
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.lastDepositRequestAt == request.time
+        && (
+          !('hadDeposit' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data) ||
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.hadDeposit != true ||
           (incoming().bonusAmount == 0 && incoming().bonusValue == 0 && incoming().creditedTotal == incoming().amount)
         );
       allow update: if isAdmin()
         && isValidId(depositId)
-        && isValidDepositDoc(incoming())
         && existing().status == 'pending'
-        && incoming().status in ['approved', 'rejected']
+        && incoming().status is string && incoming().status.size() <= 16 && incoming().status in ['approved', 'rejected']
+        && (!('remark' in incoming()) || (incoming().remark is string && incoming().remark.size() <= 250))
+        && (!('reviewedBy' in incoming()) || (incoming().reviewedBy is string && incoming().reviewedBy.size() <= 120))
+        && (!('bonusAmount' in incoming()) || (incoming().bonusAmount is number && incoming().bonusAmount >= 0 && incoming().bonusAmount <= 10000000))
+        && (!('creditedTotal' in incoming()) || (incoming().creditedTotal is number && incoming().creditedTotal >= 0 && incoming().creditedTotal <= 20000000))
+        && (!('bonusCode' in incoming()) || (incoming().bonusCode is string && incoming().bonusCode.size() <= 64))
+        && (!('bonusName' in incoming()) || (incoming().bonusName is string && incoming().bonusName.size() <= 80))
+        && (!('bonusMode' in incoming()) || (incoming().bonusMode is string && incoming().bonusMode.size() <= 16))
+        && (!('bonusValue' in incoming()) || (incoming().bonusValue is number && incoming().bonusValue >= 0 && incoming().bonusValue <= 1000))
         && incoming().uid == existing().uid
-        && incoming().id == existing().id
+        && (!('id' in existing()) || incoming().id == existing().id)
         && incoming().amount == existing().amount
-        && incoming().createdAt == existing().createdAt
+        && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly([
           'status', 'remark', 'reviewedBy',
@@ -461,17 +535,24 @@ service cloud.firestore {
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && (
+          !('lastWithdrawalRequestAt' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data) ||
+          !(get(/databases/$(database)/documents/users/$(request.auth.uid)).data.lastWithdrawalRequestAt is timestamp) ||
+          request.time >= get(/databases/$(database)/documents/users/$(request.auth.uid)).data.lastWithdrawalRequestAt + duration.value(30, 's')
+        )
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.lastWithdrawalRequestAt == request.time
         && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.liveBal >= incoming().amount
         && userTurnoverDone(get(/databases/$(database)/documents/users/$(request.auth.uid)).data) >= userTurnoverReq(get(/databases/$(database)/documents/users/$(request.auth.uid)).data);
       allow update: if isAdmin()
         && isValidId(withdrawalId)
-        && isValidWithdrawalDoc(incoming())
         && existing().status == 'pending'
-        && incoming().status in ['approved', 'rejected']
+        && incoming().status is string && incoming().status.size() <= 16 && incoming().status in ['approved', 'rejected']
+        && (!('remark' in incoming()) || (incoming().remark is string && incoming().remark.size() <= 250))
+        && (!('reviewedBy' in incoming()) || (incoming().reviewedBy is string && incoming().reviewedBy.size() <= 120))
         && incoming().uid == existing().uid
-        && incoming().id == existing().id
+        && (!('id' in existing()) || incoming().id == existing().id)
         && incoming().amount == existing().amount
-        && incoming().createdAt == existing().createdAt
+        && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'remark', 'reviewedBy', 'updatedAt']);
       allow delete: if isAdmin() && isValidId(withdrawalId);
@@ -481,11 +562,26 @@ service cloud.firestore {
     match /transactions/{txId} {
       allow get: if isSignedIn() && isValidId(txId) && (existing().uid == request.auth.uid || isAdmin());
       allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
-      allow create: if isAdmin()
+      allow create: if isSignedIn()
         && isValidId(txId)
-        && (isValidLedgerEntryDoc(incoming()) || isValidTransactionDoc(incoming()))
         && incoming().id == txId
-        && incoming().createdAt == request.time;
+        && incoming().createdAt == request.time
+        && (
+          (
+            isAdmin()
+            && (isValidLedgerEntryDoc(incoming()) || isValidTransactionDoc(incoming()))
+          ) || (
+            isOwner(incoming().uid)
+            && isValidLedgerEntryDoc(incoming())
+            && incoming().type == 'referral_bonus'
+            && (!('status' in incoming()) || incoming().status == 'approved')
+            && userRefBonusPending(get(/databases/$(database)/documents/users/$(request.auth.uid)).data) >= 10
+            && userRefBonusPending(getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data) == 0
+            && incoming().amount == userRefBonusPending(get(/databases/$(database)/documents/users/$(request.auth.uid)).data)
+            && incoming().balanceAfter >= incoming().balanceBefore + incoming().amount - 0.001
+            && incoming().balanceAfter <= incoming().balanceBefore + incoming().amount + 0.001
+          )
+        );
       allow update: if isAdmin()
         && isValidId(txId)
         && isValidTransactionDoc(incoming())

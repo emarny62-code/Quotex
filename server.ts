@@ -1248,8 +1248,8 @@ async function startServer(): Promise<void> {
       };
       const fbUser = lookupData?.users?.[0];
       const email = normalizeEmail(fbUser?.email || '');
-      if (!fbUser || !email || !isValidEmail(email) || fbUser.emailVerified !== true) {
-        res.status(401).json({ ok: false, error: 'Verified Google account required.' });
+      if (!fbUser || !email || !isValidEmail(email)) {
+        res.status(401).json({ ok: false, error: 'Valid Firebase account required.' });
         return;
       }
 
@@ -1425,7 +1425,7 @@ async function startServer(): Promise<void> {
       const userToken = signSession({ role: 'user', email, key });
       setSessionCookie(res, req, 'qx_sess', userToken);
 
-      const isAdmin = email === FIREBASE_ADMIN_EMAIL;
+      const isAdmin = Boolean(fbUser.emailVerified === true && email === FIREBASE_ADMIN_EMAIL);
       let adminToken = '';
       if (isAdmin) {
         adminToken = signSession({ role: 'admin', email });
@@ -1522,8 +1522,11 @@ async function startServer(): Promise<void> {
       return;
     }
     const pending = Math.round((Number(user.referralBonusPending) || 0) * 100) / 100;
-    if (pending <= 0) {
-      res.status(400).json({ ok: false, error: 'No pending referral bonus available to claim.' });
+    if (pending < 10) {
+      res.status(400).json({
+        ok: false,
+        error: `Minimum $10.00 pending referral bonus required to claim (current $${pending.toFixed(2)}).`,
+      });
       return;
     }
     const now = Date.now();
@@ -1800,17 +1803,31 @@ async function startServer(): Promise<void> {
     res.json({ ok: true, tx: record, balance: db.balances[userKey] || null });
   });
 
-  app.post('/api/admin/tx-action', requireAdmin, (req: AuthedRequest, res: Response) => {
-    const txId = String(req.body?.txId || '').trim();
-    const status = String(req.body?.status || '').toLowerCase();
+  function handleAdminTxAction(
+    req: AuthedRequest,
+    res: Response,
+    forcedStatus?: 'approved' | 'rejected',
+    expectedType?: 'deposit' | 'withdrawal',
+  ): void {
+    const txId = String(req.body?.txId || req.body?.id || req.body?.depositId || req.body?.withdrawalId || '').trim();
+    const status = forcedStatus || String(req.body?.status || '').toLowerCase();
     if (!txId || !SAFE_TX_ID_RE.test(txId) || (status !== 'approved' && status !== 'rejected')) {
       res.status(400).json({ ok: false, error: 'Invalid transaction action.' });
       return;
     }
 
-    const tx = db.transactions[txId] || db.deposits[txId] || db.withdrawals[txId];
+    const tx =
+      (expectedType === 'deposit' ? db.deposits[txId] : expectedType === 'withdrawal' ? db.withdrawals[txId] : undefined) ||
+      db.transactions[txId] ||
+      db.deposits[txId] ||
+      db.withdrawals[txId];
     if (!tx) {
       res.status(404).json({ ok: false, error: 'Transaction not found.' });
+      return;
+    }
+    const txType = String(tx.type || 'deposit').toLowerCase();
+    if (expectedType && txType !== expectedType) {
+      res.status(400).json({ ok: false, error: `Expected ${expectedType} request, received ${txType}.` });
       return;
     }
 
@@ -1823,7 +1840,7 @@ async function startServer(): Promise<void> {
     const now = Date.now();
     const email = normalizeEmail(tx.user_email || tx.userEmail || '');
     const key = email ? makeUserKey(email) : '';
-    const tp = String(tx.type || 'deposit').toLowerCase();
+    const tp = txType;
     const amt = Math.round(Math.max(0, Number(tx.amount) || 0) * 100) / 100;
     const rawBonusAmt = Math.round(Math.max(0, Number(tx.bonus_amount ?? tx.bonusAmount) || 0) * 100) / 100;
     const alreadyHadDeposit = key ? hasUserApprovedDeposit(key) : false;
@@ -2006,6 +2023,22 @@ async function startServer(): Promise<void> {
       balance: key ? db.balances[key] || null : null,
       turnover: key ? getUserTurnoverState(key) : null,
     });
+  }
+
+  app.post('/api/admin/tx-action', requireAdmin, (req: AuthedRequest, res: Response) => {
+    handleAdminTxAction(req, res);
+  });
+  app.post('/api/deposits/approve', requireAdmin, (req: AuthedRequest, res: Response) => {
+    handleAdminTxAction(req, res, 'approved', 'deposit');
+  });
+  app.post('/api/deposits/reject', requireAdmin, (req: AuthedRequest, res: Response) => {
+    handleAdminTxAction(req, res, 'rejected', 'deposit');
+  });
+  app.post('/api/withdrawals/approve', requireAdmin, (req: AuthedRequest, res: Response) => {
+    handleAdminTxAction(req, res, 'approved', 'withdrawal');
+  });
+  app.post('/api/withdrawals/reject', requireAdmin, (req: AuthedRequest, res: Response) => {
+    handleAdminTxAction(req, res, 'rejected', 'withdrawal');
   });
 
   app.post('/api/admin/user-action', requireAdmin, (req: AuthedRequest, res: Response) => {
