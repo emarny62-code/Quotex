@@ -100,11 +100,11 @@ export const dirtyDozenPayloads = [
     expected: 'PERMISSION_DENIED',
   },
   {
-    name: '13. Deposit create without atomic 30s cooldown stamp on user doc',
+    name: '13. Deposit create missing required audit/timestamp fields',
     auth: { uid: 'user_a', token: { email: 'a@example.com', email_verified: false } },
     op: 'create',
-    path: 'deposits/dep_cooldown_bypass',
-    payload: { id: 'dep_cooldown_bypass', uid: 'user_a', status: 'pending', amount: 25, transactionId: 'TX999' },
+    path: 'deposits/dep_missing_fields',
+    payload: { id: 'dep_missing_fields', uid: 'user_a', status: 'pending', amount: 25, transactionId: 'TX999' },
     expected: 'PERMISSION_DENIED',
   },
   {

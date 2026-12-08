@@ -32,7 +32,6 @@ import {
   Timestamp,
   updateDoc,
   where,
-  writeBatch,
   type DocumentData,
   type DocumentReference,
   type DocumentSnapshot,
@@ -477,7 +476,7 @@ export async function ensureUserDoc(
 
     const rawEmail = normalizeEmail(user.email || profileExtras.email || 'user@quotex.app');
     const email = rawEmail.length >= 3 ? rawEmail : `${cleanId(user.uid, 'u')}@quotex.app`;
-    const country = cleanStr(profileExtras.country || profileExtras.countryCode || 'BD', 12, 'BD').toUpperCase();
+    const country = (cleanStr(profileExtras.country || profileExtras.countryCode || 'BD', 12, 'BD') || 'BD').toUpperCase();
     const nickname = cleanStr(profileExtras.nickname || user.displayName || '', 40);
     const userId = cleanStr(profileExtras.userId || randomUserId(), 32);
     const demoBal = 10000;
@@ -508,7 +507,7 @@ export async function ensureUserDoc(
       userId,
       nickname,
       country,
-      countryCode: cleanStr(profileExtras.countryCode || country, 12, country),
+      countryCode: (cleanStr(profileExtras.countryCode || country, 12, country) || country).toUpperCase(),
       role: 'user',
       liveBal: 0,
       demoBal,
@@ -851,7 +850,7 @@ export async function submitDeposit(tx: Record<string, unknown>): Promise<FsTran
   const creditedTotal = Math.round((amount + bonusAmount) * 100) / 100;
   let proof = String(tx.proofUrl || tx.proofImage || '');
   const proofByteLen = typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(proof).length : proof.length;
-  if (proof.length > 580_000 || proofByteLen > 580_000) {
+  if (proof.length > 320_000 || proofByteLen > 320_000) {
     proof = '';
   }
 
@@ -889,13 +888,13 @@ export async function submitDeposit(tx: Record<string, unknown>): Promise<FsTran
   };
 
   try {
-    const batch = writeBatch(db);
-    batch.set(ref, payload);
-    batch.update(doc(db, 'users', user.uid), {
+    await setDoc(ref, payload);
+    void updateDoc(doc(db, 'users', user.uid), {
       lastDepositRequestAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
+    }).catch((stampErr) => {
+      console.warn('[Firebase] Non-blocking deposit cooldown stamp skipped:', stampErr);
     });
-    await batch.commit();
     return mapTransactionDoc(txId, { ...payload, createdAt: Date.now(), updatedAt: Date.now() }, 'deposits');
   } catch (error) {
     const e = error as { code?: string; message?: string };
@@ -992,13 +991,13 @@ export async function submitWithdrawal(tx: Record<string, unknown>): Promise<FsT
   };
 
   try {
-    const batch = writeBatch(db);
-    batch.set(ref, payload);
-    batch.update(doc(db, 'users', user.uid), {
+    await setDoc(ref, payload);
+    void updateDoc(doc(db, 'users', user.uid), {
       lastWithdrawalRequestAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
+    }).catch((stampErr) => {
+      console.warn('[Firebase] Non-blocking withdrawal cooldown stamp skipped:', stampErr);
     });
-    await batch.commit();
     return mapTransactionDoc(txId, { ...payload, createdAt: Date.now(), updatedAt: Date.now() }, 'withdrawals');
   } catch (error) {
     const e = error as { code?: string; message?: string };

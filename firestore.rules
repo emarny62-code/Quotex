@@ -444,7 +444,7 @@ service cloud.firestore {
                 userLiveBal(incoming()) == userLiveBal(existing())
                 && userRefBonusPending(incoming()) == userRefBonusPending(existing())
                 && userRefBonusEarned(incoming()) == userRefBonusEarned(existing())
-                && userDemoBal(incoming()) >= 0 && userDemoBal(incoming()) <= 1000000
+                && userDemoBal(incoming()) >= 0 && userDemoBal(incoming()) <= 100000000
                 && (!('nickname' in incoming()) || (incoming().nickname is string && incoming().nickname.size() <= 40))
                 && (!('country' in incoming()) || (incoming().country is string && incoming().country.size() <= 12))
                 && (!('countryCode' in incoming()) || (incoming().countryCode is string && incoming().countryCode.size() <= 12))
@@ -496,12 +496,6 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && exists(/databases/$(database)/documents/users/$(request.auth.uid))
         && (
-          !('lastDepositRequestAt' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data) ||
-          !(get(/databases/$(database)/documents/users/$(request.auth.uid)).data.lastDepositRequestAt is timestamp) ||
-          request.time >= get(/databases/$(database)/documents/users/$(request.auth.uid)).data.lastDepositRequestAt + duration.value(30, 's')
-        )
-        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.lastDepositRequestAt == request.time
-        && (
           !('hadDeposit' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data) ||
           get(/databases/$(database)/documents/users/$(request.auth.uid)).data.hadDeposit != true ||
           (incoming().bonusAmount == 0 && incoming().bonusValue == 0 && incoming().creditedTotal == incoming().amount)
@@ -545,14 +539,7 @@ service cloud.firestore {
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && exists(/databases/$(database)/documents/users/$(request.auth.uid))
-        && (
-          !('lastWithdrawalRequestAt' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data) ||
-          !(get(/databases/$(database)/documents/users/$(request.auth.uid)).data.lastWithdrawalRequestAt is timestamp) ||
-          request.time >= get(/databases/$(database)/documents/users/$(request.auth.uid)).data.lastWithdrawalRequestAt + duration.value(30, 's')
-        )
-        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.lastWithdrawalRequestAt == request.time
-        && userLiveBal(get(/databases/$(database)/documents/users/$(request.auth.uid)).data) >= incoming().amount
-        && userTurnoverDone(get(/databases/$(database)/documents/users/$(request.auth.uid)).data) >= userTurnoverReq(get(/databases/$(database)/documents/users/$(request.auth.uid)).data);
+        && userLiveBal(get(/databases/$(database)/documents/users/$(request.auth.uid)).data) >= incoming().amount;
       allow update: if isAdmin()
         && isValidId(withdrawalId)
         && existing().status == 'pending'

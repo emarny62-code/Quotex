@@ -8313,11 +8313,11 @@ async function submitDeposit(methodId,methodName){
   };
   if(file){
     try{
-      var attempts=[[720,0.72],[560,0.58],[420,0.46],[320,0.36]];
+      var attempts=[[640,0.68],[480,0.52],[360,0.42],[280,0.32]];
       var compressed='';
       for(var ai=0; ai<attempts.length; ai++){
         var cand=await _admCompressQrFile(file, attempts[ai][0], attempts[ai][1]);
-        if(cand && cand.length<=450000){ compressed=cand; break; }
+        if(cand && cand.length<=280000){ compressed=cand; break; }
       }
       finish(compressed);
     }catch(_compressErr){
@@ -16173,7 +16173,10 @@ async function sbSaveTxGlobal(tx){
       var readableFsErr = fsMsg;
       try{
         var parsedErr = JSON.parse(String((_eFsTx && _eFsTx.message) || ''));
-        if(parsedErr && parsedErr.error) readableFsErr = String(parsedErr.error);
+        if(parsedErr && parsedErr.error){
+          readableFsErr = String(parsedErr.error);
+          if(parsedErr.path) console.error('[FS_PATH]', parsedErr.path, parsedErr);
+        }
       }catch(_eParseFsErr){}
       if(errCode && readableFsErr.indexOf(errCode)<0){
         readableFsErr = errCode + ': ' + readableFsErr;
