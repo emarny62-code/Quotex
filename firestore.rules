@@ -81,6 +81,14 @@ service cloud.firestore {
       return 'referralBonusEarned' in d ? d.referralBonusEarned : 0;
     }
 
+    function userLiveBal(d) {
+      return 'liveBal' in d ? d.liveBal : 0;
+    }
+
+    function userDemoBal(d) {
+      return 'demoBal' in d ? d.demoBal : 10000;
+    }
+
     // ── Entity Validation Blueprints ──
     function isValidUserDoc(data) {
       return data.keys().hasAll([
@@ -384,12 +392,12 @@ service cloud.firestore {
         && incoming().updatedAt == request.time;
       allow update: if isSignedIn()
         && isValidId(userId)
-        && incoming().uid == existing().uid
+        && ((!('uid' in existing()) && (!('uid' in incoming()) || incoming().uid == userId)) || ('uid' in existing() && incoming().uid == existing().uid))
         && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
         && incoming().updatedAt == request.time
-        && incoming().email is string && incoming().email.size() >= 3 && incoming().email.size() <= 160
-        && incoming().liveBal is number && incoming().liveBal >= 0 && incoming().liveBal <= 100000000
-        && incoming().demoBal is number && incoming().demoBal >= 0 && incoming().demoBal <= 100000000
+        && (!('email' in incoming()) || ('email' in existing() && incoming().email == existing().email) || (incoming().email is string && incoming().email.size() >= 3 && incoming().email.size() <= 160))
+        && (!('liveBal' in incoming()) || ('liveBal' in existing() && incoming().liveBal == existing().liveBal) || (incoming().liveBal is number && incoming().liveBal >= 0 && incoming().liveBal <= 100000000))
+        && (!('demoBal' in incoming()) || ('demoBal' in existing() && incoming().demoBal == existing().demoBal) || (incoming().demoBal is number && incoming().demoBal >= 0 && incoming().demoBal <= 100000000))
         && (
           (
             isAdmin()
@@ -413,7 +421,7 @@ service cloud.firestore {
           ) || (
             isOwner(userId)
             && (!('removed' in existing()) || existing().removed == false)
-            && incoming().email == existing().email
+            && (!('email' in existing()) || incoming().email == existing().email)
             && userRole(incoming()) == userRole(existing())
             && (!('status' in existing()) || incoming().status == existing().status)
             && (!('blocked' in existing()) || incoming().blocked == existing().blocked)
@@ -433,17 +441,17 @@ service cloud.firestore {
             && userQualReferralCount(incoming()) == userQualReferralCount(existing())
             && (
               (
-                incoming().liveBal == existing().liveBal
+                userLiveBal(incoming()) == userLiveBal(existing())
                 && userRefBonusPending(incoming()) == userRefBonusPending(existing())
                 && userRefBonusEarned(incoming()) == userRefBonusEarned(existing())
-                && incoming().demoBal >= 0 && incoming().demoBal <= 1000000
+                && userDemoBal(incoming()) >= 0 && userDemoBal(incoming()) <= 1000000
                 && (!('nickname' in incoming()) || (incoming().nickname is string && incoming().nickname.size() <= 40))
                 && (!('country' in incoming()) || (incoming().country is string && incoming().country.size() <= 12))
                 && (!('countryCode' in incoming()) || (incoming().countryCode is string && incoming().countryCode.size() <= 12))
                 && incoming().diff(existing()).affectedKeys().hasOnly(['nickname', 'country', 'countryCode', 'demoBal', 'updatedAt'])
               ) || (
-                incoming().liveBal == existing().liveBal
-                && incoming().demoBal == existing().demoBal
+                userLiveBal(incoming()) == userLiveBal(existing())
+                && userDemoBal(incoming()) == userDemoBal(existing())
                 && userRefBonusPending(incoming()) == userRefBonusPending(existing())
                 && userRefBonusEarned(incoming()) == userRefBonusEarned(existing())
                 && (
@@ -456,11 +464,11 @@ service cloud.firestore {
                   )
                 )
               ) || (
-                incoming().demoBal == existing().demoBal
+                userDemoBal(incoming()) == userDemoBal(existing())
                 && userRefBonusPending(existing()) >= 10
                 && userRefBonusPending(incoming()) == 0
-                && incoming().liveBal >= existing().liveBal + userRefBonusPending(existing()) - 0.001
-                && incoming().liveBal <= existing().liveBal + userRefBonusPending(existing()) + 0.001
+                && userLiveBal(incoming()) >= userLiveBal(existing()) + userRefBonusPending(existing()) - 0.001
+                && userLiveBal(incoming()) <= userLiveBal(existing()) + userRefBonusPending(existing()) + 0.001
                 && userRefBonusEarned(incoming()) >= userRefBonusEarned(existing()) + userRefBonusPending(existing()) - 0.001
                 && userRefBonusEarned(incoming()) <= userRefBonusEarned(existing()) + userRefBonusPending(existing()) + 0.001
                 && incoming().diff(existing()).affectedKeys().hasOnly(['liveBal', 'referralBonusPending', 'referralBonusEarned', 'updatedAt'])
@@ -543,7 +551,7 @@ service cloud.firestore {
           request.time >= get(/databases/$(database)/documents/users/$(request.auth.uid)).data.lastWithdrawalRequestAt + duration.value(30, 's')
         )
         && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.lastWithdrawalRequestAt == request.time
-        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.liveBal >= incoming().amount
+        && userLiveBal(get(/databases/$(database)/documents/users/$(request.auth.uid)).data) >= incoming().amount
         && userTurnoverDone(get(/databases/$(database)/documents/users/$(request.auth.uid)).data) >= userTurnoverReq(get(/databases/$(database)/documents/users/$(request.auth.uid)).data);
       allow update: if isAdmin()
         && isValidId(withdrawalId)
@@ -639,15 +647,22 @@ service cloud.firestore {
       allow list: if isSignedIn() && (resource.data.referrerUid == request.auth.uid || resource.data.referredUid == request.auth.uid || isAdmin());
       allow create: if isSignedIn()
         && isValidId(referralId)
-        && referralId == request.auth.uid
         && isValidReferralDoc(incoming())
-        && incoming().referredUid == request.auth.uid
-        && incoming().referrerUid != request.auth.uid
-        && incoming().bonusPaid == false
-        && incoming().bonusAmount == 0
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && exists(/databases/$(database)/documents/users/$(incoming().referrerUid));
+        && (
+          (
+            isAdmin()
+            && incoming().referredUid == referralId
+          ) || (
+            referralId == request.auth.uid
+            && incoming().referredUid == request.auth.uid
+            && incoming().referrerUid != request.auth.uid
+            && incoming().bonusPaid == false
+            && incoming().bonusAmount == 0
+            && exists(/databases/$(database)/documents/users/$(incoming().referrerUid))
+          )
+        );
       allow update: if isAdmin()
         && isValidId(referralId)
         && isValidReferralDoc(incoming())

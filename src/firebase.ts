@@ -1354,11 +1354,12 @@ export async function adminProcessTransaction(
               updatedAt: serverTimestamp(),
             });
           } else if (referralRef) {
+            const rawRefCode = cleanStr(String(rrData.referralCode || ''), 16);
             transaction.set(referralRef, {
               referrerUid: referrerRef.id,
               referredUid: targetUid,
               referredEmail: cleanStr(String(uData?.email || ''), 160),
-              referralCode: cleanStr(String(rrData.referralCode || ''), 16),
+              referralCode: rawRefCode.length >= 6 ? rawRefCode : 'REF000',
               bonusPaid: true,
               bonusAmount: 2,
               qualifyingDepositId: txId,
