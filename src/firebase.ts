@@ -42,11 +42,6 @@ import {
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
 
-const envApiBaseUrl = String(import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '');
-if (typeof window !== 'undefined' && envApiBaseUrl) {
-  window.__QX_API_BASE_URL__ = envApiBaseUrl;
-}
-
 const app = initializeApp(firebaseConfig);
 export const db = initializeFirestore(
   app,
@@ -2300,7 +2295,6 @@ const bridge: QxFirestoreBridge = {
 declare global {
   interface Window {
     __qxFirestore?: QxFirestoreBridge;
-    __QX_API_BASE_URL__?: string;
   }
 }
 

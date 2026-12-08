@@ -744,10 +744,7 @@ function _isAdminLoginIdentifier(rawUser){
   return u === 'limonabc123' || u === 'admin' || u === 'limonabc123@gmail.com';
 }
 function _getApiUrl(path){
-  var p = String(path || '');
-  var base = String(window.__QX_API_BASE_URL__ || '').trim().replace(/\/+$/, '');
-  if(base && p.charAt(0) === '/') return base + p;
-  return p;
+  return String(path || '');
 }
 async function _qxApi(path, method, body, useAdminToken, timeoutMs){
   if(typeof fetch !== 'function') return { ok: false, status: 0, isJson: false, unreachable: true, error: 'NO_FETCH' };
@@ -760,11 +757,10 @@ async function _qxApi(path, method, body, useAdminToken, timeoutMs){
     if(body !== undefined && body !== null) headers['Content-Type'] = 'application/json';
     var tok = useAdminToken ? _qxAdminToken : _qxUserToken;
     if(tok) headers['Authorization'] = 'Bearer ' + tok;
-    var hasExternalBase = Boolean(String(window.__QX_API_BASE_URL__ || '').trim());
     var res = await fetch(targetUrl, {
       method: method || 'GET',
       headers: headers,
-      credentials: hasExternalBase ? 'include' : 'same-origin',
+      credentials: 'same-origin',
       cache: 'no-store',
       body: (body !== undefined && body !== null) ? JSON.stringify(body) : undefined,
       signal: ctrl ? ctrl.signal : undefined
@@ -777,7 +773,9 @@ async function _qxApi(path, method, body, useAdminToken, timeoutMs){
     return { ok: res.ok && isJson && data.ok !== false, status: res.status, isJson: isJson, unreachable: unreachable, data: data || {} };
   }catch(err){
     clearTimeout(tid);
-    console.error(err?.code || 'api/network-error', err?.message || err, targetUrl);
+    if(!(err && err.name === 'AbortError')){
+      console.warn('[API]', (err && err.message) || err, targetUrl);
+    }
     return { ok: false, status: 0, isJson: false, unreachable: true, error: (err && err.message) || 'NETWORK_ERROR' };
   }
 }
@@ -1551,7 +1549,8 @@ function _flushStateBeforeUnload(){
     var nowMs=Date.now();
     if(nowMs - _qxLastUnloadSyncAt < 150) return;
     _qxLastUnloadSyncAt = nowMs;
-    if(_qxUserToken && typeof fetch==='function' && typeof uKey==='function'){
+    var _hasFsAuthUnload = Boolean(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser());
+    if(_qxUserToken && !_hasFsAuthUnload && typeof fetch==='function' && typeof uKey==='function'){
       var syncBody={
         liveBal: Number(S.bals.live)||0,
         demoBal: Number.isFinite(Number(S.bals.demo)) ? Number(S.bals.demo) : 10000,
@@ -6408,7 +6407,7 @@ function cancelTrade(tradeId){
         }).catch(function(e){console.warn('[TRADE] authoritative cancel refund:',e&&e.message||e);});
     }
   }
-  if(tradeAcc==='live'){
+  if(tradeAcc==='live' && _qxUserToken){
     _qxApi('/api/trade/live','POST',{action:'cancel',tradeId:String(tr.id),refundAmount:refund,email:_cancelEmail},false)
       .then(function(r){
         if(r&&r.ok&&r.data&&Number.isFinite(Number(r.data.liveBal))){
@@ -6416,7 +6415,7 @@ function cancelTrade(tradeId){
           try{ updateBal(); saveS(); }catch(_eUb){}
         }
       })
-      .catch(function(e){ console.error('[TRADE] cancel server sync error:', e); });
+      .catch(function(e){ console.warn('[TRADE] cancel server sync error:', e); });
   }
   if(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser()){
     window.__qxFirestore.saveTrade(tr).catch(function(e){ console.error('[TRADE] Firestore saveTrade on cancel error:', e); });
@@ -7325,7 +7324,7 @@ function placeTrade(dir){
         return _applyAuthoritativeBalanceDelta(em,tradeAcc,-amount,_entryOp);
       }).catch(function(e){ console.warn('[TRADE] authoritative stake deduction:',e&&e.message||e); });
     }
-    if(tradeAcc==='live'){
+    if(tradeAcc==='live' && _qxUserToken){
       const _entEmail=_canonEmail(STORE.currentUserEmail||STORE.loggedIn||'');
       if(_entEmail){
         Promise.resolve().then(function(){
@@ -7335,7 +7334,7 @@ function placeTrade(dir){
             S.bals.live=Number(r.data.liveBal); STORE.liveBal=S.bals.live;
             try{ updateBal(); saveS(); }catch(_eUb){}
           }
-        }).catch(function(e){ console.error('[TRADE] live enter sync error:', e); });
+        }).catch(function(e){ console.warn('[TRADE] live enter sync error:', e); });
       }
     }
     if(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser()){
@@ -7519,7 +7518,7 @@ function settleTrade(tr, suppressResult){
       try{ if(_settleEmail && typeof sbSaveUserData==='function') sbSaveUserData(_settleEmail); }catch(_eSrvSettleFallback){}
     },0);
   }
-  if(tradeAcc==='live' && _settleEmail){
+  if(tradeAcc==='live' && _settleEmail && _qxUserToken){
     _qxApi('/api/trade/live','POST',{action:'settle',tradeId:String(tr.id),amount:Number(tr.amount)||0,pay:Number(tr.pay)||88,status:tr.status,email:_settleEmail},false)
       .then(function(r){
         if(r&&r.ok&&r.data&&Number.isFinite(Number(r.data.liveBal))){
@@ -7527,7 +7526,7 @@ function settleTrade(tr, suppressResult){
           try{ updateBal(); saveS(); }catch(_eUb){}
         }
       })
-      .catch(function(e){ console.error('[TRADE] live settle sync error:', e); });
+      .catch(function(e){ console.warn('[TRADE] live settle sync error:', e); });
   }
   // Persist closed/settled trade (immutable) & demo balance only to Firestore when signed in via Firebase Auth.
   if(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser()){
@@ -10971,19 +10970,24 @@ function afterLogin(email){
       }
     }catch(_eInstantOpen){ console.warn('[Login] instant open-trade restore:',_eInstantOpen); }
     try{
-      await _ensureUserServerSession(email, false);
-      _flushUnsyncedLocalTransactions(email).catch(function(){});
-      try{ if(typeof _attachFirestoreUserListeners==='function') _attachFirestoreUserListeners(email); }catch(_eFsAttach){}
-      await Promise.race([
-        _syncUserFromServer(email),
-        new Promise(function(resolve){ setTimeout(function(){ resolve(false); }, 2500); })
-      ]);
-      try{
-        if(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser()){
+      var hasFsAuthUser = Boolean(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser());
+      if(hasFsAuthUser){
+        try{ if(typeof _attachFirestoreUserListeners==='function') _attachFirestoreUserListeners(email); }catch(_eFsAttach){}
+        try{
           var fsSettings = await window.__qxFirestore.getAppSettings();
           if(fsSettings && typeof sbApplyAdminSettings==='function') sbApplyAdminSettings(fsSettings);
-        }
-      }catch(_eFsSettings){}
+        }catch(_eFsSettings){}
+        STORE._authoritativeBalancesLoaded = true;
+        updateBal();
+      }else{
+        await _ensureUserServerSession(email, false);
+        _flushUnsyncedLocalTransactions(email).catch(function(){});
+        try{ if(typeof _attachFirestoreUserListeners==='function') _attachFirestoreUserListeners(email); }catch(_eFsAttach){}
+        await Promise.race([
+          _syncUserFromServer(email),
+          new Promise(function(resolve){ setTimeout(function(){ resolve(false); }, 2500); })
+        ]);
+      }
       if(STORE._authoritativeBalancesLoaded!==true){
         var _balanceStartupTask=(async function(){
           var _ready=await _probeFirebaseRtdb(1500);
@@ -11430,13 +11434,14 @@ async function applyReferralCode(ev){
         return;
       }
       if(fsChk && fsChk.error){ _referralFeedback(fsChk.error,false); return; }
-    }
-    var srvRef=await _qxApi('/api/referral/apply','POST',{code:code,email:curEmail},false);
-    if(srvRef.ok && srvRef.data && srvRef.data.ok){
-      _referralAppliedCode=code;
-      try{ localStorage.setItem('qx_pending_ref_code', code); }catch(_e){}
-      _referralFeedback('Referral code applied! Referrer gets $2 pending bonus after your first $10+ deposit.',true);
-      return;
+    }else{
+      var srvRef=await _qxApi('/api/referral/apply','POST',{code:code,email:curEmail},false);
+      if(srvRef.ok && srvRef.data && srvRef.data.ok){
+        _referralAppliedCode=code;
+        try{ localStorage.setItem('qx_pending_ref_code', code); }catch(_e){}
+        _referralFeedback('Referral code applied! Referrer gets $2 pending bonus after your first $10+ deposit.',true);
+        return;
+      }
     }
     var localOwner=(getUsers()||[]).find(function(u){ return _cleanReferralCode(u.referralCode||'')===code; });
     if(!localOwner){ _referralFeedback('Referral code not found.',false); return; }
@@ -11682,7 +11687,7 @@ async function claimMyReferralBonus(){
     });
     renderPaymentsPage();
     toast('✅ Claimed $'+claimedAmt.toFixed(2)+' into Live Balance!','up');
-    _qxApi('/api/referral/claim','POST',{},false,8000).catch(function(){});
+    if(_qxUserToken){ _qxApi('/api/referral/claim','POST',{},false,8000).catch(function(){}); }
   }catch(e){
     console.error(e?.code || 'referral/claim-exception', e?.message || e);
     toast((e?.code ? e.code + ': ' : '') + ((e&&e.message)||'Claim failed. Please try again.'),'down');
@@ -13185,7 +13190,7 @@ function admQuickAdd(amt){
     _saveLocalUserBalance(targetEmail, S.bals.live, S.bals.demo, now);
     _updateLocalUserRecord(targetEmail, function(rec){ rec.liveBal=S.bals.live; return rec; });
     _markAdminLocalLiveBalance(targetEmail, S.bals.live, now);
-    _qxApi('/api/admin/user-action','POST',{key:uKey(targetEmail),action:'balance',liveBal:S.bals.live,demoBal:S.bals.demo},true).catch(function(){});
+    if(_qxAdminToken){ _qxApi('/api/admin/user-action','POST',{key:uKey(targetEmail),action:'balance',liveBal:S.bals.live,demoBal:S.bals.demo},true).catch(function(){}); }
     if(window.__qxFirestore && window.__qxFirestore.isAdminUser && window.__qxFirestore.isAdminUser()){
       var fsUserQ=_admFsUsersMap && _admFsUsersMap[uKey(targetEmail)];
       var targetUidQ=(fsUserQ && fsUserQ.uid) || (window.__qxFirestore.getCurrentUser() && normalizeLoginEmail(window.__qxFirestore.getCurrentUser().email)===targetEmail ? window.__qxFirestore.getCurrentUser().uid : '');
@@ -14475,10 +14480,20 @@ async function loginWithGoogle(){
                 return;
               }
               if(uDoc){
+                var fsLive=Number.isFinite(Number(uDoc.liveBal))?Number(uDoc.liveBal):0;
+                var fsDemo=Number.isFinite(Number(uDoc.demoBal))?Number(uDoc.demoBal):10000;
+                var fsTs=Number(uDoc.updatedAtMs)||Number(uDoc.createdAtMs)||Date.now();
                 STORE.userId=uDoc.userId||STORE.userId||'';
                 if(STORE.userId) S.adm.userId=STORE.userId;
-                STORE.liveBal=Number(uDoc.liveBal)||0;
-                STORE.demoBal=Number.isFinite(Number(uDoc.demoBal))?Number(uDoc.demoBal):10000;
+                STORE.liveBal=fsLive;
+                STORE.demoBal=fsDemo;
+                STORE.liveBalUpdatedAt=fsTs;
+                STORE.demoBalUpdatedAt=fsTs;
+                try{
+                  _saveLocalUserBalance(fsUserEmail, fsLive, fsDemo, fsTs);
+                  _persistLiveBalance(fsUserEmail, fsLive, fsTs);
+                  _persistDemoBalance(fsUserEmail, fsDemo, fsTs);
+                }catch(_eBootBal){}
                 if(uDoc.referralCode) STORE.referralCode=uDoc.referralCode;
                 if(Number(uDoc.lastDepositRequestAtMs)>0) window._lastDepSubmitAt=Math.max(Number(window._lastDepSubmitAt)||0, Number(uDoc.lastDepositRequestAtMs));
                 if(Number(uDoc.lastWithdrawalRequestAtMs)>0) window._lastWitSubmitAt=Math.max(Number(window._lastWitSubmitAt)||0, Number(uDoc.lastWithdrawalRequestAtMs));
@@ -15291,41 +15306,44 @@ async function _sbSaveUserDataNow(email){
       verified: STORE.verified===true,
       selfieVerified: STORE.selfieVerified===true
     };
-    var syncRes = await _qxApi('/api/user/'+uKey(email)+'/sync','POST',syncPayload,false,10000);
-    if(syncRes && (syncRes.status===401 || syncRes.status===403)){
-      var okSess=await _ensureUserServerSession(email, true);
-      if(okSess) syncRes=await _qxApi('/api/user/'+uKey(email)+'/sync','POST',syncPayload,false,10000);
-    }
-    if(syncRes && syncRes.ok && syncRes.data && isMe){
-      if(syncRes.data.turnover){
-        var stTurn=syncRes.data.turnover;
-        var sTReq=Math.max(0, Number(stTurn.required)||0);
-        var sTDone=Math.max(0, Number(stTurn.done)||0);
-        var sTStart=Math.max(0, Number(stTurn.startedAt)||0);
-        if(sTReq > Number(S.bonusTurnoverRequired||0) || sTStart > Number(STORE.bonusTurnoverStartedAt||0)){
-          S.bonusTurnoverRequired=sTReq;
-          S.bonusTurnoverStartedAt=sTStart;
-          S.bonusTurnoverDone=sTDone;
-        }else if(sTDone > Number(S.bonusTurnoverDone||0)){
-          S.bonusTurnoverDone=sTDone;
-        }
-        STORE.bonusTurnoverRequired=Number(S.bonusTurnoverRequired)||0;
-        STORE.bonusTurnoverDone=Number(S.bonusTurnoverDone)||0;
-        STORE.bonusTurnoverStartedAt=Number(S.bonusTurnoverStartedAt)||0;
-        saveStore(STORE);
-        try{ updateWithdrawalSection(); }catch(_eSyncTurnUi){}
+    var _hasFsCurUser = Boolean(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser());
+    if(!_hasFsCurUser || _qxUserToken){
+      var syncRes = await _qxApi('/api/user/'+uKey(email)+'/sync','POST',syncPayload,false,10000);
+      if(syncRes && (syncRes.status===401 || syncRes.status===403)){
+        var okSess=await _ensureUserServerSession(email, true);
+        if(okSess) syncRes=await _qxApi('/api/user/'+uKey(email)+'/sync','POST',syncPayload,false,10000);
       }
-      if(syncRes.data.balance){
-        var sb=syncRes.data.balance;
-        var sbAdminTs=Number(sb.adminCreditedAt||0);
-        if(sbAdminTs>Number(STORE.adminBalUpdatedAt||0) && Number.isFinite(Number(sb.liveBal))){
-          S.bals.live=Number(sb.liveBal);
-          STORE.liveBal=S.bals.live;
-          STORE.liveBalUpdatedAt=Math.max(Number(STORE.liveBalUpdatedAt)||0, Number(sb.liveBalUpdatedAt)||sbAdminTs);
-          STORE.adminBalUpdatedAt=sbAdminTs;
-          _persistLiveBalance(email, S.bals.live, STORE.liveBalUpdatedAt);
+      if(syncRes && syncRes.ok && syncRes.data && isMe){
+        if(syncRes.data.turnover){
+          var stTurn=syncRes.data.turnover;
+          var sTReq=Math.max(0, Number(stTurn.required)||0);
+          var sTDone=Math.max(0, Number(stTurn.done)||0);
+          var sTStart=Math.max(0, Number(stTurn.startedAt)||0);
+          if(sTReq > Number(S.bonusTurnoverRequired||0) || sTStart > Number(STORE.bonusTurnoverStartedAt||0)){
+            S.bonusTurnoverRequired=sTReq;
+            S.bonusTurnoverStartedAt=sTStart;
+            S.bonusTurnoverDone=sTDone;
+          }else if(sTDone > Number(S.bonusTurnoverDone||0)){
+            S.bonusTurnoverDone=sTDone;
+          }
+          STORE.bonusTurnoverRequired=Number(S.bonusTurnoverRequired)||0;
+          STORE.bonusTurnoverDone=Number(S.bonusTurnoverDone)||0;
+          STORE.bonusTurnoverStartedAt=Number(S.bonusTurnoverStartedAt)||0;
           saveStore(STORE);
-          try{ updateBal(); updateWithdrawalSection(); }catch(_eSyncBalUi){}
+          try{ updateWithdrawalSection(); }catch(_eSyncTurnUi){}
+        }
+        if(syncRes.data.balance){
+          var sb=syncRes.data.balance;
+          var sbAdminTs=Number(sb.adminCreditedAt||0);
+          if(sbAdminTs>Number(STORE.adminBalUpdatedAt||0) && Number.isFinite(Number(sb.liveBal))){
+            S.bals.live=Number(sb.liveBal);
+            STORE.liveBal=S.bals.live;
+            STORE.liveBalUpdatedAt=Math.max(Number(STORE.liveBalUpdatedAt)||0, Number(sb.liveBalUpdatedAt)||sbAdminTs);
+            STORE.adminBalUpdatedAt=sbAdminTs;
+            _persistLiveBalance(email, S.bals.live, STORE.liveBalUpdatedAt);
+            saveStore(STORE);
+            try{ updateBal(); updateWithdrawalSection(); }catch(_eSyncBalUi){}
+          }
         }
       }
     }
@@ -15901,7 +15919,9 @@ async function sbSaveAdminSettings(){
     updatedAt: Date.now()
   };
   try{ localStorage.setItem('qx_admin_settings_cache', JSON.stringify({payments:S.adm.payments||{}, customMethods:S.adm.customMethods||[], updatedAt:payload.updatedAt})); }catch(_e){}
-  try{ await _qxApi('/api/admin/settings','POST',payload,true); }catch(_eSrvAdm){ console.error('[ADM] server settings save error:', _eSrvAdm); }
+  if(_qxAdminToken){
+    try{ await _qxApi('/api/admin/settings','POST',payload,true); }catch(_eSrvAdm){ console.warn('[ADM] server settings save error:', _eSrvAdm); }
+  }
   if(window.__qxFirestore && window.__qxFirestore.isAdminUser && window.__qxFirestore.isAdminUser()){
     try{ await window.__qxFirestore.saveAppSettings(payload); }catch(_eFsAdmSave){ console.error('[FS] admin settings save error:', _eFsAdmSave); }
   }
@@ -15921,21 +15941,25 @@ async function sbSaveAdminSettings(){
 }
 
 async function sbLoadAdminSettings(){
-  try{
-    var srv=await _qxApi('/api/admin/settings','GET',null,false);
-    if(srv.ok && srv.data && srv.data.settings){
-      sbApplyAdminSettings(srv.data.settings);
-      _lastAdminSync = Date.now();
-    }
-  }catch(_eSrvLoad){}
+  var loadedFromFs = false;
   if(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser()){
     try{
       var fsSet=await window.__qxFirestore.getAppSettings();
       if(fsSet){
         sbApplyAdminSettings(fsSet);
         _lastAdminSync = Date.now();
+        loadedFromFs = true;
       }
     }catch(_eFsSetLoad){}
+  }
+  if(!loadedFromFs){
+    try{
+      var srv=await _qxApi('/api/admin/settings','GET',null,false);
+      if(srv.ok && srv.data && srv.data.settings){
+        sbApplyAdminSettings(srv.data.settings);
+        _lastAdminSync = Date.now();
+      }
+    }catch(_eSrvLoad){}
   }
   if(!fbDb || _fbRtdbAlive !== true) return;
   try{
@@ -16088,7 +16112,9 @@ function sbPush(){
   _sbSaveDebounce = setTimeout(function(){
     var email = STORE.currentUserEmail || STORE.loggedIn;
     if(email) sbSaveUserData(email);
-    sbSaveAdminSettings();
+    if(_qxAdminToken || (window.__qxFirestore && window.__qxFirestore.isAdminUser && window.__qxFirestore.isAdminUser())){
+      sbSaveAdminSettings();
+    }
   }, 600);
 }
 
