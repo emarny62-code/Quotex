@@ -1643,7 +1643,7 @@ export async function enterLiveTrade(trade: Record<string, unknown>): Promise<Li
 
         transaction.set(tradeRef, {
           id: tradeId,
-          uid: cleanId(user.uid, 'U'),
+          uid: user.uid,
           userEmail,
           asset,
           dir,
@@ -1694,7 +1694,16 @@ export async function enterLiveTrade(trade: Record<string, unknown>): Promise<Li
           liveBal: Number.isFinite(parsedBal) ? parsedBal : undefined,
         };
       }
-      handleFirestoreError(error, OperationType.WRITE, path);
+      const errCode =
+        typeof error === 'object' && error !== null && 'code' in error
+          ? String((error as { code?: unknown }).code || '')
+          : '';
+      console.error(errCode || 'firestore/enter-live-trade', msg, path, error);
+      return {
+        ok: false,
+        code: errCode || 'firestore/error',
+        error: msg || 'Live trade entry failed.',
+      };
     }
   });
 }
@@ -1821,7 +1830,16 @@ export async function settleLiveTrade(trade: Record<string, unknown>): Promise<L
       if (msg === 'USER_NOT_FOUND') {
         return { ok: false, code: 'not-found', error: 'User profile not found.' };
       }
-      handleFirestoreError(error, OperationType.WRITE, path);
+      const errCode =
+        typeof error === 'object' && error !== null && 'code' in error
+          ? String((error as { code?: unknown }).code || '')
+          : '';
+      console.error(errCode || 'firestore/settle-live-trade', msg, path, error);
+      return {
+        ok: false,
+        code: errCode || 'firestore/error',
+        error: msg || 'Live trade settlement failed.',
+      };
     }
   });
 }

@@ -7854,6 +7854,8 @@ function settleTrade(tr, suppressResult){
             S.bals.live = Number(fsRes.liveBal);
             STORE.liveBal = S.bals.live;
             try{ updateBal(); updateWithdrawalSection(); saveS(); }catch(_eSRec){}
+          }else if(fsRes && !fsRes.ok){
+            console.warn('[TRADE] Firestore settleLiveTrade rejected:', fsRes.code, fsRes.error);
           }
         })
         .catch(function(e){
@@ -14585,7 +14587,8 @@ function _attachFirestoreUserListeners(email){
     _fsUserProfileUnsub=bridge.subscribeUserProfile(cur.uid, function(uDoc){
       if(!uDoc) return;
       var activeEmail=normalizeLoginEmail(STORE.currentUserEmail||STORE.loggedIn||'');
-      if(!activeEmail || normalizeLoginEmail(uDoc.email)!==activeEmail) return;
+      if(uDoc.uid && cur.uid && uDoc.uid!==cur.uid) return;
+      if(!activeEmail || (uDoc.email && normalizeLoginEmail(uDoc.email)!==activeEmail && uDoc.uid!==cur.uid)) return;
       if(uDoc.removed===true || uDoc.status==='removed'){
         _activateDeviceRemovalLock(activeEmail, uDoc);
         return;
