@@ -1555,11 +1555,285 @@ export async function getAppSettings(): Promise<Record<string, unknown> | null> 
   }
 }
 
+export interface LiveTradeOpResult {
+  ok: boolean;
+  liveBal?: number;
+  bonusTurnoverDone?: number;
+  status?: string;
+  credit?: number;
+  pnl?: number;
+  idempotent?: boolean;
+  error?: string;
+  code?: string;
+}
+
+let liveTradeOpQueue: Promise<unknown> = Promise.resolve();
+
+function enqueueLiveTradeOp<T>(fn: () => Promise<T>): Promise<T> {
+  const next = liveTradeOpQueue.then(fn, fn);
+  liveTradeOpQueue = next.catch(() => undefined);
+  return next;
+}
+
+export async function enterLiveTrade(trade: Record<string, unknown>): Promise<LiveTradeOpResult> {
+  return enqueueLiveTradeOp(async (): Promise<LiveTradeOpResult> => {
+    const user = auth.currentUser;
+    if (!user) {
+      return { ok: false, code: 'auth/unauthenticated', error: 'Please sign in first.' };
+    }
+    await ensureUserDoc(user, { email: user.email || trade.userEmail });
+
+    const tradeId = cleanId(trade.id || `TR_${Date.now()}`, 'TR');
+    const amount = Math.round(cleanNum(trade.amount, 0.01, 1_000_000, 0) * 100) / 100;
+    if (amount <= 0) {
+      return { ok: false, code: 'invalid-argument', error: 'Invalid trade amount.' };
+    }
+    const pay = Math.round(cleanNum(trade.pay, 0, 100, 88) * 100) / 100;
+    const dir = trade.dir === 'down' || trade.direction === 'down' ? 'down' : 'up';
+    const entryPrice = cleanNum(trade.entryPrice ?? trade.price, 0, 100_000_000, 0);
+    const rawEmail = normalizeEmail(user.email || trade.userEmail || '');
+    const userEmail = cleanStr(
+      rawEmail.length >= 3 ? rawEmail : `${cleanId(user.uid, 'u')}@quotex.app`,
+      160,
+    );
+    const asset = cleanStr(trade.asset || 'EUR/USD', 64) || 'EUR/USD';
+    const timeframe = cleanStr(trade.timeframe || '1m', 16) || '1m';
+    const nowMs = Date.now();
+    const openedAtMs = cleanNum(trade.openedAtMs, 0, 9_999_999_999_999, nowMs);
+    const endTimeMs = cleanNum(
+      trade.endTimeMs || (Number(trade.endTime) || 0) * 1000,
+      0,
+      9_999_999_999_999,
+      nowMs + 60_000,
+    );
+    const expireAtTs = Timestamp.fromMillis(nowMs + FIVE_DAYS_MS);
+
+    const userRef = doc(db, 'users', user.uid);
+    const tradeRef = doc(db, 'trades', tradeId);
+    const path = `trades/${tradeId}`;
+
+    try {
+      return await runTransaction(db, async (transaction) => {
+        const uSnap = await transaction.get(userRef);
+        const tSnap = await transaction.get(tradeRef);
+        if (!uSnap.exists()) {
+          throw new Error('USER_NOT_FOUND');
+        }
+        const uData = uSnap.data() as Record<string, unknown>;
+        const curLive = Math.round(cleanNum(uData.liveBal, 0, 100_000_000, 0) * 100) / 100;
+        const curTurnDone = Math.round(cleanNum(uData.bonusTurnoverDone, 0, 100_000_000, 0) * 100) / 100;
+
+        if (tSnap.exists()) {
+          return {
+            ok: true,
+            idempotent: true,
+            liveBal: curLive,
+            bonusTurnoverDone: curTurnDone,
+            status: String(tSnap.data()?.status || 'open'),
+          };
+        }
+
+        if (curLive + 0.001 < amount) {
+          throw new Error(
+            `INSUFFICIENT_BALANCE:Insufficient live balance ($${curLive.toFixed(2)} available, $${amount.toFixed(2)} required).|${curLive}`,
+          );
+        }
+
+        const nextLive = Math.max(0, Math.round((curLive - amount) * 100) / 100);
+
+        transaction.set(tradeRef, {
+          id: tradeId,
+          uid: cleanId(user.uid, 'U'),
+          userEmail,
+          asset,
+          dir,
+          direction: dir,
+          acc: 'live',
+          mode: 'live',
+          amount,
+          pay,
+          entryPrice,
+          exitPrice: 0,
+          pnl: 0,
+          status: 'open',
+          result: 'open',
+          timeframe,
+          openedAtMs,
+          endTimeMs,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+          expireAt: expireAtTs,
+        });
+
+        transaction.update(userRef, {
+          liveBal: nextLive,
+          lastTradeId: tradeId,
+          updatedAt: serverTimestamp(),
+        });
+
+        return {
+          ok: true,
+          liveBal: nextLive,
+          bonusTurnoverDone: curTurnDone,
+          status: 'open',
+        };
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (msg === 'USER_NOT_FOUND') {
+        return { ok: false, code: 'not-found', error: 'User profile not found.' };
+      }
+      if (msg.startsWith('INSUFFICIENT_BALANCE:')) {
+        const body = msg.slice('INSUFFICIENT_BALANCE:'.length);
+        const [errText, balStr] = body.split('|');
+        const parsedBal = Number(balStr);
+        return {
+          ok: false,
+          code: 'failed-precondition',
+          error: errText || 'Insufficient live balance.',
+          liveBal: Number.isFinite(parsedBal) ? parsedBal : undefined,
+        };
+      }
+      handleFirestoreError(error, OperationType.WRITE, path);
+    }
+  });
+}
+
+export async function settleLiveTrade(trade: Record<string, unknown>): Promise<LiveTradeOpResult> {
+  return enqueueLiveTradeOp(async (): Promise<LiveTradeOpResult> => {
+    const user = auth.currentUser;
+    if (!user) {
+      return { ok: false, code: 'auth/unauthenticated', error: 'Please sign in first.' };
+    }
+
+    const tradeId = cleanId(trade.id, 'TR');
+    const rawStatus = String(trade.status || '').toLowerCase();
+    const status =
+      rawStatus === 'win' ||
+      rawStatus === 'loss' ||
+      rawStatus === 'won' ||
+      rawStatus === 'lost' ||
+      rawStatus === 'draw' ||
+      rawStatus === 'cancelled'
+        ? rawStatus
+        : 'loss';
+    const exitPrice = cleanNum(trade.exitPrice ?? trade.closePrice, 0, 100_000_000, 0);
+    const requestedRefund = Math.round(cleanNum(trade.refundAmount, 0, 1_000_000, 0) * 100) / 100;
+
+    const userRef = doc(db, 'users', user.uid);
+    const tradeRef = doc(db, 'trades', tradeId);
+    const path = `trades/${tradeId}`;
+
+    try {
+      return await runTransaction(db, async (transaction) => {
+        const uSnap = await transaction.get(userRef);
+        const tSnap = await transaction.get(tradeRef);
+        if (!uSnap.exists()) {
+          throw new Error('USER_NOT_FOUND');
+        }
+        const uData = uSnap.data() as Record<string, unknown>;
+        const curLive = Math.round(cleanNum(uData.liveBal, 0, 100_000_000, 0) * 100) / 100;
+        const curTurnReq = Math.max(0, Number(uData.bonusTurnoverRequired) || 0);
+        const curTurnDone = Math.round(Math.max(0, Number(uData.bonusTurnoverDone) || 0) * 100) / 100;
+        const curTurnStart = Math.max(0, Number(uData.bonusTurnoverStartedAt) || 0);
+
+        if (!tSnap.exists()) {
+          return {
+            ok: false,
+            code: 'not-found',
+            error: 'Open live trade not found in Firestore.',
+            liveBal: curLive,
+            bonusTurnoverDone: curTurnDone,
+          };
+        }
+
+        const tData = tSnap.data() as Record<string, unknown>;
+        const existingStatus = String(tData.status || '').toLowerCase();
+        if (existingStatus !== 'open') {
+          return {
+            ok: true,
+            idempotent: true,
+            liveBal: curLive,
+            bonusTurnoverDone: curTurnDone,
+            status: existingStatus,
+          };
+        }
+
+        const stake = Math.round(cleanNum(tData.amount, 0.01, 1_000_000, 0) * 100) / 100;
+        const payRate = cleanNum(tData.pay, 0, 100, 88);
+        let credit = 0;
+        let pnl = -stake;
+
+        if (status === 'win' || status === 'won') {
+          credit = Math.round(stake * (1 + payRate / 100) * 100) / 100;
+          pnl = Math.round((credit - stake) * 100) / 100;
+        } else if (status === 'draw') {
+          credit = stake;
+          pnl = 0;
+        } else if (status === 'cancelled') {
+          credit = Math.min(stake, Math.max(0, requestedRefund));
+          pnl = Math.round((credit - stake) * 100) / 100;
+        } else {
+          credit = 0;
+          pnl = -stake;
+        }
+
+        const nextLive = Math.round((curLive + credit) * 100) / 100;
+        let nextTurnDone = curTurnDone;
+        const openedAtMs = Number(tData.openedAtMs || trade.openedAtMs || 0);
+        if (
+          status !== 'cancelled' &&
+          curTurnReq > 0 &&
+          (!curTurnStart || !openedAtMs || openedAtMs >= curTurnStart - 5000)
+        ) {
+          nextTurnDone = Math.round((curTurnDone + stake) * 100) / 100;
+        }
+
+        transaction.update(tradeRef, {
+          exitPrice,
+          pnl,
+          status,
+          result: status,
+          updatedAt: serverTimestamp(),
+        });
+
+        const userUpdate: Record<string, unknown> = {
+          liveBal: nextLive,
+          lastTradeId: tradeId,
+          updatedAt: serverTimestamp(),
+        };
+        if (nextTurnDone > curTurnDone) {
+          userUpdate.bonusTurnoverDone = nextTurnDone;
+        }
+        transaction.update(userRef, userUpdate);
+
+        return {
+          ok: true,
+          liveBal: nextLive,
+          bonusTurnoverDone: nextTurnDone,
+          status,
+          credit,
+          pnl,
+        };
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (msg === 'USER_NOT_FOUND') {
+        return { ok: false, code: 'not-found', error: 'User profile not found.' };
+      }
+      handleFirestoreError(error, OperationType.WRITE, path);
+    }
+  });
+}
+
 export async function saveTrade(trade: Record<string, unknown>): Promise<void> {
   const user = auth.currentUser;
   if (!user) return;
+  const acc = trade.acc === 'demo' || trade.mode === 'demo' || trade.isDemo === true ? 'demo' : 'live';
+  // Live trades must go through atomic enterLiveTrade/settleLiveTrade transactions.
+  if (acc === 'live') return;
   const rawStatus = String(trade.status || 'open').toLowerCase();
-  // Trade records are immutable after creation (rules forbid update), so persist only settled/closed trades with 5-day TTL.
+  // Demo trade records are immutable after creation (rules forbid update), so persist only settled/closed trades with 5-day TTL.
   if (rawStatus === 'open') return;
 
   await ensureUserDoc(user, { email: user.email || trade.userEmail });
@@ -1577,7 +1851,6 @@ export async function saveTrade(trade: Record<string, unknown>): Promise<void> {
       : 'loss';
 
   const dir = trade.dir === 'down' || trade.direction === 'down' ? 'down' : 'up';
-  const acc = trade.acc === 'demo' || trade.mode === 'demo' || trade.isDemo === true ? 'demo' : 'live';
   const ref = doc(db, 'trades', tradeId);
   const nowMs = Date.now();
   const expireAtTs = Timestamp.fromMillis(nowMs + FIVE_DAYS_MS);
@@ -1636,6 +1909,8 @@ export async function fetchUserTrades(uid?: string): Promise<Record<string, unkn
         };
       })
       .filter((t) => {
+        const st = String(t.status || '').toLowerCase();
+        if (st === 'open') return false;
         const ts = Number(t.createdAt) || Number(t.endTimeMs) || Number(t.openedAtMs) || 0;
         return ts >= cutoffMs;
       })
@@ -2251,6 +2526,8 @@ export interface QxFirestoreBridge {
   adminUpdateUser: typeof adminUpdateUser;
   saveAppSettings: typeof saveAppSettings;
   getAppSettings: typeof getAppSettings;
+  enterLiveTrade: typeof enterLiveTrade;
+  settleLiveTrade: typeof settleLiveTrade;
   saveTrade: typeof saveTrade;
   fetchUserTrades: typeof fetchUserTrades;
 }
@@ -2311,6 +2588,8 @@ const bridge: QxFirestoreBridge = {
   adminUpdateUser,
   saveAppSettings,
   getAppSettings,
+  enterLiveTrade,
+  settleLiveTrade,
   saveTrade,
   fetchUserTrades,
 };

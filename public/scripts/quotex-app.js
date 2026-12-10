@@ -6621,7 +6621,9 @@ function cancelTrade(tradeId){
         }).catch(function(e){console.warn('[TRADE] authoritative cancel refund:',e&&e.message||e);});
     }
   }
-  if(tradeAcc==='live' && _qxUserToken){
+  var _fsCurCancel = (window.__qxFirestore && window.__qxFirestore.getCurrentUser) ? window.__qxFirestore.getCurrentUser() : null;
+  var _hasFsAuthCancel = Boolean(_fsCurCancel && _fsCurCancel.uid);
+  if(!_hasFsAuthCancel && tradeAcc==='live' && _qxUserToken){
     _qxApi('/api/trade/live','POST',{action:'cancel',tradeId:String(tr.id),refundAmount:refund,email:_cancelEmail},false)
       .then(function(r){
         if(r&&r.ok&&r.data&&Number.isFinite(Number(r.data.liveBal))){
@@ -6631,13 +6633,36 @@ function cancelTrade(tradeId){
       })
       .catch(function(e){ console.warn('[TRADE] cancel server sync error:', e); });
   }
-  if(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser()){
-    window.__qxFirestore.saveTrade(tr).catch(function(e){ console.error('[TRADE] Firestore saveTrade on cancel error:', e); });
-    if(tradeAcc==='demo'){
+  if(_hasFsAuthCancel){
+    if(tradeAcc==='live' && window.__qxFirestore.settleLiveTrade){
+      window.__qxFsLiveTradeOpsInFlight = (Number(window.__qxFsLiveTradeOpsInFlight) || 0) + 1;
+      window.__qxFirestore.settleLiveTrade(Object.assign({}, tr, { exitPrice: Number(tr.closePrice||S.price)||0, closePrice: Number(tr.closePrice||S.price)||0, refundAmount: refund }))
+        .then(function(fsRes){
+          window.__qxFsLiveTradeOpsInFlight = Math.max(0, (Number(window.__qxFsLiveTradeOpsInFlight) || 1) - 1);
+          if(fsRes && fsRes.ok && window.__qxFsLiveTradeOpsInFlight === 0 && Number.isFinite(Number(fsRes.liveBal))){
+            S.bals.live = Number(fsRes.liveBal);
+            STORE.liveBal = S.bals.live;
+            var _cAckTs = Date.now();
+            STORE.liveBalUpdatedAt = _cAckTs;
+            STORE.balanceUpdatedAt = Math.max(Number(STORE.balanceUpdatedAt)||0, _cAckTs);
+            try{ _persistLiveBalance(STORE.currentUserEmail||STORE.loggedIn, S.bals.live, _cAckTs); }catch(_eCAck){}
+            try{ saveTradeBalanceSnapshot(); _saveBalanceGuard(STORE.currentUserEmail||STORE.loggedIn); updateBal(); updateWithdrawalSection(); saveS(); }catch(_eCUb){}
+          }else if(fsRes && !fsRes.ok && fsRes.code === 'not-found' && window.__qxFsLiveTradeOpsInFlight === 0 && Number.isFinite(Number(fsRes.liveBal))){
+            S.bals.live = Number(fsRes.liveBal);
+            STORE.liveBal = S.bals.live;
+            try{ updateBal(); updateWithdrawalSection(); saveS(); }catch(_eCRec){}
+          }
+        })
+        .catch(function(e){
+          window.__qxFsLiveTradeOpsInFlight = Math.max(0, (Number(window.__qxFsLiveTradeOpsInFlight) || 1) - 1);
+          console.error('[TRADE] Firestore settleLiveTrade on cancel error:', e);
+        });
+    }else if(tradeAcc==='demo'){
+      window.__qxFirestore.saveTrade(tr).catch(function(e){ console.error('[TRADE] Firestore saveTrade on cancel error:', e); });
       window.__qxFirestore.updateUserFields('', { demoBal: S.bals.demo }).catch(function(e){ console.error('[TRADE] Firestore demoBal sync error:', e); });
     }
   }
-  if(typeof sbSaveUserData==='function'){
+  if(!_hasFsAuthCancel && typeof sbSaveUserData==='function'){
     if(_cancelEmail) sbSaveUserData(_cancelEmail);
   }
   drawChart();
@@ -7391,6 +7416,7 @@ function _queueTradePersistence(){
   setTimeout(bindInstantTradeButtons,0);
 })();
 
+if(typeof window.__qxFsLiveTradeOpsInFlight==='undefined') window.__qxFsLiveTradeOpsInFlight=0;
 var _lastPlaceTradeCallAt=0;
 var _lastPlaceTradeCallDir='';
 function placeTrade(dir){
@@ -7538,7 +7564,9 @@ function placeTrade(dir){
         return _applyAuthoritativeBalanceDelta(em,tradeAcc,-amount,_entryOp);
       }).catch(function(e){ console.warn('[TRADE] authoritative stake deduction:',e&&e.message||e); });
     }
-    if(tradeAcc==='live' && _qxUserToken){
+    var _fsCurEntry = (window.__qxFirestore && window.__qxFirestore.getCurrentUser) ? window.__qxFirestore.getCurrentUser() : null;
+    var _hasFsAuthEntry = Boolean(_fsCurEntry && _fsCurEntry.uid);
+    if(!_hasFsAuthEntry && tradeAcc==='live' && _qxUserToken){
       const _entEmail=_canonEmail(STORE.currentUserEmail||STORE.loggedIn||'');
       if(_entEmail){
         Promise.resolve().then(function(){
@@ -7551,12 +7579,69 @@ function placeTrade(dir){
         }).catch(function(e){ console.warn('[TRADE] live enter sync error:', e); });
       }
     }
-    if(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser()){
-      Promise.resolve().then(function(){
-        if(tradeAcc==='demo'){
+    if(_hasFsAuthEntry){
+      if(tradeAcc==='live' && window.__qxFirestore.enterLiveTrade){
+        window.__qxFsLiveTradeOpsInFlight = (Number(window.__qxFsLiveTradeOpsInFlight) || 0) + 1;
+        window.__qxFirestore.enterLiveTrade(Object.assign({}, tr))
+          .then(function(fsRes){
+            window.__qxFsLiveTradeOpsInFlight = Math.max(0, (Number(window.__qxFsLiveTradeOpsInFlight) || 1) - 1);
+            if(fsRes && fsRes.ok){
+              if(window.__qxFsLiveTradeOpsInFlight === 0 && Number.isFinite(Number(fsRes.liveBal))){
+                S.bals.live = Number(fsRes.liveBal);
+                STORE.liveBal = S.bals.live;
+                var _eAckTs = Date.now();
+                STORE.liveBalUpdatedAt = _eAckTs;
+                STORE.balanceUpdatedAt = Math.max(Number(STORE.balanceUpdatedAt)||0, _eAckTs);
+                try{ _persistLiveBalance(STORE.currentUserEmail||STORE.loggedIn, S.bals.live, _eAckTs); }catch(_eEAck){}
+                try{ saveTradeBalanceSnapshot(); _saveBalanceGuard(STORE.currentUserEmail||STORE.loggedIn); updateBal(); updateWithdrawalSection(); saveS(); }catch(_eEUb){}
+              }
+              return;
+            }
+            // Revert unbacked local live trade if Firestore rejected entry (e.g. insufficient balance)
+            S.openTrades = (S.openTrades||[]).filter(function(t){ return t && String(t.id)!==String(tr.id); });
+            if(typeof openTradeMarkers!=='undefined' && Array.isArray(openTradeMarkers)){
+              openTradeMarkers = openTradeMarkers.filter(function(m){ return !m || !m.tradeRef || String(m.tradeRef.id)!==String(tr.id); });
+            }
+            if(fsRes && Number.isFinite(Number(fsRes.liveBal)) && window.__qxFsLiveTradeOpsInFlight === 0){
+              S.bals.live = Number(fsRes.liveBal);
+            }else{
+              S.bals.live = Math.round(((Number(S.bals.live)||0) + amount) * 100) / 100;
+            }
+            STORE.liveBal = S.bals.live;
+            STORE.pendingTradeBalance = (S.openTrades||[]).some(function(t){ return t && t.status==='open'; });
+            var _eRevTs = Date.now();
+            STORE.liveBalUpdatedAt = _eRevTs;
+            STORE.balanceUpdatedAt = Math.max(Number(STORE.balanceUpdatedAt)||0, _eRevTs);
+            try{ _persistLiveBalance(STORE.currentUserEmail||STORE.loggedIn, S.bals.live, _eRevTs); }catch(_eRevPersist){}
+            try{ _saveOpenTradesDurable(); saveTradeBalanceSnapshot(); _saveBalanceGuard(STORE.currentUserEmail||STORE.loggedIn); updateBal(); updateActiveTradesWidget(); drawChart(); saveS(); }catch(_eRevUi){}
+            if(fsRes && String(fsRes.error||'').toLowerCase().indexOf('insufficient') >= 0){
+              try{ showOutFundsModal(); }catch(_eOutF){}
+            }else{
+              toast((fsRes && fsRes.error) ? fsRes.error : 'Live trade could not be placed. Please try again.', 'down');
+            }
+          })
+          .catch(function(e){
+            window.__qxFsLiveTradeOpsInFlight = Math.max(0, (Number(window.__qxFsLiveTradeOpsInFlight) || 1) - 1);
+            console.error('[TRADE] Firestore enterLiveTrade error:', e);
+            S.openTrades = (S.openTrades||[]).filter(function(t){ return t && String(t.id)!==String(tr.id); });
+            if(typeof openTradeMarkers!=='undefined' && Array.isArray(openTradeMarkers)){
+              openTradeMarkers = openTradeMarkers.filter(function(m){ return !m || !m.tradeRef || String(m.tradeRef.id)!==String(tr.id); });
+            }
+            S.bals.live = Math.round(((Number(S.bals.live)||0) + amount) * 100) / 100;
+            STORE.liveBal = S.bals.live;
+            STORE.pendingTradeBalance = (S.openTrades||[]).some(function(t){ return t && t.status==='open'; });
+            var _eErrTs = Date.now();
+            STORE.liveBalUpdatedAt = _eErrTs;
+            STORE.balanceUpdatedAt = Math.max(Number(STORE.balanceUpdatedAt)||0, _eErrTs);
+            try{ _persistLiveBalance(STORE.currentUserEmail||STORE.loggedIn, S.bals.live, _eErrTs); }catch(_eErrPersist){}
+            try{ _saveOpenTradesDurable(); saveTradeBalanceSnapshot(); _saveBalanceGuard(STORE.currentUserEmail||STORE.loggedIn); updateBal(); updateActiveTradesWidget(); drawChart(); saveS(); }catch(_eErrUi){}
+            toast('Live trade failed to sync. Balance restored.', 'down');
+          });
+      }else if(tradeAcc==='demo'){
+        Promise.resolve().then(function(){
           window.__qxFirestore.updateUserFields('', { demoBal: S.bals.demo }).catch(function(e){ console.error('[TRADE] Firestore demoBal sync error:', e); });
-        }
-      });
+        });
+      }
     }
     if(typeof _queueTradePersistence==='function') _queueTradePersistence();
     return true;
@@ -7732,7 +7817,9 @@ function settleTrade(tr, suppressResult){
       try{ if(_settleEmail && typeof sbSaveUserData==='function') sbSaveUserData(_settleEmail); }catch(_eSrvSettleFallback){}
     },0);
   }
-  if(tradeAcc==='live' && _settleEmail && _qxUserToken){
+  var _fsCurSettle = (window.__qxFirestore && window.__qxFirestore.getCurrentUser) ? window.__qxFirestore.getCurrentUser() : null;
+  var _hasFsAuthSettle = Boolean(_fsCurSettle && _fsCurSettle.uid);
+  if(!_hasFsAuthSettle && tradeAcc==='live' && _settleEmail && _qxUserToken){
     _qxApi('/api/trade/live','POST',{action:'settle',tradeId:String(tr.id),amount:Number(tr.amount)||0,pay:Number(tr.pay)||88,status:tr.status,email:_settleEmail},false)
       .then(function(r){
         if(r&&r.ok&&r.data&&Number.isFinite(Number(r.data.liveBal))){
@@ -7742,14 +7829,43 @@ function settleTrade(tr, suppressResult){
       })
       .catch(function(e){ console.warn('[TRADE] live settle sync error:', e); });
   }
-  // Persist closed/settled trade (immutable) & demo balance only to Firestore when signed in via Firebase Auth.
-  if(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser()){
-    Promise.resolve().then(function(){
-      window.__qxFirestore.saveTrade(tr).catch(function(e){ console.error('[TRADE] Firestore saveTrade error:', e); });
-      if(tradeAcc==='demo'){
+  // Persist live trade settlements atomically via Firestore transaction, and demo trades/demoBal separately.
+  if(_hasFsAuthSettle){
+    if(tradeAcc==='live' && window.__qxFirestore.settleLiveTrade){
+      window.__qxFsLiveTradeOpsInFlight = (Number(window.__qxFsLiveTradeOpsInFlight) || 0) + 1;
+      window.__qxFirestore.settleLiveTrade(Object.assign({}, tr, { exitPrice: closePrice, closePrice: closePrice }))
+        .then(function(fsRes){
+          window.__qxFsLiveTradeOpsInFlight = Math.max(0, (Number(window.__qxFsLiveTradeOpsInFlight) || 1) - 1);
+          if(fsRes && fsRes.ok){
+            if(window.__qxFsLiveTradeOpsInFlight === 0 && Number.isFinite(Number(fsRes.liveBal))){
+              S.bals.live = Number(fsRes.liveBal);
+              STORE.liveBal = S.bals.live;
+              var _sAckTs = Date.now();
+              STORE.liveBalUpdatedAt = _sAckTs;
+              STORE.balanceUpdatedAt = Math.max(Number(STORE.balanceUpdatedAt)||0, _sAckTs);
+              try{ _persistLiveBalance(STORE.currentUserEmail||STORE.loggedIn, S.bals.live, _sAckTs); }catch(_eSAck){}
+              if(Number.isFinite(Number(fsRes.bonusTurnoverDone)) && Number(fsRes.bonusTurnoverDone) >= Number(S.bonusTurnoverDone||0)){
+                S.bonusTurnoverDone = Number(fsRes.bonusTurnoverDone);
+                STORE.bonusTurnoverDone = S.bonusTurnoverDone;
+              }
+              try{ saveTradeBalanceSnapshot(); _saveBalanceGuard(STORE.currentUserEmail||STORE.loggedIn); updateBal(); updateWithdrawalSection(); saveS(); }catch(_eSUb){}
+            }
+          }else if(fsRes && fsRes.code === 'not-found' && window.__qxFsLiveTradeOpsInFlight === 0 && Number.isFinite(Number(fsRes.liveBal))){
+            S.bals.live = Number(fsRes.liveBal);
+            STORE.liveBal = S.bals.live;
+            try{ updateBal(); updateWithdrawalSection(); saveS(); }catch(_eSRec){}
+          }
+        })
+        .catch(function(e){
+          window.__qxFsLiveTradeOpsInFlight = Math.max(0, (Number(window.__qxFsLiveTradeOpsInFlight) || 1) - 1);
+          console.error('[TRADE] Firestore settleLiveTrade error:', e);
+        });
+    }else if(tradeAcc==='demo'){
+      Promise.resolve().then(function(){
+        window.__qxFirestore.saveTrade(tr).catch(function(e){ console.error('[TRADE] Firestore saveTrade error:', e); });
         window.__qxFirestore.updateUserFields('', { demoBal: S.bals.demo }).catch(function(e){ console.error('[TRADE] Firestore demoBal sync error:', e); });
-      }
-    });
+      });
+    }
   }
   // Persist Force Win/Loss counters after each real trade so admin and user stay in sync.
   if(fbDb && _fbRtdbAlive === true && tradeAcc !== 'demo' && typeof sbSaveAdminSettings==='function'){ sbSaveAdminSettings(); }
@@ -14481,8 +14597,14 @@ function _attachFirestoreUserListeners(email){
         if(!isBlk && typeof closeBlockedAccountModal==='function') closeBlockedAccountModal();
       }
       var docTs=Number(uDoc.updatedAtMs)||Number(uDoc.createdAtMs)||0;
+      window._qxFsLastServerSafeVals = {
+        nickname: String(uDoc.nickname||'').trim().slice(0,24),
+        country: String(uDoc.country||'BD').slice(0,12),
+        demoBal: Number.isFinite(Number(uDoc.demoBal)) ? Number(uDoc.demoBal) : 10000
+      };
+      var _fsLiveOpsBusy = (Number(window.__qxFsLiveTradeOpsInFlight) || 0) > 0;
       var srvLive=Number(uDoc.liveBal);
-      if(Number.isFinite(srvLive) && Math.abs(srvLive-Number(S.bals.live||0))>0.001){
+      if(!_fsLiveOpsBusy && Number.isFinite(srvLive) && Math.abs(srvLive-Number(S.bals.live||0))>0.001){
         S.bals.live=srvLive;
         STORE.liveBal=srvLive;
         if(docTs) STORE.liveBalUpdatedAt=docTs;
@@ -15603,7 +15725,7 @@ async function _sbSaveUserDataNow(email){
           saveStore(STORE);
           try{ updateWithdrawalSection(); }catch(_eSyncTurnUi){}
         }
-        if(syncRes.data.balance){
+        if(!_hasFsCurUser && syncRes.data.balance){
           var sb=syncRes.data.balance;
           var sbAdminTs=Number(sb.adminCreditedAt||0);
           if(sbAdminTs>Number(STORE.adminBalUpdatedAt||0) && Number.isFinite(Number(sb.liveBal))){
@@ -15625,7 +15747,16 @@ async function _sbSaveUserDataNow(email){
       country: String(STORE.profileCountry||'BD').slice(0,12),
       demoBal: dBalSync
     };
-    window.__qxFirestore.updateUserFields('', fsSyncPatch).catch(function(e){ console.error('[FS] user safe sync error:', e); });
+    var _srvSafe = window._qxFsLastServerSafeVals || null;
+    var _safeDiff = !_srvSafe
+      || _srvSafe.nickname !== fsSyncPatch.nickname
+      || _srvSafe.country !== fsSyncPatch.country
+      || Math.abs(Number(_srvSafe.demoBal) - Number(fsSyncPatch.demoBal)) > 0.001;
+    var _safeKey = JSON.stringify(fsSyncPatch);
+    if(_safeDiff && window._qxFsLastPushedSafeKey !== _safeKey){
+      window._qxFsLastPushedSafeKey = _safeKey;
+      window.__qxFirestore.updateUserFields('', fsSyncPatch).catch(function(e){ console.error('[FS] user safe sync error:', e); });
+    }
   }
   if(!fbDb || _fbRtdbAlive === false) return;
   var me = STORE.currentUserEmail || STORE.loggedIn || '';

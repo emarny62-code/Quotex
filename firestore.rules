@@ -89,6 +89,74 @@ service cloud.firestore {
       return 'demoBal' in d ? d.demoBal : 10000;
     }
 
+    function userLastTradeId(d) {
+      return 'lastTradeId' in d ? d.lastTradeId : '';
+    }
+
+    function isValidLiveTradeEntryForUser(userId, uBefore, uAfter, tAfter) {
+      return tAfter.uid == userId
+        && tAfter.id == uAfter.lastTradeId
+        && tAfter.acc == 'live'
+        && tAfter.status == 'open'
+        && tAfter.createdAt == request.time
+        && tAfter.updatedAt == request.time
+        && tAfter.amount is number && tAfter.amount > 0 && tAfter.amount <= 1000000
+        && userLiveBal(uBefore) + 0.001 >= tAfter.amount
+        && userLiveBal(uAfter) >= 0
+        && userLiveBal(uAfter) >= userLiveBal(uBefore) - tAfter.amount - 0.01
+        && userLiveBal(uAfter) <= userLiveBal(uBefore) - tAfter.amount + 0.01;
+    }
+
+    function isValidLiveTradeSettlePayout(uBefore, uAfter, tBefore, tAfter) {
+      return (
+        (tAfter.status in ['win', 'won']
+          && userLiveBal(uAfter) >= userLiveBal(uBefore) + (tBefore.amount * (1 + (tBefore.pay / 100))) - 0.02
+          && userLiveBal(uAfter) <= userLiveBal(uBefore) + (tBefore.amount * (1 + (tBefore.pay / 100))) + 0.02)
+        || (tAfter.status in ['loss', 'lost']
+          && userLiveBal(uAfter) >= userLiveBal(uBefore) - 0.01
+          && userLiveBal(uAfter) <= userLiveBal(uBefore) + 0.01)
+        || (tAfter.status == 'draw'
+          && userLiveBal(uAfter) >= userLiveBal(uBefore) + tBefore.amount - 0.02
+          && userLiveBal(uAfter) <= userLiveBal(uBefore) + tBefore.amount + 0.02)
+        || (tAfter.status == 'cancelled'
+          && userLiveBal(uAfter) >= userLiveBal(uBefore) - 0.01
+          && userLiveBal(uAfter) <= userLiveBal(uBefore) + tBefore.amount + 0.02)
+      );
+    }
+
+    function isValidLiveTradeSettleTurnover(uBefore, uAfter, tBefore, tAfter) {
+      return userTurnoverDone(uAfter) is number
+        && userTurnoverDone(uAfter) >= 0
+        && userTurnoverDone(uAfter) <= 100000000
+        && (
+          (
+            (tAfter.status == 'cancelled' || userTurnoverReq(uBefore) <= 0)
+            && userTurnoverDone(uAfter) == userTurnoverDone(uBefore)
+          ) || (
+            tAfter.status != 'cancelled'
+            && userTurnoverReq(uBefore) > 0
+            && userTurnoverDone(uAfter) >= userTurnoverDone(uBefore)
+            && userTurnoverDone(uAfter) <= userTurnoverDone(uBefore) + tBefore.amount + 0.01
+          )
+        );
+    }
+
+    function isValidLiveTradeSettleForUser(userId, uBefore, uAfter, tBefore, tAfter) {
+      return tBefore.uid == userId
+        && tAfter.uid == userId
+        && tBefore.id == uAfter.lastTradeId
+        && tAfter.id == uAfter.lastTradeId
+        && tBefore.acc == 'live'
+        && tAfter.acc == 'live'
+        && tBefore.status == 'open'
+        && tAfter.status in ['win', 'loss', 'won', 'lost', 'draw', 'cancelled']
+        && tAfter.amount == tBefore.amount
+        && tAfter.pay == tBefore.pay
+        && tAfter.updatedAt == request.time
+        && isValidLiveTradeSettlePayout(uBefore, uAfter, tBefore, tAfter)
+        && isValidLiveTradeSettleTurnover(uBefore, uAfter, tBefore, tAfter);
+    }
+
     // ── Entity Validation Blueprints ──
     function isValidUserDoc(data) {
       return data.keys().hasAll([
@@ -103,7 +171,7 @@ service cloud.firestore {
         'referralCode', 'referredBy', 'referredByEmail',
         'referralCount', 'qualifyingReferralCount', 'referralBonusPending', 'referralBonusEarned',
         'bonusTurnoverRequired', 'bonusTurnoverDone', 'bonusTurnoverStartedAt',
-        'lastDepositRequestAt', 'lastWithdrawalRequestAt',
+        'lastDepositRequestAt', 'lastWithdrawalRequestAt', 'lastTradeId',
         'createdAt', 'updatedAt'
       ])
       && isValidId(data.uid)
@@ -134,6 +202,7 @@ service cloud.firestore {
       && (!('bonusTurnoverStartedAt' in data) || (data.bonusTurnoverStartedAt is number && data.bonusTurnoverStartedAt >= 0))
       && (!('lastDepositRequestAt' in data) || data.lastDepositRequestAt is timestamp)
       && (!('lastWithdrawalRequestAt' in data) || data.lastWithdrawalRequestAt is timestamp)
+      && (!('lastTradeId' in data) || isValidId(data.lastTradeId))
       && data.createdAt is timestamp
       && data.updatedAt is timestamp;
     }
@@ -292,8 +361,8 @@ service cloud.firestore {
       && data.entryPrice is number && data.entryPrice >= 0
       && data.exitPrice is number && data.exitPrice >= 0
       && data.pnl is number
-      && data.status is string && data.status.size() <= 16 && data.status in ['win', 'loss', 'won', 'lost', 'draw', 'cancelled']
-      && (!('result' in data) || (data.result is string && data.result.size() <= 16 && data.result in ['win', 'loss', 'won', 'lost', 'draw', 'cancelled']))
+      && data.status is string && data.status.size() <= 16 && data.status in ['open', 'win', 'loss', 'won', 'lost', 'draw', 'cancelled']
+      && (!('result' in data) || (data.result is string && data.result.size() <= 16 && data.result in ['open', 'win', 'loss', 'won', 'lost', 'draw', 'cancelled']))
       && data.timeframe is string && data.timeframe.size() <= 16
       && data.openedAtMs is number && data.openedAtMs >= 0
       && data.endTimeMs is number && data.endTimeMs >= 0
@@ -382,6 +451,7 @@ service cloud.firestore {
         && userReferredBy(incoming()) != request.auth.uid
         && !('lastDepositRequestAt' in incoming())
         && !('lastWithdrawalRequestAt' in incoming())
+        && !('lastTradeId' in incoming())
         && incoming().verified == false
         && incoming().selfieVerified == false
         && incoming().status == 'active'
@@ -430,7 +500,6 @@ service cloud.firestore {
             && (!('hadDeposit' in existing()) || incoming().hadDeposit == existing().hadDeposit)
             && userTurnoverReq(incoming()) == userTurnoverReq(existing())
             && userTurnoverStart(incoming()) == userTurnoverStart(existing())
-            && userTurnoverDone(incoming()) == userTurnoverDone(existing())
             && (!('verified' in existing()) || incoming().verified == existing().verified)
             && (!('selfieVerified' in existing()) || incoming().selfieVerified == existing().selfieVerified)
             && (!('userId' in existing()) || incoming().userId == existing().userId)
@@ -442,6 +511,8 @@ service cloud.firestore {
             && (
               (
                 userLiveBal(incoming()) == userLiveBal(existing())
+                && userTurnoverDone(incoming()) == userTurnoverDone(existing())
+                && userLastTradeId(incoming()) == userLastTradeId(existing())
                 && userRefBonusPending(incoming()) == userRefBonusPending(existing())
                 && userRefBonusEarned(incoming()) == userRefBonusEarned(existing())
                 && userDemoBal(incoming()) >= 0 && userDemoBal(incoming()) <= 100000000
@@ -452,6 +523,8 @@ service cloud.firestore {
               ) || (
                 userLiveBal(incoming()) == userLiveBal(existing())
                 && userDemoBal(incoming()) == userDemoBal(existing())
+                && userTurnoverDone(incoming()) == userTurnoverDone(existing())
+                && userLastTradeId(incoming()) == userLastTradeId(existing())
                 && userRefBonusPending(incoming()) == userRefBonusPending(existing())
                 && userRefBonusEarned(incoming()) == userRefBonusEarned(existing())
                 && (
@@ -465,6 +538,8 @@ service cloud.firestore {
                 )
               ) || (
                 userDemoBal(incoming()) == userDemoBal(existing())
+                && userTurnoverDone(incoming()) == userTurnoverDone(existing())
+                && userLastTradeId(incoming()) == userLastTradeId(existing())
                 && userRefBonusPending(existing()) >= 10
                 && userRefBonusPending(incoming()) == 0
                 && userLiveBal(incoming()) >= userLiveBal(existing()) + userRefBonusPending(existing()) - 0.001
@@ -472,6 +547,38 @@ service cloud.firestore {
                 && userRefBonusEarned(incoming()) >= userRefBonusEarned(existing()) + userRefBonusPending(existing()) - 0.001
                 && userRefBonusEarned(incoming()) <= userRefBonusEarned(existing()) + userRefBonusPending(existing()) + 0.001
                 && incoming().diff(existing()).affectedKeys().hasOnly(['liveBal', 'referralBonusPending', 'referralBonusEarned', 'updatedAt'])
+              ) || (
+                userDemoBal(incoming()) == userDemoBal(existing())
+                && userTurnoverDone(incoming()) == userTurnoverDone(existing())
+                && userRefBonusPending(incoming()) == userRefBonusPending(existing())
+                && userRefBonusEarned(incoming()) == userRefBonusEarned(existing())
+                && 'lastTradeId' in incoming()
+                && isValidId(incoming().lastTradeId)
+                && incoming().diff(existing()).affectedKeys().hasOnly(['liveBal', 'lastTradeId', 'updatedAt'])
+                && !exists(/databases/$(database)/documents/trades/$(incoming().lastTradeId))
+                && existsAfter(/databases/$(database)/documents/trades/$(incoming().lastTradeId))
+                && isValidLiveTradeEntryForUser(
+                  userId,
+                  existing(),
+                  incoming(),
+                  getAfter(/databases/$(database)/documents/trades/$(incoming().lastTradeId)).data
+                )
+              ) || (
+                userDemoBal(incoming()) == userDemoBal(existing())
+                && userRefBonusPending(incoming()) == userRefBonusPending(existing())
+                && userRefBonusEarned(incoming()) == userRefBonusEarned(existing())
+                && 'lastTradeId' in incoming()
+                && isValidId(incoming().lastTradeId)
+                && incoming().diff(existing()).affectedKeys().hasOnly(['liveBal', 'lastTradeId', 'bonusTurnoverDone', 'updatedAt'])
+                && exists(/databases/$(database)/documents/trades/$(incoming().lastTradeId))
+                && existsAfter(/databases/$(database)/documents/trades/$(incoming().lastTradeId))
+                && isValidLiveTradeSettleForUser(
+                  userId,
+                  existing(),
+                  incoming(),
+                  get(/databases/$(database)/documents/trades/$(incoming().lastTradeId)).data,
+                  getAfter(/databases/$(database)/documents/trades/$(incoming().lastTradeId)).data
+                )
               )
             )
           )
@@ -596,7 +703,7 @@ service cloud.firestore {
       allow delete: if isAdmin() && isValidId(txId);
     }
 
-    // ── /trades/{tradeId} (Owner Create Only on Settle + 5-Day expireAt, Immutable) ──
+    // ── /trades/{tradeId} (Demo settled create OR atomic Live entry/settle with 5-Day TTL) ──
     match /trades/{tradeId} {
       allow get: if isSignedIn() && isValidId(tradeId) && (existing().uid == request.auth.uid || isAdmin());
       allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
@@ -607,8 +714,48 @@ service cloud.firestore {
         && incoming().id == tradeId
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && exists(/databases/$(database)/documents/users/$(request.auth.uid));
-      allow update: if false;
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && (
+          (
+            incoming().acc == 'demo'
+            && incoming().status in ['win', 'loss', 'won', 'lost', 'draw', 'cancelled']
+          ) || (
+            incoming().acc == 'live'
+            && incoming().status == 'open'
+            && (!('result' in incoming()) || incoming().result == 'open')
+            && incoming().exitPrice == 0
+            && incoming().pnl == 0
+            && userLastTradeId(getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data) == tradeId
+            && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.updatedAt == request.time
+          )
+        );
+      allow update: if isSignedIn()
+        && isValidId(tradeId)
+        && isValidTradeDoc(incoming())
+        && existing().uid == request.auth.uid
+        && incoming().uid == existing().uid
+        && incoming().id == existing().id
+        && existing().acc == 'live'
+        && incoming().acc == 'live'
+        && existing().status == 'open'
+        && incoming().status in ['win', 'loss', 'won', 'lost', 'draw', 'cancelled']
+        && (!('result' in incoming()) || incoming().result == incoming().status)
+        && incoming().amount == existing().amount
+        && incoming().pay == existing().pay
+        && incoming().dir == existing().dir
+        && (!('direction' in existing()) || incoming().direction == existing().direction)
+        && incoming().asset == existing().asset
+        && incoming().entryPrice == existing().entryPrice
+        && incoming().timeframe == existing().timeframe
+        && incoming().openedAtMs == existing().openedAtMs
+        && incoming().endTimeMs == existing().endTimeMs
+        && incoming().createdAt == existing().createdAt
+        && incoming().expireAt == existing().expireAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['exitPrice', 'pnl', 'status', 'result', 'updatedAt'])
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && userLastTradeId(getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data) == tradeId
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.updatedAt == request.time;
       allow delete: if isAdmin() && isValidId(tradeId);
     }
 

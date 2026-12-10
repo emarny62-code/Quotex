@@ -115,4 +115,29 @@ export const dirtyDozenPayloads = [
     payload: { liveBal: 6, referralBonusPending: 0, referralBonusEarned: 6 },
     expected: 'PERMISSION_DENIED',
   },
+  {
+    name: '15. Client liveBal tamper disguised with fake lastTradeId without atomic /trades write',
+    auth: { uid: 'user_a', token: { email: 'a@example.com', email_verified: false } },
+    op: 'update',
+    path: 'users/user_a',
+    payload: { liveBal: 9999, lastTradeId: 'tr_fake_1' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '16. Direct live trade win creation bypassing stake deduction',
+    auth: { uid: 'user_a', token: { email: 'a@example.com', email_verified: false } },
+    op: 'create',
+    path: 'trades/tr_spoof_win_1',
+    payload: { id: 'tr_spoof_win_1', uid: 'user_a', acc: 'live', status: 'win', amount: 100, pnl: 90 },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    name: '17. Re-settling an already settled live trade',
+    auth: { uid: 'user_a', token: { email: 'a@example.com', email_verified: false } },
+    op: 'update',
+    path: 'trades/tr_already_won',
+    payload: { status: 'win', result: 'win', pnl: 90 },
+    expected: 'PERMISSION_DENIED',
+  },
 ];
+

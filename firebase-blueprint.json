@@ -104,6 +104,11 @@
           "type": "string",
           "format": "date-time"
         },
+        "lastTradeId": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"
@@ -240,8 +245,8 @@
         "entryPrice": { "type": "number" },
         "exitPrice": { "type": "number" },
         "pnl": { "type": "number" },
-        "status": { "type": "string", "enum": ["win", "loss", "won", "lost", "draw", "cancelled"] },
-        "result": { "type": "string", "enum": ["win", "loss", "won", "lost", "draw", "cancelled"] },
+        "status": { "type": "string", "enum": ["open", "win", "loss", "won", "lost", "draw", "cancelled"] },
+        "result": { "type": "string", "enum": ["open", "win", "loss", "won", "lost", "draw", "cancelled"] },
         "timeframe": { "type": "string", "maxLength": 16 },
         "openedAtMs": { "type": "number" },
         "endTimeMs": { "type": "number" },
