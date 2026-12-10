@@ -2186,6 +2186,7 @@ function initApp(){
 }
 
 // ── BALANCE ──
+function setText(id,val){ const el=document.getElementById(id); if(el) el.textContent=val; }
 function updateBal(){
   if(!S || !S.bals) return;
   var _balanceEmail=String(STORE.currentUserEmail||STORE.loggedIn||'').toLowerCase();
@@ -2205,7 +2206,6 @@ function updateBal(){
   }
   const b = Number.isFinite(Number(S.bals[S.acc])) ? Number(S.bals[S.acc]) : 0;
   const fmt = '$'+b.toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g,',');
-  const setText=(id,val)=>{const el=document.getElementById(id); if(el) el.textContent=val;};
   const withdrawalLiveView=document.body.classList.contains('withdrawal-topbar-visible');
   setText('top-bal',withdrawalLiveView ? ('$'+S.bals.live.toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g,',')) : fmt);
   setText('acc-type',withdrawalLiveView ? 'LIVE' : (S.acc==='live'?'LIVE':'DEMO'));
