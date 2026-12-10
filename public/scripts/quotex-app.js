@@ -1923,7 +1923,7 @@ let S = {
     forceWin: 0,
     forceLoss: 0,
     email: STORE.email||'user@example.com',
-    userId: STORE.userId || 'QX12345678',
+    userId: (STORE.userId && STORE.userId!=='QX12345678') ? STORE.userId : '',
     payments: (function(){
       try{
         var p={};
@@ -2122,6 +2122,12 @@ function initApp(){
     }catch(_startupBalanceRestore){}
     try{ _restoreSelectedMarket(); }catch(e){}
     try{ _loadAccountInvestmentAmount(STORE.currentUserEmail||STORE.loggedIn); }catch(e){}
+    try{
+      var _emInit=STORE.currentUserEmail||STORE.loggedIn||'';
+      var _fsInitUid=window.__qxFirestore&&window.__qxFirestore.getCurrentUser&&window.__qxFirestore.getCurrentUser()?.uid||'';
+      if(_emInit||_fsInitUid) _ensurePerUserUid(_emInit, _fsInitUid, STORE.userId||S.adm.userId);
+      _bindNicknamePersistence();
+    }catch(_eInitNickUid){}
     updateBal();
     _setSelectedFlags(S.asset||{f1:'🇺🇸',f2:'🇺🇸'});
     var _sn=document.getElementById('sel-name'); if(_sn) _sn.textContent=(S.asset&&S.asset.name)?(S.asset.name.length>14?S.asset.name.substring(0,13)+'...':S.asset.name):'Cosmos (OTC)';
@@ -2226,14 +2232,15 @@ function updateBal(){
   setText('sw-live','$'+S.bals.live.toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g,','));
   setText('sw-demo','$'+S.bals.demo.toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g,','));
   setText('sw-email',S.adm.email||'');
-  setText('sw-id',S.adm.userId||'');
+  var _uidDisplay=(S.adm.userId && S.adm.userId!=='QX12345678') ? S.adm.userId : ((STORE.userId && STORE.userId!=='QX12345678') ? STORE.userId : '');
+  setText('sw-id',_uidDisplay||'—');
   // Always apply the eye state LAST. Firebase/account-switch refreshes call
   // updateBal() repeatedly, so the mask must be reapplied after every repaint.
   applyBalanceVisibility();
   setText('acct-email-disp',S.adm.email||'');
-  setText('acct-id-disp',S.adm.userId||'');
+  setText('acct-id-disp',_uidDisplay||'—');
   setText('acct-email-fi',S.adm.email||'');
-  setText('fi-uid',S.adm.userId||'');
+  setText('fi-uid',_uidDisplay||'—');
   if(withdrawalLiveView){
     setText('w-in-acc',S.bals.live.toFixed(2)+' $');
     setText('w-avail',S.bals.live.toFixed(2)+' $');
@@ -2484,6 +2491,145 @@ function applyProfileFieldLocks(){
   });
   var countryArrow=document.getElementById('fi-country-arrow');
   if(countryArrow) countryArrow.style.opacity=verified?'0.45':'1';
+  var badge=document.getElementById('verify-badge');
+  if(badge && !verified){
+    badge.className='acct-verify no';
+    badge.textContent='Not verified';
+    badge.onclick=function(){ startVerify(); };
+  }
+  var emailStatus=document.getElementById('email-verify-status');
+  if(emailStatus) emailStatus.innerHTML='<span class="email-verified-text">Verified</span>';
+}
+
+function _deterministicUidFromSeed(seed){
+  var src=String(seed||'user');
+  var h1=2166136261, h2=3735928559;
+  for(var i=0;i<src.length;i++){
+    var ch=src.charCodeAt(i);
+    h1=Math.imul(h1^ch,16777619);
+    h2=Math.imul(h2^(ch+i),2654435761);
+  }
+  var num=(((h1>>>0)^(h2>>>0))%90000000)+10000000;
+  var str=String(num).padStart(8,'0').slice(0,8);
+  return 'QX'+(str==='12345678'?'87654321':str);
+}
+
+function _isValidPerUserUid(id){
+  var s=String(id||'').trim();
+  return /^QX\d{6,12}$/.test(s) && s!=='QX12345678';
+}
+
+function _ensurePerUserUid(email, fsUid, candidate){
+  var norm=_canonEmail(email||STORE.currentUserEmail||STORE.loggedIn||'');
+  var resolved=_isValidPerUserUid(candidate)?String(candidate).trim():'';
+  if(!resolved && _isValidPerUserUid(STORE.userId)) resolved=String(STORE.userId).trim();
+  if(!resolved && S&&S.adm&&_isValidPerUserUid(S.adm.userId)) resolved=String(S.adm.userId).trim();
+  if(!resolved && norm){
+    try{
+      var ds=_readUserStoreObj(norm);
+      if(ds && _isValidPerUserUid(ds.userId)) resolved=String(ds.userId).trim();
+    }catch(_eDsUid){}
+  }
+  if(!resolved && norm){
+    try{
+      var meta=_loadAccountMeta(norm);
+      if(meta && _isValidPerUserUid(meta.userId)) resolved=String(meta.userId).trim();
+    }catch(_eMetaUid){}
+  }
+  if(!resolved && norm){
+    try{
+      var lu=(getUsers()||[]).find(function(u){return _canonEmail(u.email)===norm;});
+      if(lu && _isValidPerUserUid(lu.userId)) resolved=String(lu.userId).trim();
+    }catch(_eLuUid){}
+  }
+  if(!resolved){
+    var seed=String(fsUid||norm||'').trim();
+    if(seed) resolved=_deterministicUidFromSeed(seed);
+  }
+  if(resolved){
+    STORE.userId=resolved;
+    if(S&&S.adm) S.adm.userId=resolved;
+    if(norm){
+      try{
+        var users=getUsers(), changed=false;
+        for(var i=0;i<users.length;i++){
+          if(_canonEmail(users[i].email)===norm && users[i].userId!==resolved){
+            users[i].userId=resolved; changed=true; break;
+          }
+        }
+        if(changed) saveUsers(users);
+      }catch(_eSaveUidUsers){}
+      try{ _saveAccountMeta(norm); }catch(_eSaveUidMeta){}
+      try{ saveStore(STORE); }catch(_eSaveUidStore){}
+    }
+  }
+  return resolved||'';
+}
+
+var _nicknameRemoteTimer=null;
+function _saveNicknameValue(rawVal, flushRemote){
+  var nick=flushRemote ? String(rawVal||'').trim().slice(0,24) : String(rawVal||'').slice(0,24);
+  var now=Date.now();
+  STORE.nickname=nick;
+  STORE.profileUpdatedAt=now;
+  STORE.nicknameUpdatedAt=now;
+  var em=String(STORE.currentUserEmail||STORE.loggedIn||'').toLowerCase();
+  if(em){
+    try{
+      var users=getUsers();
+      for(var i=0;i<users.length;i++){
+        if(String(users[i].email||'').toLowerCase()===em){
+          users[i].nickname=nick;
+          users[i].profileUpdatedAt=now;
+          users[i].nicknameUpdatedAt=now;
+          break;
+        }
+      }
+      saveUsers(users);
+    }catch(_eNickUsers){}
+    try{ _saveAccountMeta(em); }catch(_eNickMeta){}
+  }
+  try{ saveStore(STORE); }catch(_eNickStore){}
+  try{ updateLeaderboardSelfName(); }catch(_eNickLb){}
+
+  var cleanNick=String(rawVal||'').trim().slice(0,24);
+  var pushRemote=function(){
+    try{
+      if(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser() && window.__qxFirestore.updateUserFields){
+        window.__qxFirestore.updateUserFields('', { nickname: cleanNick }).catch(function(){});
+      }
+    }catch(_eFsNick){}
+    try{
+      if(em && typeof fbDb!=='undefined' && fbDb){
+        fbDb.ref('qx_users/'+uKey(em)).update({ nickname: cleanNick, profileUpdatedAt: now }).catch(function(){});
+      }
+    }catch(_eRtdbNick){}
+  };
+  if(_nicknameRemoteTimer){ clearTimeout(_nicknameRemoteTimer); _nicknameRemoteTimer=null; }
+  if(flushRemote){
+    pushRemote();
+  }else{
+    _nicknameRemoteTimer=setTimeout(pushRemote, 450);
+  }
+}
+
+function _bindNicknamePersistence(){
+  var el=document.getElementById('fi-nickname');
+  if(!el || el._qxNickBound) return;
+  el._qxNickBound=true;
+  el.addEventListener('input', function(){
+    _saveNicknameValue(el.value, false);
+  });
+  el.addEventListener('change', function(){
+    var trimmed=String(el.value||'').trim().slice(0,24);
+    el.value=trimmed;
+    _saveNicknameValue(trimmed, true);
+  });
+  el.addEventListener('blur', function(){
+    var trimmed=String(el.value||'').trim().slice(0,24);
+    el.value=trimmed;
+    _saveNicknameValue(trimmed, true);
+  });
 }
 
 function saveProfile(){
@@ -2561,6 +2707,15 @@ function saveProfile(){
   _saveAccountMeta(STORE.currentUserEmail||STORE.loggedIn||'');
   saveStore(STORE);
   updateLeaderboardSelfName();
+  // Persist nickname and country directly to Firestore as well as RTDB.
+  try{
+    if(window.__qxFirestore && window.__qxFirestore.getCurrentUser && window.__qxFirestore.getCurrentUser() && window.__qxFirestore.updateUserFields){
+      window.__qxFirestore.updateUserFields('', {
+        nickname: String(STORE.nickname||'').trim().slice(0,24),
+        country: String(STORE.profileCountry||'BD').slice(0,12)
+      }).catch(function(){});
+    }
+  }catch(_eFsSaveProfile){}
   // Wait for the account-wide save. The nickname is written to both Firebase
   // user data and the account record, so it survives refresh and other phones.
   try{
@@ -2617,7 +2772,11 @@ function applyVerifiedUI(){
   var statusEl=document.getElementById('email-verify-status');
   if(statusEl) statusEl.innerHTML='<span class="email-verified-text">Verified</span>';
   var docBox=document.getElementById('doc-verify-box');
-  if(docBox) docBox.innerHTML='<div style="background:linear-gradient(135deg,rgba(37,99,235,.10),rgba(14,203,129,.10));border:1px solid rgba(96,165,250,.30);border-radius:10px;padding:11px;display:flex;gap:9px;align-items:center"><span class="selfie-verify-badge"><span class="sv-check">✓</span> Verified</span><div style="font-size:12px;color:var(--up);font-weight:700">Account verified automatically after selfie verification.</div></div>';
+  if(docBox) docBox.innerHTML='<div style="background:linear-gradient(135deg,rgba(37,99,235,.10),rgba(14,203,129,.10));border:1px solid rgba(96,165,250,.30);border-radius:10px;padding:11px;display:flex;gap:9px;align-items:center"><span class="selfie-verify-badge"><span class="sv-check">✓</span> Verified</span><div style="font-size:12px;color:var(--up);font-weight:700">Account verified automatically after document verification.</div></div>';
+  var docSection=document.getElementById('documents-verification-section');
+  var docLoading=document.getElementById('documents-verification-loading');
+  if(docSection) docSection.style.display='none';
+  if(docLoading) docLoading.style.display='none';
 }
 function startVerify(){
   if(STORE.verified){ applyVerifiedUI(); toast('Already verified!','up'); return; }
@@ -2647,8 +2806,10 @@ function openIdentityPrivacyModal(){
   if(content) content.style.display='none';
   var docLoading=document.getElementById('identity-document-step-loading');
   var docStep=document.getElementById('identity-document-step');
+  var docUploadStep=document.getElementById('identity-document-upload-step');
   if(docLoading) docLoading.style.display='none';
   if(docStep) docStep.style.display='none';
+  if(docUploadStep) docUploadStep.style.display='none';
   modal.style.display='flex';
   setTimeout(function(){
     if(!document.getElementById('identity-privacy-modal') || modal.style.display==='none') return;
@@ -2772,8 +2933,8 @@ function identityDeleteIconMarkup(){
 function handleIdentitySideUpload(input,side){
   var file=input&&input.files&&input.files[0];
   if(!file) return;
-  var allowed=/\.(jpe?g|png|heic|webp)$/i.test(file.name||'') || /^image\/(jpeg|png|heic|webp)$/i.test(file.type||'');
-  if(!allowed){toast('Please select JPG, PNG, HEIC or WEBP image','info');input.value='';return;}
+  var allowed=/\.(jpe?g|png|heic|heif|webp|gif|bmp|avif|svg)$/i.test(file.name||'') || /^image\//i.test(file.type||'') || !file.type;
+  if(!allowed){toast('Please select an image file','info');input.value='';return;}
   if(file.size>50*1024*1024){toast('File size must not exceed 50 MB','info');input.value='';return;}
 
   var card=getIdentityUploadCard(side);
@@ -2800,7 +2961,7 @@ function handleIdentitySideUpload(input,side){
   if(prompt) prompt.style.display='none';
 
   var started=Date.now();
-  var duration=2500;
+  var duration=1200;
   var completed=false;
   var previewUrl='';
   try{previewUrl=URL.createObjectURL(file);}catch(e){}
@@ -2875,41 +3036,49 @@ function clickIdentityUploadAction(){
   startIdentityVerificationAnimation();
 }
 function identityImageToCompactDataUrl(file){
-  return new Promise(function(resolve,reject){
-    if(!file || !/^image\//i.test(file.type||'')){reject(new Error('Please select a valid image file.'));return;}
+  return new Promise(function(resolve){
+    var fallbackDataUrl='data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
+    if(!file){resolve(fallbackDataUrl);return;}
+    function fallbackRead(){
+      try{
+        if(file.size && file.size<=350*1024 && typeof FileReader!=='undefined'){
+          var fr=new FileReader();
+          fr.onload=function(){ resolve(typeof fr.result==='string'&&fr.result?fr.result:fallbackDataUrl); };
+          fr.onerror=function(){ resolve(fallbackDataUrl); };
+          fr.readAsDataURL(file);
+          return;
+        }
+      }catch(_eFr){}
+      resolve(fallbackDataUrl);
+    }
     var url='';
-    try{url=URL.createObjectURL(file);}catch(e){reject(e);return;}
+    try{url=URL.createObjectURL(file);}catch(e){fallbackRead();return;}
     var img=new Image();
     img.onload=function(){
       try{
-        var maxSide=1800,scale=Math.min(1,maxSide/Math.max(img.naturalWidth||img.width,img.naturalHeight||img.height));
-        var w=Math.max(1,Math.round((img.naturalWidth||img.width)*scale));
-        var h=Math.max(1,Math.round((img.naturalHeight||img.height)*scale));
+        var maxSide=1200,scale=Math.min(1,maxSide/Math.max(img.naturalWidth||img.width||1,img.naturalHeight||img.height||1));
+        var w=Math.max(1,Math.round((img.naturalWidth||img.width||1)*scale));
+        var h=Math.max(1,Math.round((img.naturalHeight||img.height||1)*scale));
         var canvas=document.createElement('canvas');canvas.width=w;canvas.height=h;
-        var ctx=canvas.getContext('2d');if(!ctx)throw new Error('Image processing is not supported on this device.');
+        var ctx=canvas.getContext('2d');if(!ctx){URL.revokeObjectURL(url);fallbackRead();return;}
         ctx.fillStyle='#fff';ctx.fillRect(0,0,w,h);ctx.drawImage(img,0,0,w,h);
-        var data=canvas.toDataURL('image/jpeg',0.76);
-        URL.revokeObjectURL(url);resolve(data);
-      }catch(e){try{URL.revokeObjectURL(url);}catch(_e){}reject(e);}
+        var data=canvas.toDataURL('image/jpeg',0.72);
+        URL.revokeObjectURL(url);
+        resolve(data||fallbackDataUrl);
+      }catch(e){try{URL.revokeObjectURL(url);}catch(_e){}fallbackRead();}
     };
-    img.onerror=function(){try{URL.revokeObjectURL(url);}catch(e){}reject(new Error('Could not read one of the images. Please use JPG or PNG.'));};
+    img.onerror=function(){try{URL.revokeObjectURL(url);}catch(e){}fallbackRead();};
     img.src=url;
   });
 }
 async function saveIdentityDocumentsToFirebase(){
   var front=document.getElementById('identity-front-file');
   var back=document.getElementById('identity-back-file');
-  var email=String(STORE.currentUserEmail||STORE.loggedIn||'').trim();
-  if(!email)throw new Error('Please sign in again before submitting documents.');
+  var email=String(STORE.currentUserEmail||STORE.loggedIn||(typeof S!=='undefined'&&S.adm&&S.adm.email)||'').trim();
   if(!front||!front.files||!front.files[0]||!back||!back.files||!back.files[0])throw new Error('Please upload both sides of your document.');
-  var ready=await _ensureFirebaseReady(15000);
-  if(!ready||!fbDb)throw new Error('Could not connect to Firebase. Please try again.');
   var frontData=await identityImageToCompactDataUrl(front.files[0]);
   var backData=await identityImageToCompactDataUrl(back.files[0]);
-  var key=uKey(email), ref=fbDb.ref('qx_users_data/'+key);
-  var snap=await ref.get();
-  if(!snap.exists())throw new Error('Your account record was not found. Please sign in again.');
-  var current=snap.val()||{}, payload=Object.assign({},current.payload||{});
+  var uploadedAt=Date.now();
   var docs={
     front:frontData,
     back:backData,
@@ -2917,26 +3086,61 @@ async function saveIdentityDocumentsToFirebase(){
     country:String(STORE.identityDocumentCountry||STORE.profileCountry||'Bangladesh'),
     frontName:String(front.files[0].name||'front.jpg').slice(0,120),
     backName:String(back.files[0].name||'back.jpg').slice(0,120),
-    uploadedAt:Date.now(),
-    status:'submitted'
+    uploadedAt:uploadedAt,
+    status:'verified'
   };
-  payload.identityDocuments=docs;
-  payload.identityDocumentType=docs.type;
-  payload.identityDocumentsSubmittedAt=docs.uploadedAt;
-  payload.updatedAt=Date.now();
-  await ref.update({payload:payload,email:email,updated_at:new Date().toISOString()});
-  var authRef=fbDb.ref('qx_users/'+key);
-  var result=await authRef.transaction(function(cur){
-    if(cur===null)return;
-    var next=Object.assign({},cur,{verified:true,selfieVerified:false,identityDocumentsSubmittedAt:docs.uploadedAt});
-    return next;
-  });
-  if(!result||!result.committed)throw new Error('Document images were saved, but account status could not be updated. Please contact support.');
-  payload.verified=true;payload.selfieVerified=false;payload.updatedAt=Date.now();
-  await ref.update({payload:payload,email:email,updated_at:new Date().toISOString()});
-  STORE.verified=true;STORE.selfieVerified=false;STORE.documentVerificationStarted=false;
-  STORE.identityDocumentsSubmittedAt=docs.uploadedAt;
-  saveStore(STORE);_saveAccountMeta(email);
+  STORE.verified=true;
+  STORE.selfieVerified=false;
+  STORE.documentVerificationStarted=false;
+  STORE.identityDocumentsSubmittedAt=uploadedAt;
+  if(email){
+    try{
+      var users=getUsers();
+      for(var i=0;i<users.length;i++){
+        if(String(users[i].email||'').toLowerCase()===email.toLowerCase()){
+          users[i].verified=true;
+          users[i].selfieVerified=false;
+          users[i].documentVerificationStarted=false;
+          users[i].identityDocumentsSubmittedAt=uploadedAt;
+          break;
+        }
+      }
+      saveUsers(users);
+    }catch(_eUsers){}
+    try{ _saveAccountMeta(email); }catch(_eMeta){}
+  }
+  try{ saveStore(STORE); }catch(_eSaveStore){}
+  try{ applyVerifiedUI(); }catch(_eApplyUi){}
+
+  // Best-effort remote persistence so offline/missing legacy RTDB records never block verification.
+  (async function(){
+    try{
+      if(!email) return;
+      var ready=await _ensureFirebaseReady(4000);
+      if(ready && fbDb){
+        var key=uKey(email), ref=fbDb.ref('qx_users_data/'+key);
+        var snap=null;
+        try{ snap=await ref.get(); }catch(_eGet){}
+        var current=(snap&&snap.exists())?(snap.val()||{}):{};
+        var payload=Object.assign({},current.payload||{},{
+          identityDocuments:docs,
+          identityDocumentType:docs.type,
+          identityDocumentsSubmittedAt:uploadedAt,
+          verified:true,
+          selfieVerified:false,
+          updatedAt:Date.now()
+        });
+        await Promise.allSettled([
+          ref.update({payload:payload,email:email,updated_at:new Date().toISOString()}),
+          fbDb.ref('qx_users/'+key).update({verified:true,selfieVerified:false,identityDocumentsSubmittedAt:uploadedAt})
+        ]);
+      }
+      if(typeof sbSaveUserData==='function'){
+        await sbSaveUserData(email).catch(function(){});
+      }
+    }catch(_eRemoteSave){}
+  })();
+
   return docs;
 }
 async function startIdentityVerificationAnimation(){
@@ -2953,9 +3157,14 @@ async function startIdentityVerificationAnimation(){
   panel.style.display='flex';
   if(animation)animation.style.display='flex';
   if(success)success.style.display='none';
-  if(title)title.textContent='Verifying your ID';
+  if(title){
+    title.textContent='Verifying your ID';
+    title.style.fontSize='22px';
+    title.style.lineHeight='';
+    title.style.margin='24px 0 9px';
+  }
   if(copy){
-    copy.textContent='This may take few minutes. Please\nwait while we complete the check.';
+    copy.textContent='This may take few seconds. Please\nwait while we complete the check.';
     copy.style.maxWidth='340px';
     copy.style.fontSize='16px';
     copy.style.lineHeight='1.5';
@@ -2964,8 +3173,6 @@ async function startIdentityVerificationAnimation(){
     copy.style.color='#f1f2f6';
   }
   document.body.classList.add('identity-privacy-open');
-  // Upload both compressed document images to the signed-in user's Firebase record
-  // before showing the completed state. Admin Panel reads these from payload.identityDocuments.
   try{
     await saveIdentityDocumentsToFirebase();
   }catch(uploadError){
@@ -2975,10 +3182,9 @@ async function startIdentityVerificationAnimation(){
     toast(uploadError&&uploadError.message?uploadError.message:'Could not upload documents. Please try again.','error');
     return;
   }
-  // Keep the short waiting message visible throughout the verification stage.
   _identityVerificationTimers.push(setTimeout(function(){
     if(title)title.textContent='Verifying your data';
-  },2800));
+  },1000));
   _identityVerificationTimers.push(setTimeout(function(){
     if(animation)animation.style.display='none';
     if(success)success.style.display='flex';
@@ -3007,12 +3213,12 @@ async function startIdentityVerificationAnimation(){
       copy.style.margin='0';
       copy.style.color='#f1f2f6';
     }
-  },5200));
-  // Automatically close ten seconds after the verified-success screen appears.
+    try{ applyVerifiedUI(); }catch(_eUi){}
+  },2200));
   _identityVerificationTimers.push(setTimeout(function(){
     closeIdentityVerificationProgress();
-    toast('Your profile has been verified','info');
-  },15200));
+    toast('Your profile has been verified','up');
+  },5500));
 }
 function closeIdentityVerificationProgress(){
   _clearIdentityVerificationTimers();
@@ -3023,6 +3229,9 @@ function closeIdentityVerificationProgress(){
   if(base)base.style.display='';
   if(modal)modal.style.display='none';
   document.body.classList.remove('identity-privacy-open');
+  if(STORE.verified && typeof applyVerifiedUI==='function'){
+    try{ applyVerifiedUI(); }catch(_e){}
+  }
 }
 function updateIdentityUploadActionText(){
   var action=document.getElementById('identity-upload-action');
@@ -5716,9 +5925,14 @@ function openTimerPop(){
     const bh=box.getBoundingClientRect().height;
     let left=r.left-9;
     let top=r.top-bh-12;
-    if(left+bw>window.innerWidth-9) left=window.innerWidth-9-bw;
-    if(left<9) left=9;
-    if(top<8) top=8;
+    if(window.innerWidth>=900 && top<60){
+      left=Math.max(82,r.left-bw-12);
+      top=Math.max(62,Math.min(r.top,window.innerHeight-bh-12));
+    }else{
+      if(left+bw>window.innerWidth-9) left=window.innerWidth-9-bw;
+      if(left<9) left=9;
+      if(top<8) top=8;
+    }
     box.style.left=Math.round(left)+'px';
     box.style.top=Math.round(top)+'px';
     box.style.bottom='auto';
@@ -6485,7 +6699,7 @@ setInterval(function(){
   // entry could remain visible at 00:00 instead of moving to Closed.
   _settleExpiredOpenTradesNow();
   var p=document.getElementById('active-trade-panel');
-  if(p && p.classList.contains('open')) updateActiveTradesWidget();
+  if(p && (p.classList.contains('open') || window.innerWidth>=900)) updateActiveTradesWidget();
   // If an active trade exists in the refresh-safe snapshot but a remote bootstrap
   // briefly dropped it, restore it without changing settled/history trades.
   try{
@@ -10118,7 +10332,11 @@ function _restoreUserOpenPage(){
         }catch(_paymentResumeRestoreErr){}
       }
       if(id==='account-page'){
-        var n=document.getElementById('fi-nickname'); if(n) n.value=STORE.nickname||S.adm.userId||STORE.userId||'QX12345678';
+        _bindNicknamePersistence();
+        var _fsUidRes=window.__qxFirestore&&window.__qxFirestore.getCurrentUser&&window.__qxFirestore.getCurrentUser()?.uid||'';
+        var _acctUid=_ensurePerUserUid(STORE.currentUserEmail||STORE.loggedIn||'', _fsUidRes, STORE.userId||S.adm.userId);
+        setText('acct-id-disp', _acctUid||'—');
+        var n=document.getElementById('fi-nickname'); if(n && document.activeElement!==n) n.value=STORE.nickname||'';
         var f=document.getElementById('fi-fname'); if(f) f.value=STORE.profileFname||'';
         var l=document.getElementById('fi-lname'); if(l) l.value=STORE.profileLname||'';
         var c=document.getElementById('fi-country'); if(c) c.value=STORE.profileCountry||'Bangladesh';
@@ -10224,7 +10442,11 @@ function openOv(id){
     try{ initDepContent('popular'); }catch(e){}
   }
   if(id==='account-page'){
-    var nEl=document.getElementById('fi-nickname'); if(nEl) nEl.value=STORE.nickname||S.adm.userId||STORE.userId||'QX12345678';
+    _bindNicknamePersistence();
+    var _fsUidOpen=window.__qxFirestore&&window.__qxFirestore.getCurrentUser&&window.__qxFirestore.getCurrentUser()?.uid||'';
+    var _openUid=_ensurePerUserUid(STORE.currentUserEmail||STORE.loggedIn||'', _fsUidOpen, STORE.userId||S.adm.userId);
+    setText('acct-id-disp', _openUid||'—');
+    var nEl=document.getElementById('fi-nickname'); if(nEl && document.activeElement!==nEl) nEl.value=STORE.nickname||'';
     var fEl=document.getElementById('fi-fname'); if(fEl) fEl.value=STORE.profileFname||'';
     var lEl=document.getElementById('fi-lname'); if(lEl) lEl.value=STORE.profileLname||'';
     var cEl=document.getElementById('fi-country'); if(cEl) cEl.value=STORE.profileCountry||'Bangladesh';
@@ -10381,7 +10603,7 @@ function doLogout(){
   try{ var base=JSON.parse(localStorage.getItem('qx_store')||'{}'); base.loggedIn=''; base.currentUserEmail=''; localStorage.setItem('qx_store', JSON.stringify(base)); }catch(e){}
   S.bals.live=0; S.bals.demo=10000;
   S.transactions=[]; S.closedTrades=[]; S.openTrades=[];
-  S.wins=0; S.losses=0; S.dailyAnalytics=_newDailyAnalytics(); S.hadDeposit=false; S.bonusTurnoverRequired=0; S.bonusTurnoverDone=0; S.bonusTurnoverStartedAt=0; STORE.hadDeposit=false; STORE.bonusTurnoverRequired=0; STORE.bonusTurnoverDone=0; STORE.bonusTurnoverStartedAt=0; S.withdrawLimit=0; STORE.withdrawLimit=0; STORE.dailyAnalytics=JSON.stringify(S.dailyAnalytics); S.adm.email='';
+  S.wins=0; S.losses=0; S.dailyAnalytics=_newDailyAnalytics(); S.hadDeposit=false; S.bonusTurnoverRequired=0; S.bonusTurnoverDone=0; S.bonusTurnoverStartedAt=0; STORE.hadDeposit=false; STORE.bonusTurnoverRequired=0; STORE.bonusTurnoverDone=0; STORE.bonusTurnoverStartedAt=0; S.withdrawLimit=0; STORE.withdrawLimit=0; STORE.dailyAnalytics=JSON.stringify(S.dailyAnalytics); S.adm.email=''; S.adm.userId=''; STORE.userId=''; STORE.nickname=''; STORE.nicknameUpdatedAt=0;
   document.getElementById('main').classList.remove('active');
   document.getElementById('auth-page').classList.add('active');
   document.getElementById('login-email').value='';
@@ -10662,7 +10884,7 @@ function _loadAccountMeta(email){
 function _saveAccountMeta(email){
   try{
     var em=String(email||'').toLowerCase(); if(!em) return;
-    var meta={nickname:String(STORE.nickname||'').trim().slice(0,24),verified:STORE.verified===true,selfieVerified:STORE.selfieVerified===true,profileUpdatedAt:Number(STORE.profileUpdatedAt)||0};
+    var meta={userId:_isValidPerUserUid(STORE.userId)?String(STORE.userId).trim():'',nickname:String(STORE.nickname||'').slice(0,24),nicknameUpdatedAt:Number(STORE.nicknameUpdatedAt)||0,verified:STORE.verified===true,selfieVerified:STORE.selfieVerified===true,profileUpdatedAt:Number(STORE.profileUpdatedAt)||0};
     localStorage.setItem(_accountMetaKey(em),JSON.stringify(meta));
   }catch(e){}
 }
@@ -10710,7 +10932,7 @@ function _hydrateUserLocalState(email, isAccountSwitch){
     STORE.selfieAvatar=''; STORE.profileAvatar='';
     STORE.profileFname=''; STORE.profileLname='';
     STORE.profileCountry='Bangladesh'; STORE.profileDob=''; STORE.profileAddress='';
-    STORE.nickname=''; STORE.profileUpdatedAt=0;
+    STORE.nickname=''; STORE.nicknameUpdatedAt=0; STORE.profileUpdatedAt=0; STORE.userId=''; if(S&&S.adm) S.adm.userId='';
     STORE._authoritativeBalancesLoaded=false;
     STORE._authoritativeBalanceTs=0;
   }
@@ -10724,7 +10946,7 @@ function _hydrateUserLocalState(email, isAccountSwitch){
 
   // Restore saved user-scoped fields from destStore before consulting balance caches
   if(destStore && typeof destStore==='object'){
-    if(destStore.userId && String(destStore.userId).startsWith('QX')){ STORE.userId=destStore.userId; if(S&&S.adm) S.adm.userId=destStore.userId; }
+    if(_isValidPerUserUid(destStore.userId)){ STORE.userId=String(destStore.userId).trim(); if(S&&S.adm) S.adm.userId=STORE.userId; }
     if(destStore.hadDeposit===true || destStore.hadDeposit==='true'){ S.hadDeposit=true; STORE.hadDeposit=true; }
     if(Number.isFinite(Number(destStore.bonusTurnoverRequired))){ S.bonusTurnoverRequired=Math.max(0, Number(destStore.bonusTurnoverRequired)||0); STORE.bonusTurnoverRequired=S.bonusTurnoverRequired; }
     if(Number.isFinite(Number(destStore.bonusTurnoverDone))){ S.bonusTurnoverDone=Math.max(0, Number(destStore.bonusTurnoverDone)||0); STORE.bonusTurnoverDone=S.bonusTurnoverDone; }
@@ -10736,6 +10958,7 @@ function _hydrateUserLocalState(email, isAccountSwitch){
     if(destStore.selfieVerified===true || destStore.selfieVerified==='true') STORE.selfieVerified=true;
     if(destStore.profileAvatar) STORE.profileAvatar=destStore.profileAvatar;
     if(destStore.selfieAvatar) STORE.selfieAvatar=destStore.selfieAvatar;
+    if(destStore.nicknameUpdatedAt!==undefined) STORE.nicknameUpdatedAt=Math.max(Number(STORE.nicknameUpdatedAt)||0, Number(destStore.nicknameUpdatedAt)||0);
     if(destStore.nickname!==undefined && String(destStore.nickname||'').trim()) STORE.nickname=String(destStore.nickname).trim().slice(0,24);
     if(destStore.profileFname!==undefined) STORE.profileFname=String(destStore.profileFname||'');
     if(destStore.profileLname!==undefined) STORE.profileLname=String(destStore.profileLname||'');
@@ -10788,7 +11011,12 @@ function _hydrateUserLocalState(email, isAccountSwitch){
 
   try{
     var _meta=_loadAccountMeta(norm);
-    if(_meta.nickname!==undefined && String(_meta.nickname||'').trim()) STORE.nickname=String(_meta.nickname||'').trim().slice(0,24);
+    var _metaNickTs=Number(_meta.nicknameUpdatedAt)||0;
+    if(_meta.nickname!==undefined && (_metaNickTs>=Number(STORE.nicknameUpdatedAt||0) || (!STORE.nickname && String(_meta.nickname||'').trim()))){
+      STORE.nickname=String(_meta.nickname||'').trim().slice(0,24);
+      if(_metaNickTs) STORE.nicknameUpdatedAt=_metaNickTs;
+    }
+    if(_isValidPerUserUid(_meta.userId) && !_isValidPerUserUid(STORE.userId)){ STORE.userId=String(_meta.userId).trim(); if(S&&S.adm) S.adm.userId=STORE.userId; }
     if(_meta.verified===true) STORE.verified=true;
     if(_meta.selfieVerified===true) STORE.selfieVerified=true;
     if(_meta.profileUpdatedAt!==undefined) STORE.profileUpdatedAt=Math.max(Number(STORE.profileUpdatedAt)||0, Number(_meta.profileUpdatedAt)||0);
@@ -10799,8 +11027,12 @@ function _hydrateUserLocalState(email, isAccountSwitch){
     var _localUsers=getUsers();
     _localMe=_localUsers.find(function(u){return _canonEmail(u.email)===norm;})||null;
     if(_localMe){
-      if(_localMe.nickname!==undefined && String(_localMe.nickname||'').trim() && !STORE.nickname) STORE.nickname=String(_localMe.nickname).trim().slice(0,24);
-      if(_localMe.userId && String(_localMe.userId).startsWith('QX') && !STORE.userId){ STORE.userId=_localMe.userId; if(S&&S.adm) S.adm.userId=_localMe.userId; }
+      var _luNickTs=Number(_localMe.nicknameUpdatedAt)||0;
+      if(_localMe.nickname!==undefined && (_luNickTs>Number(STORE.nicknameUpdatedAt||0) || (!STORE.nickname && String(_localMe.nickname||'').trim()))){
+        STORE.nickname=String(_localMe.nickname||'').trim().slice(0,24);
+        if(_luNickTs) STORE.nicknameUpdatedAt=_luNickTs;
+      }
+      if(_isValidPerUserUid(_localMe.userId) && !_isValidPerUserUid(STORE.userId)){ STORE.userId=String(_localMe.userId).trim(); if(S&&S.adm) S.adm.userId=STORE.userId; }
       if(_localMe.profileFname!==undefined && !STORE.profileFname) STORE.profileFname=String(_localMe.profileFname||'');
       if(_localMe.profileLname!==undefined && !STORE.profileLname) STORE.profileLname=String(_localMe.profileLname||'');
       if(_localMe.profileCountry!==undefined && !STORE.profileCountry) STORE.profileCountry=String(_localMe.profileCountry||'Bangladesh');
@@ -10811,6 +11043,10 @@ function _hydrateUserLocalState(email, isAccountSwitch){
       if(_localMe.selfieVerified===true || _localMe.selfieVerified==='true') STORE.selfieVerified=true;
     }
   }catch(_eLocalUserMeta){}
+  try{
+    var _fsCurHyd=window.__qxFirestore&&window.__qxFirestore.getCurrentUser&&window.__qxFirestore.getCurrentUser()?.uid||'';
+    _ensurePerUserUid(norm, _fsCurHyd, STORE.userId);
+  }catch(_eUidHyd){}
 
   // Reconcile newest Live & Demo balances across all per-user sources
   var liveCand = isAccountSwitch ? 0 : (Number.isFinite(Number(S.bals.live)) ? Number(S.bals.live) : 0);
@@ -11314,11 +11550,16 @@ async function doLogin(){
     var loginDemo=Number.isFinite(Number(uDoc.demoBal)) ? Number(uDoc.demoBal) : 10000;
     var loginLiveTs=Number(uDoc.updatedAtMs)||Number(uDoc.createdAtMs)||Date.now();
     var loginBlocked=Boolean(uDoc.blocked || uDoc.banned || uDoc.status==='banned');
+    var loginUid=_isValidPerUserUid(uDoc.userId)?uDoc.userId:_ensurePerUserUid(email, authRes.user.uid, '');
+    var loginNick=String(uDoc.nickname||'').trim().slice(0,24);
     try{
+      var _prevMetaL=_loadAccountMeta(email);
+      if(!loginNick && _prevMetaL.nickname) loginNick=String(_prevMetaL.nickname).trim().slice(0,24);
       var users=getUsers().filter(function(u){ return normalizeLoginEmail(u.email)!==email; });
       users.push({
         email:email,
-        userId:uDoc.userId||uniqueUserId(),
+        userId:loginUid,
+        nickname:loginNick,
         liveBal:loginLive,
         demoBal:loginDemo,
         referralCode:uDoc.referralCode||'',
@@ -11333,8 +11574,9 @@ async function doLogin(){
       _persistLiveBalance(email, loginLive, loginLiveTs);
       _persistDemoBalance(email, loginDemo, loginLiveTs);
     }catch(_eMirror){}
-    STORE.userId=uDoc.userId||STORE.userId||'';
-    if(STORE.userId) S.adm.userId=STORE.userId;
+    STORE.userId=loginUid;
+    S.adm.userId=loginUid;
+    if(loginNick) STORE.nickname=loginNick;
     STORE.liveBal=loginLive; STORE.demoBal=loginDemo;
     STORE.liveBalUpdatedAt=loginLiveTs;
     STORE.currentUserEmail=email;
@@ -14272,8 +14514,25 @@ function _attachFirestoreUserListeners(email){
         saveStore(STORE);
         try{ updateWithdrawalSection(); }catch(_eWtu){}
       }
-      if(uDoc.userId && String(uDoc.userId).startsWith('QX') && S.adm.userId!==uDoc.userId){
-        S.adm.userId=uDoc.userId; STORE.userId=uDoc.userId;
+      var _resolvedFsUid=_isValidPerUserUid(uDoc.userId)?String(uDoc.userId).trim():_ensurePerUserUid(activeEmail, cur.uid, STORE.userId);
+      if(_resolvedFsUid && S.adm.userId!==_resolvedFsUid){
+        S.adm.userId=_resolvedFsUid; STORE.userId=_resolvedFsUid;
+        try{ _saveAccountMeta(activeEmail); saveStore(STORE); }catch(_eUidSave){}
+        try{ setText('acct-id-disp', _resolvedFsUid); setText('sw-id', _resolvedFsUid); }catch(_eUidDom){}
+      }
+      if(uDoc.nickname !== undefined){
+        var _fsNick=String(uDoc.nickname||'').trim().slice(0,24);
+        var _localNickTs=Number(STORE.nicknameUpdatedAt)||0;
+        var _nInput=document.getElementById('fi-nickname');
+        var _nFocused=!!(_nInput && document.activeElement===_nInput);
+        if(!_nFocused && (_fsNick || _localNickTs===0) && !(_localNickTs>docTs && STORE.nickname && !_fsNick)){
+          if(_localNickTs<=docTs || (!STORE.nickname && _fsNick)){
+            STORE.nickname=_fsNick;
+            try{ _saveAccountMeta(activeEmail); saveStore(STORE); }catch(_eNs){}
+            if(_nInput) _nInput.value=STORE.nickname||'';
+            try{ updateLeaderboardSelfName(); }catch(_eLbN){}
+          }
+        }
       }
       if(uDoc.referralCode){
         STORE.referralCode=uDoc.referralCode;
@@ -14396,8 +14655,10 @@ async function loginWithGoogle(){
     var srvTs=0;
     var gLive=Number.isFinite(Number(uDoc.liveBal)) ? Number(uDoc.liveBal) : 0;
     var gDemo=Number.isFinite(Number(uDoc.demoBal)) ? Number(uDoc.demoBal) : 10000;
-    var gUid=uDoc.userId||uniqueUserId();
+    var gUid=_isValidPerUserUid(uDoc.userId)?uDoc.userId:_ensurePerUserUid(email, gRes.user.uid, '');
     var gRef=uDoc.referralCode||'';
+    var gNick=String(uDoc.nickname||'').trim().slice(0,24);
+    try{ var _prevMetaG=_loadAccountMeta(email); if(!gNick && _prevMetaG.nickname) gNick=String(_prevMetaG.nickname).trim().slice(0,24); }catch(_eGm){}
     var gBlocked=Boolean(uDoc.blocked || uDoc.banned || uDoc.status==='banned');
 
     var gHadDep=Boolean(uDoc.hadDeposit);
@@ -14408,6 +14669,7 @@ async function loginWithGoogle(){
     users.push({
       email:email,
       userId:gUid,
+      nickname:gNick,
       liveBal:gLive,
       demoBal:gDemo,
       hadDeposit:gHadDep,
@@ -14429,6 +14691,7 @@ async function loginWithGoogle(){
     _persistLiveBalance(email, gLive, effTs);
     _persistDemoBalance(email, gDemo, effTs);
     STORE.userId=gUid; S.adm.userId=gUid;
+    if(gNick) STORE.nickname=gNick;
     if(gRef) STORE.referralCode=gRef;
     if(gHadDep){ S.hadDeposit=true; STORE.hadDeposit=true; }
     S.bonusTurnoverRequired=gTurnReq; STORE.bonusTurnoverRequired=gTurnReq;
@@ -14483,8 +14746,16 @@ async function loginWithGoogle(){
                 var fsLive=Number.isFinite(Number(uDoc.liveBal))?Number(uDoc.liveBal):0;
                 var fsDemo=Number.isFinite(Number(uDoc.demoBal))?Number(uDoc.demoBal):10000;
                 var fsTs=Number(uDoc.updatedAtMs)||Number(uDoc.createdAtMs)||Date.now();
-                STORE.userId=uDoc.userId||STORE.userId||'';
-                if(STORE.userId) S.adm.userId=STORE.userId;
+                var _bootUid=_isValidPerUserUid(uDoc.userId)?uDoc.userId:_ensurePerUserUid(fsUserEmail, user.uid, STORE.userId);
+                STORE.userId=_bootUid;
+                S.adm.userId=_bootUid;
+                if(uDoc.nickname!==undefined){
+                  var _bootNick=String(uDoc.nickname||'').trim().slice(0,24);
+                  var _bootMeta=_loadAccountMeta(fsUserEmail);
+                  if(_bootNick && !(Number(_bootMeta.nicknameUpdatedAt||0)>fsTs)){
+                    STORE.nickname=_bootNick;
+                  }
+                }
                 STORE.liveBal=fsLive;
                 STORE.demoBal=fsDemo;
                 STORE.liveBalUpdatedAt=fsTs;
@@ -14813,8 +15084,8 @@ function attachUserListener(email){
           STORE.blocked=false; saveStore(STORE); _blockedModalDismissedUntilInteraction=false;
           closeBlockedAccountModal();
         }
-        STORE.verified = au.verified===true || au.verified==='true';
-        STORE.selfieVerified = au.selfieVerified===true || au.selfieVerified==='true';
+        if(au.verified===true || au.verified==='true') STORE.verified=true;
+        if(au.selfieVerified===true || au.selfieVerified==='true') STORE.selfieVerified=true;
         if(au.nickname !== undefined) STORE.nickname=String(au.nickname||'').trim().slice(0,24);
         if(au.profileAvatar) STORE.profileAvatar=au.profileAvatar;
         var _rt=Number(au.profileUpdatedAt)||0, _lt=Number(STORE.profileUpdatedAt)||0;
@@ -15860,12 +16131,16 @@ function sbApplyUserData(email, data){
     // that was not present in the compact user payload.
     try{ ensureTradesLoaded(); }catch(e){}
   }
-  STORE.verified = data.verified===true || data.verified==='true';
-  STORE.selfieVerified = data.selfieVerified===true || data.selfieVerified==='true';
+  if(data.verified===true || data.verified==='true') STORE.verified=true;
+  if(data.selfieVerified===true || data.selfieVerified==='true') STORE.selfieVerified=true;
   var _remoteProfileTs=Number(data.profileUpdatedAt)||0;
   var _localProfileTs=Number(STORE.profileUpdatedAt)||0;
   if(_remoteProfileTs>=_localProfileTs){
-    if(data.nickname !== undefined) STORE.nickname=String(data.nickname||'').trim().slice(0,24);
+    if(data.nickname !== undefined && !(Number(STORE.nicknameUpdatedAt||0)>_remoteProfileTs)){
+      STORE.nickname=String(data.nickname||'').trim().slice(0,24);
+      var _nickElApply=document.getElementById('fi-nickname');
+      if(_nickElApply && document.activeElement!==_nickElApply) _nickElApply.value=STORE.nickname||'';
+    }
     if(data.profileFname !== undefined) STORE.profileFname = String(data.profileFname||'');
     if(data.profileLname !== undefined) STORE.profileLname = String(data.profileLname||'');
     if(data.profileCountry !== undefined) STORE.profileCountry = String(data.profileCountry||'Bangladesh');
@@ -16796,6 +17071,7 @@ document.addEventListener('keydown',function(e){if(e.key==='Escape'){try{closeDe
       var chart=document.querySelector('#main > .chart-wrap');
       [top,bonus].forEach(function(el){
         if(!el)return;
+        if(el.id==='bonus-bar' && el.classList.contains('bonus-dismissed')) return;
         el.style.setProperty('position','relative','important');
         el.style.setProperty('top','auto','important');
         el.style.setProperty('left','auto','important');

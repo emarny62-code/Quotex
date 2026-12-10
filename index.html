@@ -299,6 +299,14 @@ or resident of tax purposes
 <!-- MAIN APP -->
 <div id="main" class="page">
   <div class="topbar">
+    <div class="desk-brand" onclick="closeAllOv()" title="Quotex">
+      <svg class="desk-brand-ico" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+        <path d="M16 3L5 8.5v9.8c0 5.6 4.7 10 11 11.7 6.3-1.7 11-6.1 11-11.7V8.5L16 3z" stroke="#f1f5f9" stroke-width="2.2" stroke-linejoin="round"/>
+        <path d="M11 18V12.5M16 20V10.5M21 17V13.5" stroke="#13b05b" stroke-width="2.4" stroke-linecap="round"/>
+      </svg>
+      <span class="desk-brand-name">QUOTEX</span>
+      <span class="desk-brand-sub">WEB TRADING PLATFORM</span>
+    </div>
     <div class="acc-badge" onclick="event.stopPropagation();toggleAccSw()">
       <span class="account-logo live-logo" id="live-account-logo" aria-hidden="true"><svg viewBox="0 0 18 17" width="18" height="17" fill="none"><use id="balance-level-icon" href="#icon-profile-level-standart"></use></svg></span>
       <span class="account-logo demo-logo" id="demo-account-logo" aria-hidden="true"><svg viewBox="0 0 20 18" fill="currentColor" width="18" height="18"><path d="M16 10V13.7996C16 14.1677 15.8166 14.5047 15.5263 14.6693L11.7354 16.8183C11.3154 17.0568 10.9309 17.3639 10.5926 17.7307C10.2611 18.0898 9.73886 18.0898 9.40743 17.7307C9.06914 17.3639 8.68457 17.0568 8.26457 16.8183L4.47371 14.6693C4.18343 14.5047 4 14.1677 4 13.7996L4 10L9.29371 12.7154C9.74623 12.8622 10.2373 12.8676 10.7063 12.7154L16 10Z"></path><path d="M9.81684 10.9577L0.482026 6.55771C-0.16012 6.25507 -0.161231 4.74558 0.482026 4.44234L9.81684 0.0423499C9.93655 -0.0141166 10.0635 -0.0141166 10.1832 0.0423499L19.518 4.44234C20.1601 4.74499 20.1612 6.25448 19.518 6.55771L10.1832 10.9577C10.0639 11.0139 9.93703 11.0139 9.81684 10.9577Z"></path><path d="M18 9.00012L20 8V14.0001C20 14.5524 19.5523 15.0001 19 15.0001C18.4477 15.0001 18 14.5524 18 14.0001V9.00012Z"></path></svg></span>
@@ -312,6 +320,7 @@ or resident of tax purposes
       <span class="nb-dot" id="notif-count">3</span>
     </div>
     <button class="dep-btn" onclick="openDepositLive()">Deposit</button>
+    <button type="button" class="desk-wit-btn" onclick="openOv('withdrawal-page')">Withdrawal</button>
   </div>
   <div class="acc-sw" id="acc-sw" style="display:none">
     <div class="asw-hdr">
@@ -417,14 +426,6 @@ or resident of tax purposes
   <button class="pr-close" type="button" onclick="hidePremiumTradeResult()">×</button>
 </div>
 
-<div id="active-trade-panel" class="active-trade-panel">
-      <div class="active-trade-head">
-        <button id="active-tab-btn" class="active-trade-head-btn on" onclick="showActiveTradeTab('active')"><span>Trades</span><span class="tab-count" id="active-trade-head-count">0</span></button>
-        <button id="closed-tab-btn" class="active-trade-head-btn" onclick="showActiveTradeTab('closed')"><span>Close</span><span class="tab-count" id="closed-trade-head-count">0</span></button>
-      </div>
-      <div id="active-trade-section" class="active-trade-section"><div id="active-trade-list"></div></div>
-      <div id="closed-trade-section" class="active-trade-section hidden"><div id="closed-trade-list"></div></div>
-    </div>
   </div>
   <div class="trade-bot">
     <div class="asset-row">
@@ -462,6 +463,14 @@ or resident of tax purposes
       <button type="button" class="btn-up" data-trade-direction="up"><span class="trade-btn-txt">Buy</span><span class="trade-btn-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="18" x2="12" y2="6"></line><polyline points="7 11 12 6 17 11"></polyline></svg></span></button>
       <button type="button" class="btn-dn" data-trade-direction="down"><span class="trade-btn-txt">Sell</span><span class="trade-btn-ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="6" x2="12" y2="18"></line><polyline points="7 13 12 18 17 13"></polyline></svg></span></button>
     </div>
+  </div>
+  <div id="active-trade-panel" class="active-trade-panel">
+    <div class="active-trade-head">
+      <button id="active-tab-btn" class="active-trade-head-btn on" onclick="showActiveTradeTab('active')"><span>Trades</span><span class="tab-count" id="active-trade-head-count">0</span></button>
+      <button id="closed-tab-btn" class="active-trade-head-btn" onclick="showActiveTradeTab('closed')"><span>Close</span><span class="tab-count" id="closed-trade-head-count">0</span></button>
+    </div>
+    <div id="active-trade-section" class="active-trade-section"><div id="active-trade-list"></div></div>
+    <div id="closed-trade-section" class="active-trade-section hidden"><div id="closed-trade-list"></div></div>
   </div>
   <div class="bnav">
     <div class="bnav-item on" onclick="closeOv('payments-page');closeAllOv()"><svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><path d="M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zm1.5 12.5h11l-3.4-4.6-2.5 3.2-1.8-2.2-3.3 3.6z"></path></svg></div>
@@ -561,7 +570,7 @@ or resident of tax purposes
 <div class="fi-wrap"><div class="fi-lbl">First Name</div><div class="fi"><input id="fi-fname" placeholder="Empty"></div></div>
 <div class="fi-wrap"><div class="fi-lbl">Last Name</div><div class="fi"><input id="fi-lname" placeholder="Empty"></div></div>
 <div class="fi-wrap"><div class="fi-lbl">Date of birth</div><div class="fi" style="justify-content:space-between"><input type="date" id="fi-dob" style="background:transparent;border:none;outline:none;color:var(--text);font-size:13px;width:100%;font-family:var(--font)"></div></div>
-<div class="fi-wrap"><div class="fi-lbl">Email</div><div class="fi"><span style="flex:1;font-size:12px" id="acct-email-fi">user@example.com</span><div class="fi-right" id="email-verify-status">Unverified <button class="resend-btn" onclick="sendVerifyEmail()">RESEND</button></div></div></div>
+<div class="fi-wrap"><div class="fi-lbl">Email</div><div class="fi"><span style="flex:1;font-size:12px" id="acct-email-fi">user@example.com</span><div class="fi-right" id="email-verify-status"><span class="email-verified-text">Verified</span></div></div></div>
 
 <div class="fi-wrap"><div class="fi-lbl">Country</div><div class="fi"><select id="fi-country" style="background:transparent;border:none;outline:none;color:var(--text);font-size:13px;width:100%;font-family:var(--font);appearance:none;cursor:pointer"><option value="Bangladesh">Bangladesh</option><option value="India">India</option><option value="Pakistan">Pakistan</option><option value="Nepal">Nepal</option><option value="United Arab Emirates">United Arab Emirates</option><option value="Saudi Arabia">Saudi Arabia</option><option value="United Kingdom">United Kingdom</option><option value="United States">United States</option><option value="Canada">Canada</option><option value="Australia">Australia</option></select><span id="fi-country-arrow" style="color:var(--text2);font-size:11px;pointer-events:none">▾</span></div></div>
 <div class="fi-wrap"><div class="fi-lbl">Address</div><div class="fi"><input id="fi-address" placeholder="Empty"></div></div>
@@ -643,8 +652,8 @@ or resident of tax purposes
           <span id="identity-upload-country-flag">🇧🇩</span>
           <span id="identity-upload-selected-type-text">Identity Card</span>
         </div>
-        <input id="identity-front-file" type="file" accept="image/jpeg,image/png,image/heic,image/webp" hidden onchange="handleIdentitySideUpload(this,'front')">
-        <input id="identity-back-file" type="file" accept="image/jpeg,image/png,image/heic,image/webp" hidden onchange="handleIdentitySideUpload(this,'back')">
+        <input id="identity-front-file" type="file" accept="image/*" hidden onchange="handleIdentitySideUpload(this,'front')">
+        <input id="identity-back-file" type="file" accept="image/*" hidden onchange="handleIdentitySideUpload(this,'back')">
         <div class="identity-upload-card" onclick="document.getElementById('identity-front-file').click()">
           <span class="identity-upload-icon" aria-hidden="true"><svg class="identity-upload-cloud-logo" viewBox="0 0 24 24" width="36" height="36" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round"><path d="M20 16.2a4.2 4.2 0 0 0-1.1-8.25A6.1 6.1 0 0 0 7.2 6.7a4.8 4.8 0 0 0-.4 9.5"/><path d="M12 21V11m-4 4 4-4 4 4"/></svg></span>
           <span class="identity-upload-copy"><strong>Front side <b>*</b></strong><span id="identity-front-prompt">Choose from your<br>device</span></span>

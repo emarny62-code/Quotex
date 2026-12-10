@@ -13500,3 +13500,511 @@ html #more-page{
     display:block!important;
   }
 }
+
+/* Desktop-only header controls hidden on mobile (< 900px) so phone layout stays untouched */
+.desk-brand,
+.desk-wit-btn{
+  display:none!important;
+}
+
+/* Desktop / Laptop Trading Workspace (>= 900px) */
+@media (min-width:900px){
+  html #main.active{
+    display:grid!important;
+    grid-template-columns:74px minmax(0,1fr) 268px!important;
+    grid-template-rows:54px auto minmax(0,1fr)!important;
+    height:100dvh!important;
+    max-height:100dvh!important;
+    overflow:hidden!important;
+    background:#1c1f2b!important;
+  }
+
+  /* 1. Top Header Bar */
+  html #main.active > .topbar,
+  html[data-qx-theme="twilight"] #main.active > .topbar{
+    grid-column:1 / -1!important;
+    grid-row:1!important;
+    height:54px!important;
+    min-height:54px!important;
+    max-height:54px!important;
+    padding:0 14px 0 18px!important;
+    gap:10px!important;
+    border-bottom:1px solid rgba(255,255,255,.06)!important;
+    z-index:60!important;
+  }
+  html #main.active > .topbar .desk-brand{
+    order:0!important;
+    display:inline-flex!important;
+    align-items:center!important;
+    gap:9px!important;
+    cursor:pointer!important;
+    user-select:none!important;
+    margin-right:10px!important;
+    flex:0 0 auto!important;
+  }
+  html #main.active > .topbar .desk-brand-ico{
+    width:24px!important;
+    height:24px!important;
+    flex:0 0 24px!important;
+    display:block!important;
+  }
+  html #main.active > .topbar .desk-brand-name{
+    font-family:var(--font)!important;
+    font-size:15px!important;
+    font-weight:800!important;
+    letter-spacing:.6px!important;
+    color:#f8fafc!important;
+  }
+  html #main.active > .topbar .desk-brand-sub{
+    font-family:var(--font)!important;
+    font-size:10.5px!important;
+    font-weight:600!important;
+    letter-spacing:.5px!important;
+    color:#697489!important;
+    padding-left:10px!important;
+    border-left:1px solid rgba(255,255,255,.10)!important;
+    white-space:nowrap!important;
+  }
+  html #main.active > .topbar .tb-space{
+    order:1!important;
+    flex:1 1 auto!important;
+  }
+  html #main.active > .topbar .notif-btn,
+  html[data-qx-theme="twilight"] #main.active > .topbar .notif-btn{
+    order:2!important;
+    height:34px!important;
+    min-height:34px!important;
+    max-height:34px!important;
+    border-radius:6px!important;
+  }
+  html #main.active > .topbar .acc-badge,
+  html[data-qx-theme="twilight"] #main.active > .topbar .acc-badge{
+    order:3!important;
+    height:34px!important;
+    min-height:34px!important;
+    max-height:34px!important;
+    padding:0 12px!important;
+    border-radius:6px!important;
+  }
+  html #main.active > .topbar .dep-btn{
+    order:4!important;
+    height:34px!important;
+    min-height:34px!important;
+    line-height:34px!important;
+    padding:0 16px!important;
+    border-radius:6px!important;
+    font-size:13px!important;
+  }
+  html #main.active > .topbar .desk-wit-btn{
+    order:5!important;
+    display:inline-flex!important;
+    align-items:center!important;
+    justify-content:center!important;
+    height:34px!important;
+    min-height:34px!important;
+    padding:0 14px!important;
+    border-radius:6px!important;
+    background:#2c3242!important;
+    border:1px solid rgba(255,255,255,.08)!important;
+    color:#e2e8f0!important;
+    font-family:var(--font)!important;
+    font-size:13px!important;
+    font-weight:600!important;
+    cursor:pointer!important;
+    white-space:nowrap!important;
+    flex:0 0 auto!important;
+    transition:background .15s,border-color .15s!important;
+  }
+  html #main.active > .topbar .desk-wit-btn:hover{
+    background:#363d51!important;
+    border-color:rgba(255,255,255,.15)!important;
+  }
+
+  /* Account switcher anchored top-right under the account badge */
+  html #main.active > #acc-sw,
+  html body.payments-open #main.active > #acc-sw,
+  html body.withdrawal-topbar-visible #main.active > #acc-sw{
+    left:auto!important;
+    right:16px!important;
+    top:56px!important;
+    z-index:2500!important;
+  }
+
+  /* 2. Left Vertical Navigation Rail */
+  html body #main.active > .bnav,
+  html body #main.active > .bnav.active-trades-open,
+  html body.payments-open #main.active > .bnav,
+  html body.withdrawal-topbar-visible #main.active > .bnav,
+  html body:has(#top-page.open) #main.active > .bnav,
+  html body.account-scroll-reference #main.active > .bnav,
+  html[data-qx-theme="twilight"] #main.active > .bnav{
+    position:relative!important;
+    left:auto!important;
+    right:auto!important;
+    top:auto!important;
+    bottom:auto!important;
+    grid-column:1!important;
+    grid-row:2 / -1!important;
+    width:74px!important;
+    height:auto!important;
+    min-height:0!important;
+    display:flex!important;
+    flex-direction:column!important;
+    align-items:stretch!important;
+    justify-content:flex-start!important;
+    padding:10px 6px 12px!important;
+    gap:6px!important;
+    background:#1c1f2b!important;
+    border-top:none!important;
+    border-right:1px solid rgba(255,255,255,.06)!important;
+    z-index:40!important;
+    box-sizing:border-box!important;
+  }
+  html #main.active > .bnav > .bnav-item{
+    flex:0 0 auto!important;
+    width:100%!important;
+    height:auto!important;
+    min-height:54px!important;
+    padding:8px 4px!important;
+    border-radius:7px!important;
+    gap:5px!important;
+    justify-content:center!important;
+    color:#7c869a!important;
+    transition:background .15s,color .15s!important;
+  }
+  html #main.active > .bnav > .bnav-item:hover{
+    background:rgba(255,255,255,.05)!important;
+    color:#e2e8f0!important;
+  }
+  html #main.active > .bnav > .bnav-item.on{
+    background:#1d85df!important;
+    color:#ffffff!important;
+  }
+  html #main.active > .bnav > .bnav-item.on svg,
+  html #main.active > .bnav > .bnav-item.on .hq-bnav-icon{
+    color:#ffffff!important;
+  }
+  html #main.active > .bnav > .bnav-item::after{
+    display:block!important;
+    font-family:var(--font)!important;
+    font-size:9px!important;
+    font-weight:700!important;
+    letter-spacing:.35px!important;
+    text-transform:uppercase!important;
+    line-height:1.1!important;
+    text-align:center!important;
+    white-space:nowrap!important;
+  }
+  html #main.active > .bnav > .bnav-item:nth-child(1)::after{content:'Trade'!important;}
+  html #main.active > .bnav > .bnav-item:nth-child(2)::after{content:'Support'!important;}
+  html #main.active > .bnav > .bnav-item:nth-child(3)::after{content:'Account'!important;}
+  html #main.active > .bnav > .bnav-item:nth-child(4)::after{content:'Contest'!important;}
+  html #main.active > .bnav > .bnav-item:nth-child(5)::after{content:'More'!important;}
+  html #main.active > .bnav > .bnav-item .bnav-badge{
+    top:4px!important;
+    right:7px!important;
+    left:auto!important;
+  }
+
+  /* 3. Center Column: Bonus Banner + Full-Height Chart */
+  html #main.active > #bonus-bar{
+    grid-column:2!important;
+    grid-row:2!important;
+    width:calc(100% - 20px)!important;
+    margin:8px 10px 2px!important;
+    height:28px!important;
+    min-height:28px!important;
+  }
+  html #main.active > #bonus-bar.bonus-dismissed{
+    display:none!important;
+    height:0!important;
+    margin:0!important;
+  }
+  html #main.active > .chart-wrap{
+    grid-column:2!important;
+    grid-row:3!important;
+    height:auto!important;
+    min-height:0!important;
+    position:relative!important;
+  }
+  html #main.active #active-trade-box{
+    top:10px!important;
+    left:12px!important;
+  }
+  html #main.active .left-col{
+    top:auto!important;
+    bottom:42px!important;
+    left:12px!important;
+    gap:6px!important;
+  }
+  html #main.active #lb-threedot{
+    display:none!important;
+  }
+  html #main.active #chart-sub-tools{
+    display:flex!important;
+    flex-direction:column!important;
+    gap:6px!important;
+  }
+  html #main.active .tf-pop,
+  html #main.active .ct-pop{
+    top:auto!important;
+    bottom:42px!important;
+    left:58px!important;
+    right:auto!important;
+  }
+
+  /* 4. Right Column: Trade Controls + Docked Open/Closed Trades Panel */
+  html #main.active > .trade-bot,
+  html #main.active > .trade-bot.active-trades-open{
+    grid-column:3!important;
+    grid-row:2 / 3!important;
+    align-self:start!important;
+    width:268px!important;
+    min-width:268px!important;
+    max-width:268px!important;
+    display:flex!important;
+    flex-direction:column!important;
+    padding:12px 12px 12px!important;
+    background:#222633!important;
+    border-top:none!important;
+    border-left:1px solid rgba(255,255,255,.06)!important;
+    box-sizing:border-box!important;
+    z-index:25!important;
+  }
+  /* Make Row 2 auto and Row 3 take remaining height, with trade-bot spanning Row 2 and #active-trade-panel sharing Column 3 seamlessly via sub-flex?
+     Better: give #main.active rows [54px auto auto 1fr] so bonus-bar sits in Row 2, chart-wrap spans Row 3/-1, trade-bot spans Row 2/4, and #active-trade-panel sits in Row 4! */
+  html #main.active{
+    grid-template-rows:54px auto auto minmax(0,1fr)!important;
+  }
+  html #main.active > .chart-wrap{
+    grid-column:2!important;
+    grid-row:3 / -1!important;
+  }
+  html #main.active > .trade-bot,
+  html #main.active > .trade-bot.active-trades-open{
+    grid-column:3!important;
+    grid-row:2 / 4!important;
+  }
+  html #main.active > .trade-bot > .asset-row{
+    flex-direction:column!important;
+    align-items:stretch!important;
+    gap:10px!important;
+    margin-bottom:12px!important;
+  }
+  html #main.active > .trade-bot .asset-pill{
+    width:100%!important;
+    padding:8px 10px!important;
+    border-radius:6px!important;
+    background:#2a2f3e!important;
+    border:1px solid rgba(255,255,255,.07)!important;
+    box-sizing:border-box!important;
+  }
+  html #main.active > .trade-bot .asset-pill .a-pay{
+    margin-left:auto!important;
+  }
+  html #main.active > .trade-bot .pend-row{
+    width:100%!important;
+    justify-content:space-between!important;
+    padding:0 2px!important;
+  }
+  html #main.active > .trade-bot > .inp-row{
+    grid-template-columns:1fr!important;
+    gap:12px!important;
+    margin-bottom:10px!important;
+  }
+  html #main.active > .trade-bot .pay-row{
+    margin-bottom:10px!important;
+  }
+  html #main.active > .trade-bot .trade-btns{
+    grid-template-columns:1fr!important;
+    gap:8px!important;
+  }
+  html #main.active > .trade-bot .btn-up,
+  html #main.active > .trade-bot .btn-dn{
+    height:44px!important;
+    min-height:44px!important;
+    border-radius:6px!important;
+    font-size:15px!important;
+  }
+
+  /* Docked Trades / Close Panel beneath Buy & Sell */
+  html #main.active > #active-trade-panel{
+    grid-column:3!important;
+    grid-row:4!important;
+    position:static!important;
+    left:auto!important;
+    right:auto!important;
+    bottom:auto!important;
+    transform:none!important;
+    visibility:visible!important;
+    opacity:1!important;
+    pointer-events:auto!important;
+    width:100%!important;
+    height:100%!important;
+    min-height:130px!important;
+    max-height:none!important;
+    border-radius:0!important;
+    background:#222633!important;
+    border-top:1px solid rgba(255,255,255,.07)!important;
+    border-left:1px solid rgba(255,255,255,.06)!important;
+    box-shadow:none!important;
+    display:flex!important;
+    flex-direction:column!important;
+    overflow:hidden!important;
+    z-index:20!important;
+  }
+  html #main.active > #active-trade-panel .active-trade-head{
+    height:42px!important;
+    min-height:42px!important;
+    padding:0 8px!important;
+    gap:6px!important;
+    background:#222633!important;
+    border-bottom:1px solid rgba(255,255,255,.07)!important;
+    flex-shrink:0!important;
+  }
+  html #main.active > #active-trade-panel .active-trade-head-btn{
+    height:42px!important;
+    padding:0 8px!important;
+    border:none!important;
+    border-bottom:2px solid transparent!important;
+    border-radius:0!important;
+    background:transparent!important;
+    box-shadow:none!important;
+    font-size:13px!important;
+    font-weight:700!important;
+    color:#8b94a5!important;
+  }
+  html #main.active > #active-trade-panel .active-trade-head-btn.on{
+    color:#ffffff!important;
+    background:transparent!important;
+    border-bottom:2px solid #1d85df!important;
+    box-shadow:none!important;
+  }
+  html #main.active > #active-trade-panel .active-trade-head-btn#closed-tab-btn::before{
+    font-size:14px!important;
+  }
+  html #main.active > #active-trade-panel .active-trade-section{
+    flex:1 1 auto!important;
+    height:auto!important;
+    min-height:0!important;
+    overflow-y:auto!important;
+    padding-bottom:8px!important;
+  }
+  html #main.active > #active-trade-panel .active-trade-row,
+  html #main.active > #active-trade-panel .closed-trade-row{
+    min-height:58px!important;
+    padding:9px 10px!important;
+  }
+  html #main.active > #active-trade-panel .active-trade-market,
+  html #main.active > #active-trade-panel .closed-trade-market{
+    font-size:12.5px!important;
+  }
+  html #main.active > #active-trade-panel .active-trade-rem{
+    font-size:13px!important;
+  }
+  html #main.active > #active-trade-panel .active-trade-empty{
+    padding:20px 12px!important;
+    font-size:11.5px!important;
+  }
+
+  /* 5. Clean Laptop Overlays & Drawers */
+  html #help-page,
+  html #more-page{
+    top:54px!important;
+    left:74px!important;
+    right:auto!important;
+    bottom:0!important;
+    width:360px!important;
+    max-width:calc(100vw - 74px)!important;
+    border-right:1px solid rgba(255,255,255,.08)!important;
+    box-shadow:14px 0 36px rgba(0,0,0,.45)!important;
+    z-index:35!important;
+  }
+  html body.payments-open #payments-page{
+    top:54px!important;
+    left:74px!important;
+    right:0!important;
+    bottom:0!important;
+    z-index:35!important;
+  }
+  html body.payments-open #main.active > .topbar{
+    z-index:60!important;
+  }
+  html #asset-page{
+    top:58px!important;
+    left:82px!important;
+    right:auto!important;
+    bottom:auto!important;
+    width:420px!important;
+    max-width:calc(100vw - 96px)!important;
+    height:min(640px,calc(100dvh - 74px))!important;
+    border-radius:10px!important;
+    border:1px solid rgba(255,255,255,.09)!important;
+    box-shadow:0 20px 52px rgba(0,0,0,.6)!important;
+    overflow:hidden!important;
+  }
+  html .ov:not(#adm):not(#help-page):not(#more-page):not(#asset-page) > .ov-body{
+    max-width:820px!important;
+    width:100%!important;
+    margin-left:auto!important;
+    margin-right:auto!important;
+  }
+  html #dep-page #dep-content{
+    max-width:820px!important;
+    width:100%!important;
+    margin:0 auto!important;
+  }
+
+  /* Light theme harmony on desktop */
+  html[data-qx-theme="light"] #main.active{
+    background:#f1f4f9!important;
+  }
+  html[data-qx-theme="light"] #main.active > .topbar{
+    background:#ffffff!important;
+    border-bottom-color:rgba(24,32,44,.10)!important;
+  }
+  html[data-qx-theme="light"] #main.active > .topbar .desk-brand-name{
+    color:#1e293b!important;
+  }
+  html[data-qx-theme="light"] #main.active > .topbar .desk-brand-sub{
+    color:#64748b!important;
+    border-left-color:rgba(24,32,44,.12)!important;
+  }
+  html[data-qx-theme="light"] #main.active > .topbar .desk-wit-btn{
+    background:#eef2f7!important;
+    border-color:rgba(24,32,44,.12)!important;
+    color:#1e293b!important;
+  }
+  html[data-qx-theme="light"] #main.active > .bnav{
+    background:#ffffff!important;
+    border-right-color:rgba(24,32,44,.10)!important;
+  }
+  html[data-qx-theme="light"] #main.active > .trade-bot,
+  html[data-qx-theme="light"] #main.active > #active-trade-panel,
+  html[data-qx-theme="light"] #main.active > #active-trade-panel .active-trade-head{
+    background:#ffffff!important;
+    border-color:rgba(24,32,44,.10)!important;
+  }
+  html[data-qx-theme="light"] #main.active > .trade-bot .asset-pill{
+    background:#f1f5f9!important;
+    border-color:rgba(24,32,44,.10)!important;
+  }
+  html[data-qx-theme="light"] #main.active > .trade-bot .a-name,
+  html[data-qx-theme="light"] #main.active > .trade-bot .pay-val,
+  html[data-qx-theme="light"] #main.active > #active-trade-panel .active-trade-head-btn.on{
+    color:#0f172a!important;
+  }
+  html[data-qx-theme="light"] #main.active > .trade-bot .qx-field-box,
+  html[data-qx-theme="light"] #main.active > .trade-bot .qx-field-label,
+  html[data-qx-theme="light"] #main.active > .trade-bot .qx-field-wrap:has(#invest-switch) .switch-row{
+    background:#ffffff!important;
+    border-color:rgba(24,32,44,.18)!important;
+  }
+  html[data-qx-theme="light"] #main.active > .trade-bot #timer-inp,
+  html[data-qx-theme="light"] #main.active > .trade-bot .qx-field-wrap:has(#invest-inp) .invest-amount-inline,
+  html[data-qx-theme="light"] #main.active > .trade-bot .qx-field-wrap:has(#invest-inp) .invest-amount-inline #invest-inp,
+  html[data-qx-theme="light"] #main.active > .trade-bot .qx-field-wrap:has(#invest-inp) .invest-amount-inline #invest-unit{
+    color:#0f172a!important;
+  }
+}
+

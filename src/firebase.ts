@@ -241,9 +241,26 @@ function toEpochMs(val: unknown): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
+function deterministicUserId(seed: string): string {
+  const src = String(seed || 'user');
+  let h1 = 2166136261;
+  let h2 = 3735928559;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 16777619);
+    h2 = Math.imul(h2 ^ (ch + i), 2654435761);
+  }
+  const num = (((h1 >>> 0) ^ (h2 >>> 0)) % 90000000) + 10000000;
+  const str = String(num).padStart(8, '0').slice(0, 8);
+  return `QX${str === '12345678' ? '87654321' : str}`;
+}
+
 function randomUserId(): string {
   let digits = '';
-  for (let i = 0; i < 8; i++) digits += String(Math.floor(Math.random() * 10));
+  do {
+    digits = '';
+    for (let i = 0; i < 8; i++) digits += String(Math.floor(Math.random() * 10));
+  } while (digits === '12345678');
   return `QX${digits}`;
 }
 
@@ -419,10 +436,15 @@ export interface FsUserRecord {
 }
 
 function mapUserDoc(uid: string, raw: Record<string, unknown>): FsUserRecord {
+  const rawUidCode = String(raw.userId || '').trim();
+  const resolvedUserId =
+    rawUidCode && rawUidCode !== 'QX12345678'
+      ? rawUidCode
+      : deterministicUserId(String(raw.uid || uid || raw.email || 'user'));
   return {
     uid: String(raw.uid || uid),
     email: normalizeEmail(raw.email || ''),
-    userId: String(raw.userId || ''),
+    userId: resolvedUserId,
     nickname: String(raw.nickname || ''),
     country: String(raw.country || 'BD'),
     countryCode: String(raw.countryCode || raw.country || 'BD'),
@@ -478,7 +500,8 @@ export async function ensureUserDoc(
     const email = rawEmail.length >= 3 ? rawEmail : `${cleanId(user.uid, 'u')}@quotex.app`;
     const country = (cleanStr(profileExtras.country || profileExtras.countryCode || 'BD', 12, 'BD') || 'BD').toUpperCase();
     const nickname = cleanStr(profileExtras.nickname || user.displayName || '', 40);
-    const userId = cleanStr(profileExtras.userId || randomUserId(), 32);
+    const extraUserId = cleanStr(profileExtras.userId || '', 32).trim();
+    const userId = extraUserId && extraUserId !== 'QX12345678' ? extraUserId : randomUserId();
     const demoBal = 10000;
     const referralCode = await allocateUniqueReferralCode(user.uid, profileExtras.referralCode);
 
