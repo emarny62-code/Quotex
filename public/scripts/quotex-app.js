@@ -5168,95 +5168,668 @@ function _drawChartCore(){
     ctx.fillText('Beginning of trade', beginTradeX-6, TH+12);
   }
   ctx.restore();
-  drawIndicatorOverlays(ctx, vis, py, plotW, plotH, TH, STEP, CW);
+  drawIndicatorOverlays(ctx, vis, py, plotW, plotH, TH, STEP, CW, cx, displayData, startIdx);
 }
 
 // ── Indicators ──
-let activeIndicators = new Set();
-function drawIndicatorOverlays(ctx, vis, py, plotW, plotH, TH, STEP, CW){
+var _QX_IND_STORE_KEY = 'qx_active_indicators_v1';
+let activeIndicators = (function(){
+  try{
+    var raw = JSON.parse(localStorage.getItem(_QX_IND_STORE_KEY) || '[]');
+    if(Array.isArray(raw)) return new Set(raw.filter(function(x){ return typeof x==='string' && (IND_TREND.indexOf(x)>=0 || IND_OSC.indexOf(x)>=0); }).slice(0,3));
+  }catch(_e){}
+  return new Set();
+})();
+function _saveActiveIndicators(){
+  try{ localStorage.setItem(_QX_IND_STORE_KEY, JSON.stringify(Array.from(activeIndicators))); }catch(_e){}
+}
+function _indSMA(arr, period){
+  var out = new Array(arr.length).fill(NaN);
+  if(period <= 0 || arr.length < period) return out;
+  var sum = 0;
+  for(var i=0; i<arr.length; i++){
+    sum += arr[i];
+    if(i >= period) sum -= arr[i - period];
+    if(i >= period - 1) out[i] = sum / period;
+  }
+  return out;
+}
+function _indEMA(arr, period){
+  var out = new Array(arr.length).fill(NaN);
+  if(period <= 0 || arr.length === 0) return out;
+  var k = 2 / (period + 1);
+  var prev = arr[0];
+  out[0] = prev;
+  for(var i=1; i<arr.length; i++){
+    prev = arr[i] * k + prev * (1 - k);
+    out[i] = prev;
+  }
+  return out;
+}
+function _indSMMA(arr, period){
+  var out = new Array(arr.length).fill(NaN);
+  if(period <= 0 || arr.length < period) return out;
+  var sum = 0;
+  for(var i=0; i<period; i++) sum += arr[i];
+  var prev = sum / period;
+  out[period - 1] = prev;
+  for(var j=period; j<arr.length; j++){
+    prev = (prev * (period - 1) + arr[j]) / period;
+    out[j] = prev;
+  }
+  return out;
+}
+function _indTR(data){
+  var out = new Array(data.length).fill(0);
+  for(var i=0; i<data.length; i++){
+    var h = Number(data[i].h), l = Number(data[i].l);
+    if(i === 0){ out[i] = Math.max(0, h - l); }
+    else{
+      var pc = Number(data[i - 1].c);
+      out[i] = Math.max(h - l, Math.abs(h - pc), Math.abs(l - pc));
+    }
+  }
+  return out;
+}
+function _indATR(data, period){
+  var tr = _indTR(data);
+  var out = new Array(data.length).fill(NaN);
+  if(data.length < period) return out;
+  var sum = 0;
+  for(var i=0; i<period; i++) sum += tr[i];
+  var prev = sum / period;
+  out[period - 1] = prev;
+  for(var j=period; j<data.length; j++){
+    prev = (prev * (period - 1) + tr[j]) / period;
+    out[j] = prev;
+  }
+  return out;
+}
+function _indStrokeSeries(ctx, vals, idxToX, py, plotW, color, width, dash, shiftBars){
+  var shift = Number(shiftBars) || 0;
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = width || 1.5;
+  ctx.setLineDash(dash || []);
+  ctx.beginPath();
+  var started = false;
+  for(var i=0; i<vals.length; i++){
+    var v = vals[i];
+    if(!Number.isFinite(v)){ started = false; continue; }
+    var x = idxToX(i + shift);
+    var y = py(v);
+    if(!Number.isFinite(x) || !Number.isFinite(y)){ started = false; continue; }
+    if(!started){ ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+  ctx.restore();
+}
+function drawIndicatorOverlays(ctx, vis, py, plotW, plotH, TH, STEP, CW, cxFn, fullData, startIdx){
   if(!activeIndicators || activeIndicators.size===0) return;
-  if(typeof py !== 'function') return;
-  var all = [...vis];
-  var closes = all.map(c=>c.c);
-  var n = closes.length;
-  if(n<2) return;
-  function iToX(i){ return i*STEP + CW/2; }
-  activeIndicators.forEach(function(ind){
-    ctx.save(); ctx.lineWidth=1.5; ctx.setLineDash([]);
-    if(ind==='Moving Average' || ind==='Supertrend'){
-      var period=14; var col=ind==='Supertrend'?'#a855f7':'#f0b90b';
-      ctx.strokeStyle=col; ctx.beginPath(); var started=false;
-      for(var i=period-1; i<n; i++){
-        var sum=0; for(var k=0; k<period; k++) sum+=closes[i-k];
-        var ma=sum/period; var x=iToX(i); var y=py(ma);
-        if(!started){ ctx.moveTo(x,y); started=true; } else ctx.lineTo(x,y);
-      }
-      ctx.stroke();
-    }
-    else if(ind==='Bollinger Bands'){
-      var per=20, mult=2; ctx.strokeStyle='rgba(24,144,255,0.7)';
-      var upper=[], lower=[], mid=[];
-      for(var i=per-1; i<n; i++){
-        var s=0; for(var k=0; k<per; k++) s+=closes[i-k];
-        var m=s/per; var v=0; for(var k=0; k<per; k++) v+=Math.pow(closes[i-k]-m,2);
-        var sd=Math.sqrt(v/per);
-        upper.push({i,v:m+mult*sd}); lower.push({i,v:m-mult*sd}); mid.push({i,v:m});
-      }
-      ctx.strokeStyle='rgba(240,185,11,0.5)'; ctx.lineWidth=1;
-      ctx.beginPath(); mid.forEach((p,j)=>{ var x=p.i*STEP+CW/2, y=py(p.v); j===0?ctx.moveTo(x,y):ctx.lineTo(x,y); }); ctx.stroke();
-      ctx.strokeStyle='rgba(24,144,255,0.7)'; ctx.lineWidth=1.5;
-      ctx.beginPath(); upper.forEach((p,j)=>{ var x=p.i*STEP+CW/2, y=py(p.v); j===0?ctx.moveTo(x,y):ctx.lineTo(x,y); }); ctx.stroke();
-      ctx.beginPath(); lower.forEach((p,j)=>{ var x=p.i*STEP+CW/2, y=py(p.v); j===0?ctx.moveTo(x,y):ctx.lineTo(x,y); }); ctx.stroke();
-    }
-    else if(ind==='RSI'){
-      var rsiH=Math.min(40, plotH*0.15), rsiY=TH+plotH-rsiH-2, rsiPer=14;
-      ctx.fillStyle='rgba(14,17,23,0.7)'; ctx.fillRect(0, rsiY, plotW, rsiH);
-      ctx.strokeStyle='rgba(255,255,255,0.06)'; ctx.lineWidth=1; ctx.strokeRect(0, rsiY, plotW, rsiH);
-      ctx.fillStyle='#848e9c'; ctx.font='9px monospace'; ctx.textAlign='left';
-      ctx.fillText('RSI(14)', 4, rsiY+11);
-      var rsiVals=[];
-      for(var i=rsiPer; i<n; i++){
-        var gains=0, losses=0;
-        for(var k=1; k<=rsiPer; k++){
-          var d=closes[i-k+1]-closes[i-k];
-          if(d>0) gains+=d; else losses-=d;
-        }
-        var ag=gains/rsiPer, al=losses/rsiPer;
-        var rs=al===0?100:ag/al;
-        rsiVals.push({i, v:100-(100/(1+rs))});
-      }
-      ctx.strokeStyle='#a855f7'; ctx.lineWidth=1.5;
-      ctx.beginPath();
-      rsiVals.forEach((p,j)=>{ var x=p.i*STEP+CW/2; var y=rsiY+rsiH*(1-p.v/100); j===0?ctx.moveTo(x,y):ctx.lineTo(x,y); });
-      ctx.stroke();
-      ctx.strokeStyle='rgba(255,255,255,0.15)'; ctx.lineWidth=1; ctx.setLineDash([3,3]);
-      [70,50,30].forEach(function(level){ var ly=rsiY+rsiH*(1-level/100); ctx.beginPath(); ctx.moveTo(0,ly); ctx.lineTo(plotW,ly); ctx.stroke(); });
-      ctx.setLineDash([]);
-    }
-    else if(ind==='MACD'){
-      var macdH=Math.min(40, plotH*0.15), macdY=TH+plotH-macdH-2;
-      ctx.fillStyle='rgba(14,17,23,0.7)'; ctx.fillRect(0, macdY, plotW, macdH);
-      ctx.fillStyle='#848e9c'; ctx.font='9px monospace'; ctx.textAlign='left';
-      ctx.fillText('MACD(12,26,9)', 4, macdY+11);
-      function ema(data, period){ var k=2/(period+1), em=data[0], res=[em]; for(var i=1;i<data.length;i++){ em=data[i]*k+em*(1-k); res.push(em); } return res; }
-      if(closes.length>26){
-        var ema12=ema(closes,12), ema26=ema(closes,26);
-        var macdLine=ema12.map((v,i)=>v-ema26[i]);
-        var signal=ema(macdLine,9);
-        var mn=Math.min.apply(null,macdLine), mx=Math.max.apply(null,macdLine);
-        var range=Math.abs(mx-mn)||0.001;
-        ctx.strokeStyle='#1890ff'; ctx.lineWidth=1.5;
-        ctx.beginPath();
-        macdLine.forEach((v,i)=>{ var x=i*STEP+CW/2; var y=macdY+macdH/2-(v/range)*macdH*0.4; i===0?ctx.moveTo(x,y):ctx.lineTo(x,y); });
-        ctx.stroke();
-        ctx.strokeStyle='#f0b90b'; ctx.lineWidth=1;
-        ctx.beginPath();
-        signal.forEach((v,i)=>{ var x=i*STEP+CW/2; var y=macdY+macdH/2-(v/range)*macdH*0.4; i===0?ctx.moveTo(x,y):ctx.lineTo(x,y); });
-        ctx.stroke();
-      }
-    }
-    ctx.restore();
+  if(typeof py !== 'function' || !Array.isArray(vis) || vis.length < 2) return;
+  var data = (Array.isArray(fullData) && fullData.length >= vis.length) ? fullData : vis;
+  var baseIdx = (Array.isArray(fullData) && fullData.length >= vis.length && Number.isFinite(Number(startIdx))) ? Number(startIdx) : 0;
+  var n = data.length;
+  if(n < 2) return;
+  var closes = new Array(n), highs = new Array(n), lows = new Array(n), opens = new Array(n), meds = new Array(n);
+  for(var bi=0; bi<n; bi++){
+    var cd = data[bi];
+    var co = Number(cd.o), ch = Number(cd.h), cl = Number(cd.l), cc = Number(cd.c);
+    opens[bi] = co; highs[bi] = ch; lows[bi] = cl; closes[bi] = cc;
+    meds[bi] = (ch + cl) / 2;
+  }
+  function absToX(absIdx){
+    if(typeof cxFn === 'function') return cxFn(absIdx - baseIdx);
+    return (absIdx - baseIdx) * STEP + CW / 2;
+  }
+  var visStart = Math.max(0, baseIdx - 2);
+  var visEnd = Math.min(n - 1, baseIdx + vis.length + 2);
+
+  // Separate active indicators into trend overlays vs stacked bottom oscillators
+  var trendList = [], oscList = [];
+  activeIndicators.forEach(function(name){
+    if(IND_OSC.indexOf(name) >= 0) oscList.push(name);
+    else trendList.push(name);
   });
+
+  // ── Trend Overlays (clipped to chart plot) ──
+  if(trendList.length){
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, TH, plotW, Math.max(1, plotH - 22));
+    ctx.clip();
+
+    trendList.forEach(function(ind){
+      ctx.save();
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([]);
+
+      if(ind === 'Moving Average'){
+        var ma14 = _indSMA(closes, 14);
+        _indStrokeSeries(ctx, ma14, absToX, py, plotW, '#f0b90b', 1.7);
+      }
+      else if(ind === 'Bollinger Bands'){
+        var per = 20, mult = 2;
+        var mid = _indSMA(closes, per);
+        var upper = new Array(n).fill(NaN), lower = new Array(n).fill(NaN);
+        for(var i=per-1; i<n; i++){
+          var m = mid[i], v = 0;
+          for(var k=0; k<per; k++){ var d = closes[i-k] - m; v += d*d; }
+          var sd = Math.sqrt(v / per);
+          upper[i] = m + mult * sd;
+          lower[i] = m - mult * sd;
+        }
+        // Subtle band fill
+        ctx.fillStyle = 'rgba(24,144,255,0.08)';
+        ctx.beginPath();
+        var fStart = -1;
+        for(var fi=Math.max(per-1, visStart); fi<=visEnd; fi++){
+          if(!Number.isFinite(upper[fi])) continue;
+          if(fStart < 0){ fStart = fi; ctx.moveTo(absToX(fi), py(upper[fi])); }
+          else ctx.lineTo(absToX(fi), py(upper[fi]));
+        }
+        if(fStart >= 0){
+          for(var ri=visEnd; ri>=fStart; ri--){
+            if(Number.isFinite(lower[ri])) ctx.lineTo(absToX(ri), py(lower[ri]));
+          }
+          ctx.closePath();
+          ctx.fill();
+        }
+        _indStrokeSeries(ctx, mid, absToX, py, plotW, 'rgba(240,185,11,0.75)', 1.1);
+        _indStrokeSeries(ctx, upper, absToX, py, plotW, 'rgba(24,144,255,0.85)', 1.5);
+        _indStrokeSeries(ctx, lower, absToX, py, plotW, 'rgba(24,144,255,0.85)', 1.5);
+      }
+      else if(ind === 'Alligator'){
+        var jaw = _indSMMA(meds, 13);
+        var teeth = _indSMMA(meds, 8);
+        var lips = _indSMMA(meds, 5);
+        _indStrokeSeries(ctx, jaw, absToX, py, plotW, '#3b82f6', 1.6, [], 8);
+        _indStrokeSeries(ctx, teeth, absToX, py, plotW, '#ef4444', 1.5, [], 5);
+        _indStrokeSeries(ctx, lips, absToX, py, plotW, '#0ecb81', 1.4, [], 3);
+      }
+      else if(ind === 'Envelopes'){
+        var ePer = 14;
+        var eMid = _indSMA(closes, ePer);
+        var avgPct = 0, cntPct = 0;
+        for(var pi=Math.max(1, visStart); pi<=visEnd; pi++){
+          if(closes[pi] > 0){ avgPct += Math.abs(highs[pi] - lows[pi]) / closes[pi]; cntPct++; }
+        }
+        var envPct = cntPct ? Math.max(0.00025, Math.min(0.02, (avgPct / cntPct) * 1.8)) : 0.001;
+        var eUp = new Array(n).fill(NaN), eLo = new Array(n).fill(NaN);
+        for(var ei=ePer-1; ei<n; ei++){
+          eUp[ei] = eMid[ei] * (1 + envPct);
+          eLo[ei] = eMid[ei] * (1 - envPct);
+        }
+        _indStrokeSeries(ctx, eMid, absToX, py, plotW, 'rgba(240,185,11,0.55)', 1, [3,3]);
+        _indStrokeSeries(ctx, eUp, absToX, py, plotW, '#0ecb81', 1.4);
+        _indStrokeSeries(ctx, eLo, absToX, py, plotW, '#f6465d', 1.4);
+      }
+      else if(ind === 'Fractal'){
+        var fEnd = Math.min(n - 3, visEnd);
+        var fFrom = Math.max(2, visStart);
+        for(var j=fFrom; j<=fEnd; j++){
+          var isUp = highs[j] > highs[j-1] && highs[j] > highs[j-2] && highs[j] >= highs[j+1] && highs[j] >= highs[j+2];
+          var isDn = lows[j] < lows[j-1] && lows[j] < lows[j-2] && lows[j] <= lows[j+1] && lows[j] <= lows[j+2];
+          var fx = absToX(j);
+          if(isUp){
+            var fy = py(highs[j]) - 8;
+            ctx.fillStyle = '#0ecb81';
+            ctx.beginPath(); ctx.moveTo(fx, fy - 6); ctx.lineTo(fx - 4.5, fy); ctx.lineTo(fx + 4.5, fy); ctx.closePath(); ctx.fill();
+          }
+          if(isDn){
+            var fy2 = py(lows[j]) + 8;
+            ctx.fillStyle = '#f6465d';
+            ctx.beginPath(); ctx.moveTo(fx, fy2 + 6); ctx.lineTo(fx - 4.5, fy2); ctx.lineTo(fx + 4.5, fy2); ctx.closePath(); ctx.fill();
+          }
+        }
+      }
+      else if(ind === 'Ichimoku Cloud'){
+        function midHL(endIdx, len){
+          if(endIdx < len - 1) return NaN;
+          var hi = -Infinity, lo = Infinity;
+          for(var q=endIdx-len+1; q<=endIdx; q++){ if(highs[q]>hi) hi=highs[q]; if(lows[q]<lo) lo=lows[q]; }
+          return (hi + lo) / 2;
+        }
+        var tenkan = new Array(n).fill(NaN), kijun = new Array(n).fill(NaN);
+        var senA = new Array(n).fill(NaN), senB = new Array(n).fill(NaN);
+        for(var ik=0; ik<n; ik++){
+          tenkan[ik] = midHL(ik, 9);
+          kijun[ik] = midHL(ik, 26);
+          if(Number.isFinite(tenkan[ik]) && Number.isFinite(kijun[ik])) senA[ik] = (tenkan[ik] + kijun[ik]) / 2;
+          senB[ik] = midHL(ik, 52);
+        }
+        // Kumo cloud fill between shifted Senkou A and B
+        for(var ci=25; ci<n-1; ci++){
+          var a0=senA[ci], b0=senB[ci], a1=senA[ci+1], b1=senB[ci+1];
+          if(!Number.isFinite(a0)||!Number.isFinite(b0)||!Number.isFinite(a1)||!Number.isFinite(b1)) continue;
+          var x0=absToX(ci+26), x1=absToX(ci+27);
+          if(x1 < 0 || x0 > plotW) continue;
+          ctx.fillStyle = (a0+a1 >= b0+b1) ? 'rgba(14,203,129,0.12)' : 'rgba(246,70,93,0.12)';
+          ctx.beginPath();
+          ctx.moveTo(x0, py(a0)); ctx.lineTo(x1, py(a1)); ctx.lineTo(x1, py(b1)); ctx.lineTo(x0, py(b0));
+          ctx.closePath(); ctx.fill();
+        }
+        _indStrokeSeries(ctx, senA, absToX, py, plotW, 'rgba(14,203,129,0.65)', 1, [], 26);
+        _indStrokeSeries(ctx, senB, absToX, py, plotW, 'rgba(246,70,93,0.65)', 1, [], 26);
+        _indStrokeSeries(ctx, tenkan, absToX, py, plotW, '#38bdf8', 1.4);
+        _indStrokeSeries(ctx, kijun, absToX, py, plotW, '#f6465d', 1.4);
+        _indStrokeSeries(ctx, closes, absToX, py, plotW, 'rgba(168,85,247,0.65)', 1.1, [2,2], -26);
+      }
+      else if(ind === 'Keltner channel'){
+        var kEma = _indEMA(closes, 20);
+        var kAtr = _indATR(data, 10);
+        var kUp = new Array(n).fill(NaN), kLo = new Array(n).fill(NaN);
+        for(var ki=0; ki<n; ki++){
+          if(Number.isFinite(kEma[ki]) && Number.isFinite(kAtr[ki])){
+            kUp[ki] = kEma[ki] + 1.5 * kAtr[ki];
+            kLo[ki] = kEma[ki] - 1.5 * kAtr[ki];
+          }
+        }
+        ctx.fillStyle = 'rgba(6,182,212,0.08)';
+        ctx.beginPath();
+        var kStart = -1;
+        for(var kf=Math.max(0, visStart); kf<=visEnd; kf++){
+          if(!Number.isFinite(kUp[kf])) continue;
+          if(kStart < 0){ kStart = kf; ctx.moveTo(absToX(kf), py(kUp[kf])); }
+          else ctx.lineTo(absToX(kf), py(kUp[kf]));
+        }
+        if(kStart >= 0){
+          for(var kr=visEnd; kr>=kStart; kr--){
+            if(Number.isFinite(kLo[kr])) ctx.lineTo(absToX(kr), py(kLo[kr]));
+          }
+          ctx.closePath(); ctx.fill();
+        }
+        _indStrokeSeries(ctx, kEma, absToX, py, plotW, 'rgba(245,158,11,0.85)', 1.2);
+        _indStrokeSeries(ctx, kUp, absToX, py, plotW, '#06b6d4', 1.4);
+        _indStrokeSeries(ctx, kLo, absToX, py, plotW, '#06b6d4', 1.4);
+      }
+      else if(ind === 'Parabolic SAR'){
+        var afStart = 0.02, afStep = 0.02, afMax = 0.2;
+        var bull = closes[1] >= closes[0];
+        var sar = bull ? lows[0] : highs[0];
+        var ep = bull ? highs[0] : lows[0];
+        var af = afStart;
+        for(var ps=1; ps<n; ps++){
+          sar = sar + af * (ep - sar);
+          if(bull){
+            sar = Math.min(sar, lows[ps-1], ps>=2 ? lows[ps-2] : lows[ps-1]);
+            if(lows[ps] < sar){
+              bull = false; sar = ep; ep = lows[ps]; af = afStart;
+            }else if(highs[ps] > ep){
+              ep = highs[ps]; af = Math.min(afMax, af + afStep);
+            }
+          }else{
+            sar = Math.max(sar, highs[ps-1], ps>=2 ? highs[ps-2] : highs[ps-1]);
+            if(highs[ps] > sar){
+              bull = true; sar = ep; ep = highs[ps]; af = afStart;
+            }else if(lows[ps] < ep){
+              ep = lows[ps]; af = Math.min(afMax, af + afStep);
+            }
+          }
+          if(ps >= visStart && ps <= visEnd){
+            ctx.fillStyle = bull ? '#0ecb81' : '#f6465d';
+            ctx.beginPath(); ctx.arc(absToX(ps), py(sar), 2.3, 0, Math.PI*2); ctx.fill();
+          }
+        }
+      }
+      else if(ind === 'Supertrend'){
+        var stPer = 10, stMult = 3;
+        var stAtr = _indATR(data, stPer);
+        var fUp = new Array(n).fill(NaN), fLo = new Array(n).fill(NaN);
+        var stVal = new Array(n).fill(NaN), stDir = new Array(n).fill(1);
+        for(var st=stPer-1; st<n; st++){
+          var hl2 = meds[st], bu = hl2 + stMult * stAtr[st], bl = hl2 - stMult * stAtr[st];
+          if(st === stPer-1 || !Number.isFinite(fUp[st-1])){
+            fUp[st] = bu; fLo[st] = bl; stDir[st] = 1; stVal[st] = fLo[st]; continue;
+          }
+          fUp[st] = (bu < fUp[st-1] || closes[st-1] > fUp[st-1]) ? bu : fUp[st-1];
+          fLo[st] = (bl > fLo[st-1] || closes[st-1] < fLo[st-1]) ? bl : fLo[st-1];
+          if(stDir[st-1] === 1){
+            if(closes[st] < fLo[st]){ stDir[st] = -1; stVal[st] = fUp[st]; }
+            else{ stDir[st] = 1; stVal[st] = fLo[st]; }
+          }else{
+            if(closes[st] > fUp[st]){ stDir[st] = 1; stVal[st] = fLo[st]; }
+            else{ stDir[st] = -1; stVal[st] = fUp[st]; }
+          }
+        }
+        ctx.lineWidth = 2;
+        for(var sx=Math.max(stPer, visStart); sx<=visEnd; sx++){
+          if(!Number.isFinite(stVal[sx-1]) || !Number.isFinite(stVal[sx])) continue;
+          ctx.strokeStyle = stDir[sx] === 1 ? '#0ecb81' : '#f6465d';
+          ctx.beginPath();
+          ctx.moveTo(absToX(sx-1), py(stVal[sx-1]));
+          ctx.lineTo(absToX(sx), py(stVal[sx]));
+          ctx.stroke();
+        }
+      }
+      else if(ind === 'Zig Zag'){
+        var zLo = Infinity, zHi = -Infinity;
+        for(var za=Math.max(0, visStart-20); za<=visEnd; za++){
+          if(lows[za]<zLo) zLo=lows[za];
+          if(highs[za]>zHi) zHi=highs[za];
+        }
+        var zThresh = Math.max((zHi - zLo) * 0.16, Math.abs(closes[n-1]) * 0.00018);
+        var pivots = [{ i: 0, p: closes[0], type: 0 }];
+        var lastDir = 0, lastP = closes[0], lastI = 0;
+        for(var zi=1; zi<n; zi++){
+          if(lastDir === 0){
+            if(highs[zi] - lastP >= zThresh){ lastDir = 1; lastP = highs[zi]; lastI = zi; pivots.push({i:zi, p:highs[zi], type:1}); }
+            else if(lastP - lows[zi] >= zThresh){ lastDir = -1; lastP = lows[zi]; lastI = zi; pivots.push({i:zi, p:lows[zi], type:-1}); }
+          }else if(lastDir === 1){
+            if(highs[zi] >= lastP){ lastP = highs[zi]; lastI = zi; pivots[pivots.length-1] = {i:zi, p:highs[zi], type:1}; }
+            else if(lastP - lows[zi] >= zThresh){ lastDir = -1; lastP = lows[zi]; lastI = zi; pivots.push({i:zi, p:lows[zi], type:-1}); }
+          }else{
+            if(lows[zi] <= lastP){ lastP = lows[zi]; lastI = zi; pivots[pivots.length-1] = {i:zi, p:lows[zi], type:-1}; }
+            else if(highs[zi] - lastP >= zThresh){ lastDir = 1; lastP = highs[zi]; lastI = zi; pivots.push({i:zi, p:highs[zi], type:1}); }
+          }
+        }
+        if(pivots.length > 1){
+          ctx.strokeStyle = '#facc15'; ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          pivots.forEach(function(pt, idx){
+            var px = absToX(pt.i), pyv = py(pt.p);
+            if(idx === 0) ctx.moveTo(px, pyv); else ctx.lineTo(px, pyv);
+          });
+          ctx.stroke();
+          ctx.fillStyle = '#facc15';
+          pivots.forEach(function(pt){
+            if(pt.i < visStart || pt.i > visEnd) return;
+            ctx.beginPath(); ctx.arc(absToX(pt.i), py(pt.p), 2.5, 0, Math.PI*2); ctx.fill();
+          });
+        }
+      }
+      ctx.restore();
+    });
+
+    // Small active legend at top-left under clock so users clearly see enabled overlays
+    ctx.font = '600 10px Inter, Arial, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    trendList.forEach(function(name, li){
+      var lx = 56, ly = TH + 34 + li * 14;
+      ctx.fillStyle = 'rgba(20,24,36,0.72)';
+      var tw = ctx.measureText(name).width + 10;
+      ctx.fillRect(lx - 4, ly - 1, tw, 12);
+      ctx.fillStyle = '#cbd5e1';
+      ctx.fillText(name, lx + 1, ly + 1);
+    });
+    ctx.restore();
+  }
+
+  // ── Oscillator Sub-Panes (cleanly stacked without overlap) ──
+  if(oscList.length){
+    var bottomMargin = 22;
+    var paneGap = 4;
+    var maxPaneArea = Math.max(48, plotH * 0.42);
+    var paneH = Math.max(42, Math.min(62, Math.floor((maxPaneArea - paneGap * (oscList.length - 1)) / oscList.length)));
+
+    oscList.forEach(function(ind, oi){
+      var pTop = TH + plotH - bottomMargin - (oscList.length - oi) * paneH - (oscList.length - 1 - oi) * paneGap;
+      var pBot = pTop + paneH;
+      var pMid = pTop + paneH / 2;
+      ctx.save();
+      ctx.fillStyle = 'rgba(18,22,32,0.88)';
+      ctx.fillRect(0, pTop, plotW, paneH);
+      ctx.strokeStyle = 'rgba(255,255,255,0.09)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(0.5, pTop + 0.5, Math.max(0, plotW - 1), Math.max(0, paneH - 1));
+      ctx.beginPath();
+      ctx.rect(0, pTop, plotW, paneH);
+      ctx.clip();
+
+      function valToYFixed(v, lo, hi){
+        var r = (hi - lo) || 1;
+        return pTop + 12 + (paneH - 15) * (1 - (v - lo) / r);
+      }
+      function drawRefLines(levels, lo, hi){
+        ctx.save();
+        ctx.strokeStyle = 'rgba(255,255,255,0.14)';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([3,3]);
+        levels.forEach(function(lv){
+          var ly = valToYFixed(lv, lo, hi);
+          ctx.beginPath(); ctx.moveTo(0, ly); ctx.lineTo(plotW, ly); ctx.stroke();
+        });
+        ctx.restore();
+      }
+      function drawPaneLabel(txt, valStr){
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = '600 9.5px monospace';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'top';
+        ctx.fillText(valStr ? (txt + ' ' + valStr) : txt, 5, pTop + 2);
+      }
+      function autoRange(arrList){
+        var mn = Infinity, mx = -Infinity;
+        arrList.forEach(function(arr){
+          for(var ai=visStart; ai<=visEnd; ai++){
+            var val = arr[ai];
+            if(Number.isFinite(val)){ if(val<mn) mn=val; if(val>mx) mx=val; }
+          }
+        });
+        if(!Number.isFinite(mn) || !Number.isFinite(mx)) return { lo: -1, hi: 1 };
+        if(mn === mx){ mn -= 0.0001; mx += 0.0001; }
+        var pad = (mx - mn) * 0.12;
+        return { lo: mn - pad, hi: mx + pad };
+      }
+      function lastVal(arr){
+        for(var li=n-1; li>=0; li--){ if(Number.isFinite(arr[li])) return arr[li]; }
+        return NaN;
+      }
+
+      if(ind === 'RSI'){
+        var rsiPer = 14, rsi = new Array(n).fill(NaN);
+        if(n > rsiPer){
+          var avgG = 0, avgL = 0;
+          for(var r1=1; r1<=rsiPer; r1++){
+            var rd = closes[r1] - closes[r1-1];
+            if(rd > 0) avgG += rd; else avgL -= rd;
+          }
+          avgG /= rsiPer; avgL /= rsiPer;
+          rsi[rsiPer] = avgL === 0 ? 100 : 100 - (100 / (1 + avgG / avgL));
+          for(var r2=rsiPer+1; r2<n; r2++){
+            var d2 = closes[r2] - closes[r2-1];
+            avgG = (avgG * (rsiPer - 1) + (d2 > 0 ? d2 : 0)) / rsiPer;
+            avgL = (avgL * (rsiPer - 1) + (d2 < 0 ? -d2 : 0)) / rsiPer;
+            rsi[r2] = avgL === 0 ? 100 : 100 - (100 / (1 + avgG / avgL));
+          }
+        }
+        drawRefLines([70, 50, 30], 0, 100);
+        _indStrokeSeries(ctx, rsi, absToX, function(v){ return valToYFixed(v, 0, 100); }, plotW, '#a855f7', 1.5);
+        var lv = lastVal(rsi);
+        drawPaneLabel('RSI(14)', Number.isFinite(lv) ? lv.toFixed(1) : '');
+      }
+      else if(ind === 'MACD'){
+        var ema12 = _indEMA(closes, 12), ema26 = _indEMA(closes, 26);
+        var macd = closes.map(function(_, i){ return ema12[i] - ema26[i]; });
+        var sig = _indEMA(macd, 9);
+        var hist = macd.map(function(v, i){ return v - sig[i]; });
+        var mr = autoRange([macd, sig, hist]);
+        var absMax = Math.max(Math.abs(mr.lo), Math.abs(mr.hi)) || 0.0001;
+        var yFnM = function(v){ return valToYFixed(v, -absMax, absMax); };
+        drawRefLines([0], -absMax, absMax);
+        var y0 = yFnM(0);
+        var bw = Math.max(1.5, Math.min(8, CW * 0.6));
+        for(var mh=visStart; mh<=visEnd; mh++){
+          var hv = hist[mh]; if(!Number.isFinite(hv)) continue;
+          var hx = absToX(mh), hy = yFnM(hv);
+          ctx.fillStyle = hv >= 0 ? 'rgba(14,203,129,0.6)' : 'rgba(246,70,93,0.6)';
+          ctx.fillRect(hx - bw/2, Math.min(y0, hy), bw, Math.max(1, Math.abs(hy - y0)));
+        }
+        _indStrokeSeries(ctx, macd, absToX, yFnM, plotW, '#1890ff', 1.4);
+        _indStrokeSeries(ctx, sig, absToX, yFnM, plotW, '#f0b90b', 1.1);
+        var lm = lastVal(macd);
+        drawPaneLabel('MACD(12,26,9)', Number.isFinite(lm) ? lm.toFixed(5) : '');
+      }
+      else if(ind === 'ADX'){
+        var aPer = 14, trA = _indTR(data);
+        var plusDM = new Array(n).fill(0), minusDM = new Array(n).fill(0);
+        for(var ai=1; ai<n; ai++){
+          var upM = highs[ai] - highs[ai-1], dnM = lows[ai-1] - lows[ai];
+          if(upM > dnM && upM > 0) plusDM[ai] = upM;
+          if(dnM > upM && dnM > 0) minusDM[ai] = dnM;
+        }
+        var pdi = new Array(n).fill(NaN), mdi = new Array(n).fill(NaN), dx = new Array(n).fill(NaN), adx = new Array(n).fill(NaN);
+        if(n > aPer + 1){
+          var sTR = 0, sP = 0, sM = 0;
+          for(var a1=1; a1<=aPer; a1++){ sTR += trA[a1]; sP += plusDM[a1]; sM += minusDM[a1]; }
+          for(var a2=aPer; a2<n; a2++){
+            if(a2 > aPer){
+              sTR = sTR - sTR/aPer + trA[a2];
+              sP = sP - sP/aPer + plusDM[a2];
+              sM = sM - sM/aPer + minusDM[a2];
+            }
+            pdi[a2] = sTR > 0 ? 100 * sP / sTR : 0;
+            mdi[a2] = sTR > 0 ? 100 * sM / sTR : 0;
+            var denom = pdi[a2] + mdi[a2];
+            dx[a2] = denom > 0 ? 100 * Math.abs(pdi[a2] - mdi[a2]) / denom : 0;
+          }
+          var dxSum = 0, dxStart = aPer * 2 - 1;
+          if(n > dxStart){
+            for(var a3=aPer; a3<=dxStart; a3++) dxSum += dx[a3];
+            adx[dxStart] = dxSum / aPer;
+            for(var a4=dxStart+1; a4<n; a4++) adx[a4] = (adx[a4-1] * (aPer - 1) + dx[a4]) / aPer;
+          }
+        }
+        drawRefLines([40, 20], 0, 100);
+        var yFnAdx = function(v){ return valToYFixed(v, 0, 100); };
+        _indStrokeSeries(ctx, pdi, absToX, yFnAdx, plotW, 'rgba(14,203,129,0.75)', 1.1);
+        _indStrokeSeries(ctx, mdi, absToX, yFnAdx, plotW, 'rgba(246,70,93,0.75)', 1.1);
+        _indStrokeSeries(ctx, adx, absToX, yFnAdx, plotW, '#facc15', 1.6);
+        var ladx = lastVal(adx);
+        drawPaneLabel('ADX(14)', Number.isFinite(ladx) ? ladx.toFixed(1) : '');
+      }
+      else if(ind === 'Aroon'){
+        var arPer = 14, arUp = new Array(n).fill(NaN), arDn = new Array(n).fill(NaN);
+        for(var ar=arPer; ar<n; ar++){
+          var hiI = ar - arPer, loI = ar - arPer;
+          for(var aq=ar-arPer+1; aq<=ar; aq++){
+            if(highs[aq] >= highs[hiI]) hiI = aq;
+            if(lows[aq] <= lows[loI]) loI = aq;
+          }
+          arUp[ar] = ((arPer - (ar - hiI)) / arPer) * 100;
+          arDn[ar] = ((arPer - (ar - loI)) / arPer) * 100;
+        }
+        drawRefLines([70, 50, 30], 0, 100);
+        var yFnAr = function(v){ return valToYFixed(v, 0, 100); };
+        _indStrokeSeries(ctx, arUp, absToX, yFnAr, plotW, '#0ecb81', 1.5);
+        _indStrokeSeries(ctx, arDn, absToX, yFnAr, plotW, '#f6465d', 1.5);
+        drawPaneLabel('Aroon(14)', (Number.isFinite(lastVal(arUp))?lastVal(arUp).toFixed(0):'-')+'/'+(Number.isFinite(lastVal(arDn))?lastVal(arDn).toFixed(0):'-'));
+      }
+      else if(ind === 'Awesome Oscillator'){
+        var ao5 = _indSMA(meds, 5), ao34 = _indSMA(meds, 34);
+        var ao = meds.map(function(_, i){ return ao5[i] - ao34[i]; });
+        var aoR = autoRange([ao]);
+        var aoMax = Math.max(Math.abs(aoR.lo), Math.abs(aoR.hi)) || 0.0001;
+        var yFnAo = function(v){ return valToYFixed(v, -aoMax, aoMax); };
+        var ao0 = yFnAo(0), aoBw = Math.max(2, Math.min(10, CW * 0.7));
+        drawRefLines([0], -aoMax, aoMax);
+        for(var aoi=visStart; aoi<=visEnd; aoi++){
+          var aov = ao[aoi]; if(!Number.isFinite(aov)) continue;
+          var prevAo = aoi > 0 && Number.isFinite(ao[aoi-1]) ? ao[aoi-1] : aov;
+          ctx.fillStyle = aov >= prevAo ? '#0ecb81' : '#f6465d';
+          var aox = absToX(aoi), aoy = yFnAo(aov);
+          ctx.fillRect(aox - aoBw/2, Math.min(ao0, aoy), aoBw, Math.max(1, Math.abs(aoy - ao0)));
+        }
+        drawPaneLabel('AO(5,34)', Number.isFinite(lastVal(ao)) ? lastVal(ao).toFixed(5) : '');
+      }
+      else if(ind === 'Bears power' || ind === 'Bulls power'){
+        var bpEma = _indEMA(closes, 13);
+        var isBullP = (ind === 'Bulls power');
+        var bp = closes.map(function(_, i){ return (isBullP ? highs[i] : lows[i]) - bpEma[i]; });
+        var bpR = autoRange([bp]);
+        var bpMax = Math.max(Math.abs(bpR.lo), Math.abs(bpR.hi)) || 0.0001;
+        var yFnBp = function(v){ return valToYFixed(v, -bpMax, bpMax); };
+        var bp0 = yFnBp(0), bpBw = Math.max(2, Math.min(10, CW * 0.7));
+        drawRefLines([0], -bpMax, bpMax);
+        for(var bpi=visStart; bpi<=visEnd; bpi++){
+          var bpv = bp[bpi]; if(!Number.isFinite(bpv)) continue;
+          ctx.fillStyle = bpv >= 0 ? 'rgba(14,203,129,0.78)' : 'rgba(246,70,93,0.78)';
+          var bpx = absToX(bpi), bpy = yFnBp(bpv);
+          ctx.fillRect(bpx - bpBw/2, Math.min(bp0, bpy), bpBw, Math.max(1, Math.abs(bpy - bp0)));
+        }
+        drawPaneLabel(isBullP ? 'Bulls(13)' : 'Bears(13)', Number.isFinite(lastVal(bp)) ? lastVal(bp).toFixed(5) : '');
+      }
+      else if(ind === 'CCI'){
+        var cPer = 20, tp = closes.map(function(_, i){ return (highs[i] + lows[i] + closes[i]) / 3; });
+        var tpSma = _indSMA(tp, cPer), cci = new Array(n).fill(NaN);
+        for(var cciI=cPer-1; cciI<n; cciI++){
+          var devSum = 0;
+          for(var ck=0; ck<cPer; ck++) devSum += Math.abs(tp[cciI-ck] - tpSma[cciI]);
+          var md = devSum / cPer;
+          cci[cciI] = md === 0 ? 0 : (tp[cciI] - tpSma[cciI]) / (0.015 * md);
+        }
+        var cciR = autoRange([cci]);
+        var cLo = Math.min(-150, cciR.lo), cHi = Math.max(150, cciR.hi);
+        drawRefLines([100, 0, -100], cLo, cHi);
+        _indStrokeSeries(ctx, cci, absToX, function(v){ return valToYFixed(v, cLo, cHi); }, plotW, '#06b6d4', 1.5);
+        drawPaneLabel('CCI(20)', Number.isFinite(lastVal(cci)) ? lastVal(cci).toFixed(1) : '');
+      }
+      else if(ind === 'DeMarker'){
+        var dmPer = 14, dmMax = new Array(n).fill(0), dmMin = new Array(n).fill(0), dem = new Array(n).fill(NaN);
+        for(var di=1; di<n; di++){
+          dmMax[di] = highs[di] > highs[di-1] ? highs[di] - highs[di-1] : 0;
+          dmMin[di] = lows[di] < lows[di-1] ? lows[di-1] - lows[di] : 0;
+        }
+        var sMx = _indSMA(dmMax, dmPer), sMn = _indSMA(dmMin, dmPer);
+        for(var dm2=dmPer; dm2<n; dm2++){
+          var dDen = sMx[dm2] + sMn[dm2];
+          dem[dm2] = dDen === 0 ? 0.5 : sMx[dm2] / dDen;
+        }
+        drawRefLines([0.7, 0.5, 0.3], 0, 1);
+        _indStrokeSeries(ctx, dem, absToX, function(v){ return valToYFixed(v, 0, 1); }, plotW, '#38bdf8', 1.5);
+        drawPaneLabel('DeM(14)', Number.isFinite(lastVal(dem)) ? lastVal(dem).toFixed(2) : '');
+      }
+      else if(ind === 'Force Index'){
+        var avgRng = 0;
+        for(var vr=0; vr<n; vr++) avgRng += Math.max(0, highs[vr] - lows[vr]);
+        avgRng = (avgRng / n) || 0.0001;
+        var fiRaw = new Array(n).fill(0);
+        for(var fi=1; fi<n; fi++){
+          var rv = Number(data[fi].v ?? data[fi].vol) || 0;
+          var volProxy = rv > 0 ? rv : Math.max(1, ((highs[fi] - lows[fi]) / avgRng) * 100);
+          fiRaw[fi] = (closes[fi] - closes[fi-1]) * volProxy;
+        }
+        var fiEma = _indEMA(fiRaw, 13);
+        var fiR = autoRange([fiEma]);
+        var fiMax = Math.max(Math.abs(fiR.lo), Math.abs(fiR.hi)) || 0.0001;
+        drawRefLines([0], -fiMax, fiMax);
+        _indStrokeSeries(ctx, fiEma, absToX, function(v){ return valToYFixed(v, -fiMax, fiMax); }, plotW, '#22c55e', 1.5);
+        drawPaneLabel('FI(13)', Number.isFinite(lastVal(fiEma)) ? lastVal(fiEma).toFixed(4) : '');
+      }
+      else if(ind === 'Stochastic'){
+        var stKPer = 14, stDPer = 3, pctK = new Array(n).fill(NaN);
+        for(var sk=stKPer-1; sk<n; sk++){
+          var hh = -Infinity, ll = Infinity;
+          for(var sq=sk-stKPer+1; sq<=sk; sq++){ if(highs[sq]>hh) hh=highs[sq]; if(lows[sq]<ll) ll=lows[sq]; }
+          pctK[sk] = (hh === ll) ? 50 : ((closes[sk] - ll) / (hh - ll)) * 100;
+        }
+        var pctD = new Array(n).fill(NaN);
+        for(var sd=stKPer-1+stDPer-1; sd<n; sd++){
+          var sumK = 0, okK = true;
+          for(var dq=0; dq<stDPer; dq++){ if(!Number.isFinite(pctK[sd-dq])){ okK=false; break; } sumK += pctK[sd-dq]; }
+          if(okK) pctD[sd] = sumK / stDPer;
+        }
+        drawRefLines([80, 50, 20], 0, 100);
+        var yFnSt = function(v){ return valToYFixed(v, 0, 100); };
+        _indStrokeSeries(ctx, pctK, absToX, yFnSt, plotW, '#38bdf8', 1.4);
+        _indStrokeSeries(ctx, pctD, absToX, yFnSt, plotW, '#f6465d', 1.2);
+        drawPaneLabel('Stoch(14,3)', (Number.isFinite(lastVal(pctK))?lastVal(pctK).toFixed(1):'-')+'/'+(Number.isFinite(lastVal(pctD))?lastVal(pctD).toFixed(1):'-'));
+      }
+      else if(ind === 'Williams %R'){
+        var wrPer = 14, wr = new Array(n).fill(NaN);
+        for(var wi=wrPer-1; wi<n; wi++){
+          var wh = -Infinity, wl = Infinity;
+          for(var wq=wi-wrPer+1; wq<=wi; wq++){ if(highs[wq]>wh) wh=highs[wq]; if(lows[wq]<wl) wl=lows[wq]; }
+          wr[wi] = (wh === wl) ? -50 : ((wh - closes[wi]) / (wh - wl)) * -100;
+        }
+        drawRefLines([-20, -50, -80], -100, 0);
+        _indStrokeSeries(ctx, wr, absToX, function(v){ return valToYFixed(v, -100, 0); }, plotW, '#f0b90b', 1.5);
+        drawPaneLabel('W%R(14)', Number.isFinite(lastVal(wr)) ? lastVal(wr).toFixed(1) : '');
+      }
+      ctx.restore();
+    });
+  }
 }
 
 // ── Chart Init ──
@@ -10029,7 +10602,17 @@ function renderIndicatorsList(){
 function toggleIndicator(name,el){
   if(activeIndicators.has(name)){ activeIndicators.delete(name); toast('Indicator off: '+name,'info'); }
   else { if(activeIndicators.size>=3){ toast('Max 3 indicators at once','down'); return; } activeIndicators.add(name); toast('Indicator on: '+name,'up'); }
-  renderIndicatorsList(); drawChart();
+  _saveActiveIndicators();
+  renderIndicatorsList();
+  drawChart();
+}
+function clearAllIndicators(){
+  if(activeIndicators.size===0){ toast('No active indicators','info'); return; }
+  activeIndicators.clear();
+  _saveActiveIndicators();
+  renderIndicatorsList();
+  drawChart();
+  toast('All indicators removed','info');
 }
 
 // ── TRADE LIST ──
@@ -10608,6 +11191,9 @@ window.addEventListener('visibilitychange',function(){ if(document.visibilitySta
 function openOv(id){
   // Password change panel must never stay open when navigating away from Account.
   if(id!=='account-page' && typeof closePasswordChangeBox==='function') closePasswordChangeBox();
+  if(id==='indicators-page'){
+    try{ renderIndicatorsList(); }catch(_eIndOpen){}
+  }
   if(id==='asset-page'){
     try{
       _restoreSelectedMarket();

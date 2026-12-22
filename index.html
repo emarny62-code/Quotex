@@ -811,7 +811,7 @@ or resident of tax purposes
 <div class="ov" id="trades-page"><div class="ov-hdr" style="background:var(--bg)"><div class="ov-title">Trades</div><div class="ov-x" onclick="closeOv('trades-page')">✕</div></div>
 <div class="ov-body"><div class="tr-filter" style="overflow-x:auto"><div class="tr-pill" onclick="filterTrades('all',this)">All Trades</div><div class="tr-pill" onclick="filterTrades('win',this)">Win</div><div class="tr-pill" onclick="filterTrades('loss',this)">Loss</div><div class="tr-pill" onclick="filterTrades('open',this)">Open</div></div><div id="trades-list"></div></div></div>
 <div class="ov" id="drawings-page"><div class="ov-hdr"><div class="ov-title">Drawings</div><div class="ov-x" onclick="closeOv('drawings-page')">✕</div></div><div class="ov-body"><div class="di-cat">DRAWINGS</div><div id="drawings-list"></div><button class="del-all">🗑 Delete all</button></div></div>
-<div class="ov" id="indicators-page"><div class="ov-hdr"><div class="ov-title">Indicators</div><div class="ov-x" onclick="closeOv('indicators-page')">✕</div></div><div class="ov-body"><div id="indicators-list"></div><button class="del-all">🗑 Delete all</button></div></div>
+<div class="ov" id="indicators-page"><div class="ov-hdr"><div class="ov-title">Indicators</div><div class="ov-x" onclick="closeOv('indicators-page')">✕</div></div><div class="ov-body"><div id="indicators-list"></div><button class="del-all" onclick="clearAllIndicators()">🗑 Delete all</button></div></div>
 <!-- ADMIN & MODALS -->
 <div class="adm-pass" id="adm-pass"><div class="adm-pass-box"><div class="adm-pass-ico">🔐</div><div class="adm-pass-title">Admin Access</div><div class="adm-pass-sub">Enter admin username &amp; password</div><input class="adm-pass-inp adm-user-inp" id="adm-user-inp" type="text" placeholder="Username" autocomplete="off" autocapitalize="none" spellcheck="false"><input class="adm-pass-inp" id="adm-pass-inp" type="password" placeholder="Password" autocomplete="new-password"><div class="adm-pass-err" id="adm-pass-err"></div><div class="adm-pass-btns"><button class="a-btn gray" style="flex:1;padding:11px" onclick="closeAdmPass()">Cancel</button><button class="a-btn blue" style="flex:1;padding:11px" onclick="tryAdmLogin()">Login</button></div><button class="a-btn green" style="width:100%;margin-top:8px;padding:10px;font-size:12px" onclick="connectAdminFirebase(true)">☁️ Google Admin Login</button></div></div>
 <div id="adm"><div class="adm-hdr"><div class="adm-logo">Admin <span>Panel</span></div><div style="display:flex;align-items:center;gap:6px"><button id="adm-fb-btn" class="a-btn blue" style="padding:5px 9px;font-size:11px" onclick="connectAdminFirebase(false)">☁️ Cloud</button><button class="a-btn gray" style="padding:5px 10px;font-size:11px" onclick="admRefreshAllData(true)">↻ Sync</button><div class="adm-x" onclick="closeAdm()">✕</div></div></div>
@@ -1692,6 +1692,6 @@ or resident of tax purposes
 <!-- USER REQUEST: Keep leaderboard profile photos fully visible inside a clean circular frame. -->
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
-    <script defer src="/scripts/quotex-app.js?v=20261211a"></script>
+    <script defer src="/scripts/quotex-app.js?v=20261221a"></script>
   </body>
 </html>
