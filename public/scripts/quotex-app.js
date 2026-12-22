@@ -18957,3 +18957,151 @@ document.addEventListener('click', function(event) {
   var oldClose=window.closeLeaderboardAnalysis;window.closeLeaderboardAnalysis=function(){if(typeof oldClose==='function')oldClose();selectedId=null;document.querySelectorAll('#top-list .trader-row.lb-selected-user').forEach(function(r){r.classList.remove('lb-selected-user');});};
 })();
 
+
+/* === Script Block 40: Desktop Pro Trading Desk Controls & Live Sentiment Sync === */
+(function(){
+  var TIMER_PRESETS=['00:00:05','00:00:10','00:00:15','00:00:30','00:01:00','00:02:00','00:05:00','00:10:00','00:15:00','00:30:00','01:00:00','02:00:00'];
+
+  function isDesktopDesk(){
+    try{ return !!(window.innerWidth>=900 && document.getElementById('main') && document.getElementById('main').classList.contains('active')); }
+    catch(_e){ return false; }
+  }
+
+  window.deskZoomChart=function(dir){
+    try{
+      if(typeof setTargetZoom!=='function') return;
+      var cur=(typeof targetZoom==='number' && isFinite(targetZoom)) ? targetZoom : 1.7;
+      var factor=dir>0 ? 1.24 : 0.8;
+      var cont=document.getElementById('chart-cont');
+      var focusX=cont ? (cont.clientWidth*0.48) : undefined;
+      setTargetZoom(cur*factor, focusX);
+    }catch(_e){}
+  };
+
+  window.deskStepTimer=function(dir){
+    try{
+      var inp=document.getElementById('timer-inp');
+      if(!inp) return;
+      var cur=String(inp.value||'00:01:00').trim();
+      var idx=TIMER_PRESETS.indexOf(cur);
+      if(idx<0){
+        idx=dir>0 ? 4 : 3;
+      }else{
+        idx=Math.max(0, Math.min(TIMER_PRESETS.length-1, idx+(dir>0?1:-1)));
+      }
+      var nextVal=TIMER_PRESETS[idx];
+      if(typeof timerTabMode!=='undefined') timerTabMode='timer';
+      if(typeof timeAutoFirstSelected!=='undefined') timeAutoFirstSelected=false;
+      inp.value=nextVal;
+      if(typeof saveTimerSelection==='function') saveTimerSelection(nextVal,'timer',false);
+      var pop=document.getElementById('timer-pop');
+      if(pop && pop.style.display!=='none' && typeof genTimerCells==='function') genTimerCells('timer');
+    }catch(_e){}
+  };
+
+  window.deskSwitchTimeMode=function(){
+    try{
+      var nextMode=(typeof timerTabMode!=='undefined' && timerTabMode==='time') ? 'timer' : 'time';
+      if(typeof openTimerPop==='function') openTimerPop();
+      var tabs=document.querySelectorAll('#timer-pop .timer-tab');
+      var targetTab=null;
+      tabs.forEach(function(t){
+        var txt=String(t.textContent||'').trim().toLowerCase();
+        if(txt===nextMode) targetTab=t;
+      });
+      if(targetTab && typeof switchTimerTab==='function') switchTimerTab(nextMode, targetTab);
+    }catch(_e){}
+  };
+
+  window.deskToggleFullscreen=function(){
+    try{
+      if(!document.fullscreenElement){
+        var el=document.documentElement;
+        if(el && el.requestFullscreen) el.requestFullscreen().catch(function(){});
+      }else if(document.exitFullscreen){
+        document.exitFullscreen().catch(function(){});
+      }
+    }catch(_e){}
+  };
+
+  window.deskToggleTheme=function(){
+    try{
+      var cur=document.documentElement.getAttribute('data-qx-theme')||'night';
+      var next=(cur==='twilight')?'night':'twilight';
+      if(typeof window.selectTheme==='function') window.selectTheme(next, null);
+    }catch(_e){}
+  };
+
+  function syncPairTab(){
+    try{
+      var nameEl=document.getElementById('desk-tab-name');
+      var payEl=document.getElementById('desk-tab-pay');
+      var f1=document.getElementById('desk-tab-flag1');
+      var f2=document.getElementById('desk-tab-flag2');
+      var fullName=(typeof S!=='undefined' && S && S.asset && S.asset.name) ? S.asset.name : (document.getElementById('sel-name')?.textContent||'Cosmos (OTC)');
+      if(nameEl && fullName) nameEl.textContent=fullName;
+      var srcPay=document.getElementById('sel-pay');
+      if(payEl && srcPay) payEl.textContent=srcPay.textContent||'88%';
+      var sf1=document.getElementById('sel-flag');
+      var sf2=document.getElementById('sel-flag2');
+      if(f1 && sf1 && sf1.src) f1.src=sf1.src;
+      if(f2 && sf2){
+        if(sf2.style.display==='none' || !sf2.src){ f2.style.display='none'; }
+        else { f2.style.display='block'; f2.src=sf2.src; }
+      }
+    }catch(_e){}
+  }
+
+  function updateSentiment(){
+    try{
+      if(!isDesktopDesk()) return;
+      var buyPctEl=document.getElementById('ds-buy-pct');
+      var sellPctEl=document.getElementById('ds-sell-pct');
+      var buyBar=document.getElementById('ds-bar-buy');
+      var sellBar=document.getElementById('ds-bar-sell');
+      if(!buyPctEl || !sellPctEl || !buyBar || !sellBar) return;
+      var arr=(typeof candles!=='undefined' && Array.isArray(candles)) ? candles : [];
+      var buyScore=1, sellScore=1;
+      var start=Math.max(0, arr.length-28);
+      for(var i=start;i<arr.length;i++){
+        var c=arr[i];
+        if(!c) continue;
+        var w=1 + (i - start) * 0.08;
+        var open=Number(c.o)||0, close=Number(c.c)||0;
+        var rng=Math.max(Math.abs((Number(c.h)||close)-(Number(c.l)||open)), 1e-9);
+        var bodyRatio=Math.min(1, Math.abs(close-open)/rng);
+        if(close>=open) buyScore+=w*(0.55 + bodyRatio*1.45);
+        else sellScore+=w*(0.55 + bodyRatio*1.45);
+      }
+      var rawBuy=Math.round((buyScore/(buyScore+sellScore))*100);
+      var buy=Math.max(12, Math.min(88, rawBuy));
+      var sell=100-buy;
+      buyPctEl.textContent=buy+'%';
+      sellPctEl.textContent=sell+'%';
+      buyBar.style.height=buy+'%';
+      sellBar.style.height=sell+'%';
+    }catch(_e){}
+  }
+
+  function initDesk(){
+    syncPairTab();
+    updateSentiment();
+    ['sel-name','sel-pay','sel-flag','sel-flag2'].forEach(function(id){
+      var el=document.getElementById(id);
+      if(!el) return;
+      try{
+        var mo=new MutationObserver(syncPairTab);
+        mo.observe(el,{childList:true,characterData:true,subtree:true,attributes:true,attributeFilter:['src','style']});
+      }catch(_e){}
+    });
+    setInterval(function(){
+      syncPairTab();
+      updateSentiment();
+    }, 1500);
+  }
+
+  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',initDesk,{once:true});
+  else initDesk();
+})();
+
+
