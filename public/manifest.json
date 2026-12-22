@@ -1,6 +1,6 @@
 {
-  "name": "Quotex Online Trading Platform",
-  "short_name": "Quotex",
+  "name": "bdtriding",
+  "short_name": "bdtriding",
   "description": "Online Trading Platform",
   "start_url": "/",
   "display": "standalone",
