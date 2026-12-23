@@ -1419,7 +1419,7 @@ const TOP_TRADERS = [
   {n:'CryptoWolf',c:'United Kingdom',p:'$8,741.63'},
   {n:'BullRunner',c:'Bangladesh',p:'$8,316.47'},
   {n:'WinStreak22',c:'India',p:'$7,983.21'},
-  {n:'QuotexChamp',c:'United States',p:'$7,649.89'},
+  {n:'বাংলা ট্রেডিং',c:'United States',p:'$7,649.89'},
   {n:'DailyProfits',c:'Bangladesh',p:'$7,313.54'},
   {n:'ProfitHunter',c:'Pakistan',p:'$6,986.37'},
   {n:'SmartTrader',c:'Germany',p:'$6,744.18'},
